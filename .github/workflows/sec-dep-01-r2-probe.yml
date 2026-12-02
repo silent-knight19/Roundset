@@ -1,0 +1,41 @@
+name: SEC-DEP-01 R2 candidate compatibility
+on:
+  push:
+    branches: [task/sec-dep-01-r2-probe]
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve reviewed candidate with npm
+        shell: bash
+        run: |
+          npm view cross-spawn@7.1.2 version engines license dist.integrity dist.tarball --json
+          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json"));p.overrides["cross-spawn"]="7.1.2";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
+          npm update cross-spawn --package-lock-only --ignore-scripts --no-audit --no-fund
+          node -e 'const fs=require("fs");const cp=require("child_process");const old=JSON.parse(cp.execFileSync("git",["show","HEAD:package-lock.json"],{encoding:"utf8"}));const now=JSON.parse(fs.readFileSync("package-lock.json"));const delta={};for(const key of new Set([...Object.keys(old.packages),...Object.keys(now.packages)])){if(JSON.stringify(old.packages[key])!==JSON.stringify(now.packages[key]))delta[key]=now.packages[key]??null}if(Object.keys(delta).length!==1||delta["node_modules/cross-spawn"]?.version!=="7.1.2"||now.packages["node_modules/tar"]?.version!=="8.0.5")throw Error("Unexpected dependency delta");console.log("LOCK_DELTA_START");console.log(JSON.stringify(delta));console.log("LOCK_DELTA_END");'
+      - name: Clean install and package resolution
+        shell: bash
+        run: |
+          npm ci
+          npm ls cross-spawn tar onnxruntime-node sharp @huggingface/transformers kokoro-js
+      - name: Native and Windows batch argument compatibility
+        shell: bash
+        run: node .github/sec-dep-01-r2-smoke.mjs
+      - name: Dependency audits
+        shell: bash
+        run: |
+          npm audit --omit=dev
+          npm audit --include=dev
