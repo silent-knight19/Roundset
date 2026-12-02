@@ -1,0 +1,39 @@
+name: Scoped dependency candidate verification
+on:
+  push:
+    branches: [task/sec-dependency-remediation-probe]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve exact candidate with npm, without lifecycle scripts
+        run: |
+          npm view cross-spawn@7.1.0 version engines license --json
+          npm view tar@8.0.5 version engines license --json
+          npm pkg set 'overrides.cross-spawn=7.1.0' 'overrides.onnxruntime-node@1.21.0.tar=8.0.5'
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          node -e 'const fs=require("fs");const cp=require("child_process");const old=JSON.parse(cp.execFileSync("git",["show","HEAD:package-lock.json"],{encoding:"utf8"}));const now=JSON.parse(fs.readFileSync("package-lock.json"));let delta={};for(const key of new Set([...Object.keys(old.packages),...Object.keys(now.packages)])){if(JSON.stringify(old.packages[key])!==JSON.stringify(now.packages[key]))delta[key]=now.packages[key]??null}console.log("LOCK_DELTA_START");console.log(JSON.stringify(delta));console.log("LOCK_DELTA_END");console.log("PACKAGE_MANIFEST_START");console.log(JSON.stringify(JSON.parse(fs.readFileSync("package.json"))));console.log("PACKAGE_MANIFEST_END");'
+      - name: Clean install and validate existing consumers
+        run: |
+          npm ci
+          npm ls cross-spawn tar onnxruntime-node sharp @huggingface/transformers kokoro-js
+          node --input-type=module -e 'import {createRequire} from "node:module"; import assert from "node:assert/strict"; import fs from "node:fs/promises"; import os from "node:os"; import path from "node:path"; import sharp from "sharp"; import {env} from "@huggingface/transformers"; const require=createRequire(import.meta.url); const onnxRequire=createRequire(require.resolve("onnxruntime-node")); const tar=onnxRequire("tar"); const spawn=require("cross-spawn"); const root=await fs.mkdtemp(path.join(os.tmpdir(),"roundset-tar-")); try { await fs.mkdir(path.join(root,"out")); await fs.writeFile(path.join(root,"fixture.txt"),"roundset"); await tar.c({cwd:root,file:path.join(root,"fixture.tar")},["fixture.txt"]); await tar.x({cwd:path.join(root,"out"),file:path.join(root,"fixture.tar")}); assert.equal(await fs.readFile(path.join(root,"out","fixture.txt"),"utf8"),"roundset"); assert.equal(spawn.sync(process.execPath,["-e","process.stdout.write(\x27ok\x27)"],{encoding:"utf8"}).stdout,"ok"); assert.ok((await sharp({create:{width:2,height:2,channels:3,background:"white"}}).png().toBuffer()).length); assert.ok(env); assert.equal(sharp.versions.sharp,"0.35.5"); const ort=onnxRequire("onnxruntime-node"); assert.equal(typeof ort.InferenceSession.create,"function"); } finally {await fs.rm(root,{recursive:true,force:true})}'
+      - name: Audit candidate production and complete dependency trees
+        run: |
+          npm audit --omit=dev
+          npm audit --include=dev
+      - name: Run normal workspace quality gates
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
