@@ -30,6 +30,8 @@
   "overrides": {
     "@huggingface/transformers@3.8.1": {
       "sharp": "0.35.5"
-    }
+    },
+    "cross-spawn": "7.1.0",
+    "tar": "8.0.5"
   }
 }
