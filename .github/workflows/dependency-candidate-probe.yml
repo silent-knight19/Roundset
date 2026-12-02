@@ -19,9 +19,8 @@ jobs:
         run: |
           npm view cross-spawn@7.1.0 version engines license --json
           npm view tar@8.0.5 version engines license --json
-          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json"));p.overrides["cross-spawn"]="7.1.0";p.overrides["onnxruntime-node@1.21.0"]={tar:"8.0.5"};fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
-          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package-lock.json"));delete p.packages["node_modules/tar"];fs.writeFileSync("package-lock.json",JSON.stringify(p,null,2)+"\n")'
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json"));p.overrides["cross-spawn"]="7.1.0";p.overrides["tar"]="8.0.5";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
+          npm update cross-spawn tar --package-lock-only --ignore-scripts --no-audit --no-fund
           node -e 'const p=require("./package-lock.json").packages; if(p["node_modules/tar"]?.version!=="8.0.5"||p["node_modules/cross-spawn"]?.version!=="7.1.0")throw Error("Candidate resolution did not honor overrides")'
           node -e 'const fs=require("fs");const cp=require("child_process");const old=JSON.parse(cp.execFileSync("git",["show","HEAD:package-lock.json"],{encoding:"utf8"}));const now=JSON.parse(fs.readFileSync("package-lock.json"));let delta={};for(const key of new Set([...Object.keys(old.packages),...Object.keys(now.packages)])){if(JSON.stringify(old.packages[key])!==JSON.stringify(now.packages[key]))delta[key]=now.packages[key]??null}console.log("LOCK_DELTA_START");console.log(JSON.stringify(delta));console.log("LOCK_DELTA_END");console.log("PACKAGE_MANIFEST_START");console.log(JSON.stringify(JSON.parse(fs.readFileSync("package.json"))));console.log("PACKAGE_MANIFEST_END");'
       - name: Clean install and validate existing consumers
