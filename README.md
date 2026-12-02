@@ -7,7 +7,9 @@
 
 ---
 
-## Current Status: Phase 1 Complete & Verified
+## Current Status: Phase 1 Complete; Phase 2/4/5 Foundations In Progress
+
+**Phase 0 evidence update (2026-12-02):** [Closure report](docs/phase0/PHASE_0_CLOSURE_REPORT.md). Phase 0 live/provider/device gates remain blocked or deferred under the approved roadmap. The Phase 1 figures below are historical; the later baseline CI recorded 573 passing tests. PR #15 is merged with independent security acceptance outstanding, PR #16/#17 are open at inspection, and the current dependency update failure is documented in the closure security review. This update does not assert that later phases are accepted.
 
 Phase 1 (Monorepo Foundation, Express API, React/Vite UI Shell, Shared Zod Contracts, Mongoose Readiness, and CI) is **fully implemented, tested, reviewed, and merged into `main`**.
 
