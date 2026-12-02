@@ -19,7 +19,7 @@ Phase 1 (Monorepo Foundation, Express API, React/Vite UI Shell, Shared Zod Contr
 - **Total Test Coverage:** 75/75 tests passing across 11 test suites
 - **Security & CodeQL:** CodeQL automated scanning workflows completed successfully on GitHub Actions, and the repository's Code Scanning tab independently reports **0 open security alerts**.
 
-Subsequent phases (Phase 2 Identity through Phase 11 Deployment) are scheduled and pending architectural kickoff. See [Unimplemented Features & Next Phases](#unimplemented-features--next-phases).
+Phases 2, 4 and 5 now have merged partial foundations; remaining implementation and acceptance gates are tracked in the Phase 0 evidence addendum. Other Phase 1-era implementation details below are historical. See [Unimplemented Features & Next Phases](#unimplemented-features--next-phases).
 
 ---
 
