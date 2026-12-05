@@ -33,7 +33,7 @@
     },
     "cross-spawn": "7.1.2",
     "tar": "8.0.5",
-    "@firebase/firestore@4.20.0": {
+    "@firebase/firestore@4.17.2": {
       "@grpc/grpc-js": "1.14.7"
     }
   }
