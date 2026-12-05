@@ -39,6 +39,23 @@ export function GoogleAuthButton() {
     return () => { active.current = false; operation.current?.abort(); pending.current = null; };
   }, []);
 
+  useEffect(() => {
+    if (!policy || !pending.current) return;
+    const proof = pending.current;
+    if (!auth.isFenceCurrent(proof.fence)) {
+      pending.current = null; setPolicy(null); setAccepted(false);
+      setMessage('Session changed. Start Google sign-in again.');
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (pending.current === proof) {
+        pending.current = null; setPolicy(null); setAccepted(false);
+        setMessage('Google proof expired. Start again.');
+      }
+    }, Math.max(0, proof.expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [policy, auth.status, auth.isFenceCurrent]);
+
   // Provider proof remains only in the component ref while explicit consent
   // is pending. A stale or changed cookie boundary cannot use that proof.
   const submit = async (withConsent: boolean) => {
