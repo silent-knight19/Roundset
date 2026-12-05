@@ -480,9 +480,11 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
         email: proof.email, email_verified: true, auth_time: proof.authTime, iat: at, exp: at + 3600,
         firebase: { sign_in_provider: 'google.com' } };
     } }, project);
-    const runtime = createPasswordAuthRuntime({ config: env, connection: conn, keyring, emailSender: sender });
+    // Independent HMAC rate buckets per test fixture; no inherited IP exhaustion.
+    const local = { ...env, AUTH_CHALLENGE_HMAC_KEY: randomBytes(32).toString('hex') };
+    const runtime = createPasswordAuthRuntime({ config: local, connection: conn, keyring, emailSender: sender });
     await runtime.initialize();
-    const app = createApp({ env, passwordAuth: runtime, sessionService: new SessionService(env, keyring, conn),
+    const app = createApp({ env: local, passwordAuth: runtime, sessionService: new SessionService(local, keyring, conn),
       stepUp: { service: runtime.createStepUp(verifier), assertReady: runtime.assertReady } });
     const post = (path: string, body: object, token = first.token) => request(app).post('/api/v1/auth' + path)
       .set('Origin', origin).set('Authorization', 'Bearer ' + token).send(body);
@@ -624,6 +626,34 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect((await f.post('/password/change', body)).status).toBe(401);
       expect((await f.post('/password/change', body, f.second.token)).body.error.code).toBe('REAUTH_REQUIRED');
       expect((await getUserModel(conn).findById(f.user._id).orFail()).identityVersion).toBe(1);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('enforces the durable reauth user budget before password proof', async () => {
+    const f = await fixture(['PASSWORD']);
+    try {
+      for (let i = 0; i < 5; i++) {
+        expect((await f.post('/reauth', { action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: 'synthetic-wrong-password!' })).status).toBe(403);
+      }
+      const blocked = await f.post('/reauth', { action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: oldPassword });
+      expect(blocked.status).toBe(429);
+      expect(blocked.body.error.code).toBe('AUTH_RATE_LIMITED');
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('caps repeated password-link starts at three and does not consume the reauth ticket', async () => {
+    const f = await fixture(['FIREBASE_GOOGLE']);
+    try {
+      const ticket = await f.issue('LINK_PASSWORD', 'FIREBASE_GOOGLE');
+      for (let i = 0; i < 3; i++) expect((await f.post('/identities/link-password/start', { reauthTicket: ticket })).status).toBe(202);
+      const blocked = await f.post('/identities/link-password/start', { reauthTicket: ticket });
+      expect(blocked.status).toBe(429);
+      expect(blocked.body.error.code).toBe('OTP_RATE_LIMITED');
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(f.sender.sentRecords.filter(r => r.purpose === 'LINK_PASSWORD')).toHaveLength(3);
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
     } finally { f.runtime.dispose(); }
   }, 30000);
