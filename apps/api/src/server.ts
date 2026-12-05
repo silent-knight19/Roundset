@@ -11,6 +11,7 @@ import { MockReadinessProvider, type ReadinessProvider } from './core/readiness.
 import { SessionKeyring, SessionService } from './modules/auth/session/index.js';
 import { createPasswordAuthRuntime } from './modules/auth/password/runtime.js';
 import { MockEmailSender } from './modules/auth/email/mock-email.sender.js';
+import { createGoogleAuthRuntime } from './modules/auth/google/runtime.js';
 
 export const ALLOWLISTED_ERROR_CODES = new Set([
   'EADDRINUSE',
@@ -104,6 +105,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     catch (error) { passwordAuth.dispose(); throw error; }
   }
 
+  let googleAuth: ReturnType<typeof createGoogleAuthRuntime> | undefined;
+  if (config.AUTH_DEV_GOOGLE_ENABLED) {
+    try {
+      if (!passwordAuth) throw new Error('Google auth requires isolated database readiness');
+      googleAuth = createGoogleAuthRuntime({ config, connection: mongoose.connection, keyring,
+        assertReady: passwordAuth.assertReady });
+    } catch (err) { passwordAuth?.dispose(); throw err; }
+  }
+
   // 4. Create Express application
   const app = createApp({
     env: config,
@@ -111,6 +121,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     readinessProvider,
     sessionService,
     passwordAuth,
+    googleAuth,
   });
 
   const listenPort = options.port ?? config.PORT;
@@ -122,6 +133,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const onError = (err: Error) => {
       s.removeListener('listening', onListening);
       passwordAuth?.dispose();
+      void googleAuth?.dispose().catch(() => undefined);
 
       // R3-02: Release manager-owned connection listeners when HTTP startup fails
       if (
@@ -205,6 +217,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       });
 
       passwordAuth?.dispose();
+      await googleAuth?.dispose().catch(() => undefined);
 
       // Disconnect database dependencies
       if (mongoManager) {
