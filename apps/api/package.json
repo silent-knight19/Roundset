@@ -17,7 +17,7 @@
     "express": "5.3.0",
     "helmet": "8.3.0",
     "jose": "6.2.18",
-    "mongoose": "9.12.1",
+    "mongoose": "9.12.2",
     "pino": "10.4.0",
     "pino-http": "11.0.0",
     "zod": "4.6.7"
