@@ -572,6 +572,10 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(result.filter(r => r.status === 200)).toHaveLength(1);
       expect(result.every(r => [200, 400, 403, 409].includes(r.status))).toBe(true);
       expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id, provider: 'PASSWORD' })).toBe(1);
+      const linked = await getAuthIdentityModel(conn).findOne({ userId: f.user._id, provider: 'PASSWORD' }).orFail();
+      expect(linked.passwordHash).toMatch(/^\$argon2id\$/);
+      expect(await passwords.verifyPassword(newPassword, linked.passwordHash)).toBe(true);
+      expect(await passwords.verifyPassword(oldPassword, linked.passwordHash)).toBe(false);
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(1);
       expect(await getVerificationChallengeModel(conn).countDocuments({ userId: f.user._id, purpose: 'LINK_PASSWORD', state: 'CONSUMED' })).toBe(1);
     } finally { f.runtime.dispose(); }
@@ -627,6 +631,33 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect((await f.post('/password/change', body, f.second.token)).body.error.code).toBe('REAUTH_REQUIRED');
       expect((await getUserModel(conn).findById(f.user._id).orFail()).identityVersion).toBe(1);
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('rejects a ticket whose proving method is corrupted and leaves identity state intact', async () => {
+    const f = await fixture();
+    try {
+      const ticket = await f.issue('UNLINK_IDENTITY', 'PASSWORD', 'FIREBASE_GOOGLE');
+      await getReauthTicketModel(conn).updateOne({ userId: f.user._id, action: 'UNLINK_IDENTITY' },
+        { $set: { methodUsed: 'FIREBASE_GOOGLE' } });
+      const result = await f.post('/identities/FIREBASE_GOOGLE/unlink', { reauthTicket: ticket });
+      expect(result.status).toBe(403);
+      expect(result.body.error.code).toBe('REAUTH_REQUIRED');
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(2);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(2);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('rejects a malformed stored password hash as step-up proof', async () => {
+    const f = await fixture();
+    try {
+      await getAuthIdentityModel(conn).updateOne({ userId: f.user._id, provider: 'PASSWORD' },
+        { $set: { passwordHash: 'synthetic-invalid-encoded-hash' } });
+      const result = await f.post('/reauth', { action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: oldPassword });
+      expect(result.status).toBe(403);
+      expect(result.body.error.code).toBe('REAUTH_REQUIRED');
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
     } finally { f.runtime.dispose(); }
   }, 30000);
 
