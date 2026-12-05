@@ -220,8 +220,8 @@ export class SessionService {
         absoluteExpiresAt: { $gt: now },
         // The server-side clock also fences delay after dispatch to MongoDB.
         $expr: { $and: [
-          { $gt: ['$idleExpiresAt', '$NOW'] },
-          { $gt: ['$absoluteExpiresAt', '$NOW'] },
+          { $gt: ['$idleExpiresAt', '$$NOW'] },
+          { $gt: ['$absoluteExpiresAt', '$$NOW'] },
         ] },
       },
       {
