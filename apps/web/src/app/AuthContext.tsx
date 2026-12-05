@@ -149,6 +149,7 @@ export function AuthProvider({
         return;
       }
 
+      const initialFence = coordinator.captureFence();
       const { result, stale } = await coordinator.refresh(options);
 
       if (!mountedRef.current) {
@@ -156,7 +157,7 @@ export function AuthProvider({
       }
 
       // Stale async responses (e.g., completed after logout/logout-all) must never restore a session.
-      if (stale) {
+      if (stale || (result.kind === 'authenticated' && (!initialFence || !coordinator.isFenceCurrent(initialFence)))) {
         setState((prev) => {
           if (prev.status !== 'loading') {
             return prev;
@@ -336,9 +337,10 @@ export function AuthProvider({
     }
     if (outcome.result.kind !== 'success') return outcome.result;
     if (!mountedRef.current || !outcome.fence || !coordinator.isFenceCurrent(outcome.fence)) return { kind: 'aborted' };
-    accessTokenRef.current = outcome.result.data.accessToken;
-    setState(prev => ({ ...prev, status: 'authenticated', user: outcome.result.kind === 'success' ? outcome.result.data.user : null,
-      session: outcome.result.kind === 'success' ? outcome.result.data.session : null, reloginReason: null, error: null }));
+    const { data } = outcome.result;
+    accessTokenRef.current = data.accessToken;
+    setState(prev => ({ ...prev, status: 'authenticated', user: data.user,
+      session: data.session, reloginReason: null, error: null }));
     return { kind: 'success', data: undefined };
   }, [clearInMemorySession]);
 

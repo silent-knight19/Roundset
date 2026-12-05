@@ -70,6 +70,7 @@ export function IdentityManagementPage() {
 
   useEffect(() => {
     mounted.current = true;
+    resetFlow(); setProfile(null); setBusy(false);
     const controller = new AbortController();
     void prepareGoogleProofClient().then(value => { if (!controller.signal.aborted) setClient(value); });
     void readProfile(controller.signal);
@@ -77,7 +78,7 @@ export function IdentityManagementPage() {
       mounted.current = false; controller.abort(); operation.current?.abort();
       operation.current = null; pending.current = null;
     };
-  }, [readProfile, session?.id]);
+  }, [readProfile, resetFlow, session?.id]);
 
   useEffect(() => {
     if (!expiry) return;
@@ -156,6 +157,7 @@ export function IdentityManagementPage() {
         if (live(op)) await fail(op, identityError(result));
         return;
       }
+      if (flow !== 'link-google' && flow !== 'link-password') return;
       let earliest = deadline;
       if (flow === 'link-password') {
         const issuedBefore = Date.now();

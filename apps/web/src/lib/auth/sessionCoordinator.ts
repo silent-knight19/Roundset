@@ -21,19 +21,19 @@ export type AuthBroadcastEvent =
   | {
       type: 'LOGOUT';
       senderId: string;
-      boundary?: string;
+      boundary?: string | null;
     }
   | {
       type: 'LOGOUT_ALL';
       senderId: string;
-      boundary?: string;
+      boundary?: string | null;
     }
   | { type: 'SESSION_REPLACED'; senderId: string; boundary: string }
   | {
       type: 'SESSION_INVALIDATED';
       senderId: string;
       reason: 'replay_detected' | 'relogin_required' | 'uncertain_refresh';
-      boundary?: string;
+      boundary?: string | null;
     };
 
 export type CrossTabSyncStatus =
@@ -298,17 +298,20 @@ export class SessionCoordinator {
       };
       const timer = setTimeout(finishWaiting, DEFAULT_LOCK_TIMEOUT_MS);
       signal?.addEventListener('abort', finishWaiting, { once: true });
-      Promise.resolve(navigator.locks.request(AUTH_REFRESH_LOCK_NAME, async () => {
-        if (cancelled || signal?.aborted) return blocked;
-        acquired = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', finishWaiting);
-        return work();
-      })).then(resolve, () => {
+      const onLockError = () => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', finishWaiting);
         resolve(blocked);
-      });
+      };
+      try {
+        Promise.resolve(navigator.locks.request(AUTH_REFRESH_LOCK_NAME, async () => {
+          if (cancelled || signal?.aborted) return blocked;
+          acquired = true;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', finishWaiting);
+          return work();
+        })).then(resolve, onLockError);
+      } catch { onLockError(); }
     });
   }
 
@@ -412,6 +415,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'replay_detected',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
       return;
     }
@@ -425,6 +429,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'relogin_required',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
       return;
     }
@@ -438,6 +443,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'uncertain_refresh',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
     }
   }
@@ -672,6 +678,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'relogin_required',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
     }
 
