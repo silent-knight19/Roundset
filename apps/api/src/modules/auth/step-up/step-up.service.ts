@@ -78,7 +78,9 @@ export class StepUpService {
       idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
     }, null, opts).exec();
     if (!active) throw new UnauthorizedError();
-    const factors = await this.identities.find({ userId }, null, opts).exec();
+    // Credential hashes are not part of the general authorization context.
+    // Only PASSWORD proof verification may retrieve an encoded credential.
+    const factors = await this.identities.find({ userId }, { _id: 1, provider: 1, subject: 1 }, opts).exec();
     return { user, active, factors, email: user.emailNormalized };
   }
 
@@ -86,7 +88,11 @@ export class StepUpService {
     action: ReauthAction, target: string | null, method: ReauthMethod, session?: ClientSession) {
     if (!isValidReauthActionRule(action, target, method)) throw required();
     const factor = state.factors.find(x => x.provider === method);
-    if (!factor || (method === 'PASSWORD' && (!factor.passwordHash || factor.subject !== state.email))) throw required();
+    if (!factor || (method === 'PASSWORD' && factor.subject !== state.email)) throw required();
+    if (method === 'PASSWORD' && !(await this.identities.exists({
+      _id: factor._id, userId: state.user._id, provider: 'PASSWORD', subject: state.email,
+      passwordHash: { $type: 'string', $ne: '' },
+    }).session(session ?? null).exec())) throw required();
     if (action === 'LINK_GOOGLE' && state.factors.some(x => x.provider === 'FIREBASE_GOOGLE')) throw alreadyLinked();
     if (action === 'LINK_PASSWORD' && state.factors.some(x => x.provider === 'PASSWORD')) throw alreadyLinked();
     if (action === 'UNLINK_IDENTITY' && (state.factors.length < 2 || !state.factors.some(x => x.provider === target))) throw conflict();
@@ -150,9 +156,14 @@ export class StepUpService {
     const initial = await this.authority(claims);
     const factor = await this.checkAction(claims, initial, input.action, target, input.method);
     let googleProof: VerifiedGoogleProof | undefined;
+    let provenCredentialHash: string | undefined;
     if (input.method === 'PASSWORD') {
+      const credential = await this.identities.findOne({ _id: factor._id, userId: initial.user._id,
+        provider: 'PASSWORD', subject: initial.email }, { passwordHash: 1 }).exec();
+      if (!credential?.passwordHash) throw required();
+      provenCredentialHash = credential.passwordHash;
       try {
-        if (!(await passwords.verifyPassword(input.password, factor.passwordHash))) throw required();
+        if (!(await passwords.verifyPassword(input.password, provenCredentialHash))) throw required();
       } catch (err) {
         if (err instanceof PasswordHashPolicyError) throw required();
         throw err;
@@ -170,8 +181,11 @@ export class StepUpService {
       if (state.user.identityVersion !== initial.user.identityVersion || state.email !== initial.email ||
           expiresAt.getTime() <= Date.now() || (googleProof && !fresh(googleProof))) throw required();
       const current = await this.checkAction(claims, state, input.action, target, input.method, session);
-      if (!current._id.equals(factor._id) || current.subject !== factor.subject ||
-          current.passwordHash !== factor.passwordHash) throw required();
+      if (!current._id.equals(factor._id) || current.subject !== factor.subject) throw required();
+      if (input.method === 'PASSWORD' && (!provenCredentialHash || !(await this.identities.exists({
+        _id: current._id, userId: state.user._id, provider: 'PASSWORD', subject: state.email,
+        passwordHash: provenCredentialHash,
+      }).session(session).exec()))) throw required();
       await this.fence(claims, state, session);
       if (expiresAt.getTime() <= Date.now() || (googleProof && !fresh(googleProof))) throw required();
       await this.tickets.create([{
@@ -253,17 +267,19 @@ export class StepUpService {
     });
   }
 
-  private binding(ctx: Awaited<ReturnType<StepUpService['ticket']>>): LinkBinding {
-    return { purpose: 'LINK_PASSWORD', emailNormalized: ctx.state.email, userId: ctx.state.user._id,
-      sessionId: ctx.ticket.sessionId, reauthTicketDigest: ctx.ticketDigest };
+  private async linkBinding(claims: AccessTokenPayload, ticketValue: string): Promise<LinkBinding> {
+    const { state, ticket, ticketDigest } = await this.ticket(claims, ticketValue, 'LINK_PASSWORD', null);
+    // Only server-verified subject and ticket metadata cross the OTP boundary.
+    // Neither the password proof nor its encoded hash is part of this object.
+    return { purpose: 'LINK_PASSWORD', emailNormalized: state.email, userId: state.user._id,
+      sessionId: ticket.sessionId, reauthTicketDigest: ticketDigest };
   }
 
   async startLinkPassword(claims: AccessTokenPayload, input: LinkPasswordStartRequest, ip: string): Promise<void> {
     const { otp, rateLimits, emailSender } = this.options;
     await rateLimits.consumeOrThrow('LINK_PASSWORD_IP', ip);
     await rateLimits.consumeOrThrow('LINK_PASSWORD_USER', claims.sub);
-    const ctx = await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null);
-    const binding = this.binding(ctx);
+    const binding = await this.linkBinding(claims, input.reauthTicket);
     const issued = await otp.issueChallenge(binding);
     // Check ticket/authority once more before external delivery. A subsequent
     // state change cannot authorize completion: ticket/version/OTP bind there.
@@ -279,8 +295,7 @@ export class StepUpService {
 
   async linkPassword(claims: AccessTokenPayload, input: LinkPasswordRequest, requestId: string) {
     const { connection, otp, hmacSecret, passwords } = this.options;
-    const pre = await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null);
-    const binding = this.binding(pre);
+    const binding = await this.linkBinding(claims, input.reauthTicket);
     const challenge = await getVerificationChallengeModel(connection).findOne({
       purpose: 'LINK_PASSWORD', subjectDigest: computeSubjectDigest(hmacSecret, binding),
       userId: binding.userId, sessionId: binding.sessionId, reauthTicketDigest: binding.reauthTicketDigest,

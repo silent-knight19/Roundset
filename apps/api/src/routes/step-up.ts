@@ -11,6 +11,7 @@ import { getRequestId } from '../core/request-id.js';
 import { createOriginAndFetchMetadataMiddleware } from '../modules/auth/session/middleware.js';
 import { serializeClearCookies } from '../modules/auth/session/cookies.js';
 import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/rate-limit/types.js';
+import { InProcessFloodShedder, createFloodShedderMiddleware } from '../modules/auth/rate-limit/flood-shedder.js';
 import type { StepUpService } from '../modules/auth/step-up/step-up.service.js';
 import type { AccessTokenPayload } from '../modules/auth/session/types.js';
 
@@ -19,16 +20,19 @@ export interface StepUpRouteServices {
   assertReady(): Promise<void>;
 }
 export function createStepUpRouter(options: {
-  allowedOrigin: string; flood: RequestHandler; isProduction: boolean; services?: StepUpRouteServices;
+  allowedOrigin: string; admission: InProcessFloodShedder; isProduction: boolean; services?: StepUpRouteServices;
 }): Router {
   const router = Router();
   const origin = createOriginAndFetchMetadataMiddleware(options.allowedOrigin);
+  // Construct admission from the shared concrete limiter, rather than accept
+  // an arbitrary middleware that could accidentally omit rate limiting.
+  const flood = createFloodShedderMiddleware(options.admission);
   const parse = json({ limit: JSON_BODY_LIMIT_BYTES });
   const noStore: RequestHandler = (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); };
   let active = 0;
   function route<S extends z.ZodType>(path: string, schema: S,
     handler: (service: StepUpService, claims: AccessTokenPayload, body: z.infer<S>, req: Request, res: Response) => Promise<void>) {
-    router.post(path, noStore, origin, options.flood, parse, async (req, res, next) => {
+    router.post(path, noStore, origin, flood, parse, async (req, res, next) => {
       try {
         const input = schema.safeParse(req.body);
         if (!input.success) {

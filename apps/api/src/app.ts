@@ -15,7 +15,7 @@ import { createIngressMiddleware } from './core/ingress.js';
 import { SessionKeyring, SessionService } from './modules/auth/session/index.js';
 import { createV1Router } from './routes/index.js';
 import { createAuthRouter, type GoogleAuthRouteServices } from './routes/auth.js';
-import { createFloodShedderMiddleware } from './modules/auth/rate-limit/flood-shedder.js';
+import { InProcessFloodShedder, createFloodShedderMiddleware } from './modules/auth/rate-limit/flood-shedder.js';
 import { createPasswordAuthRouter, type PasswordAuthRouteServices } from './routes/password-auth.js';
 import { createStepUpRouter, type StepUpRouteServices } from './routes/step-up.js';
 
@@ -70,7 +70,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // 7. One shared per-process flood budget for authentication mutations.
   // Both routers perform Origin, admission and bounded JSON parsing in
   // that order. Switching auth endpoints cannot reset the budget.
-  const authFlood = createFloodShedderMiddleware();
+  const authAdmission = new InProcessFloodShedder();
+  const authFlood = createFloodShedderMiddleware(authAdmission);
   app.use('/api/v1/auth', createPasswordAuthRouter({
     allowedOrigin: config.WEB_ORIGIN,
     isProduction: config.NODE_ENV === 'production',
@@ -86,7 +87,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   }));
 
   app.use('/api/v1/auth', createStepUpRouter({
-    allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', flood: authFlood,
+    allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
     services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
   }));
 
