@@ -95,61 +95,60 @@ describe('Server Startup & Lifecycle Hardening (R1-02, R2-01, R2-02, R2-03)', ()
   });
 
   it('R2-02 & R3-02: Rejects startup cleanly on EADDRINUSE, cleans up manager-owned listeners, preserves external listeners, and skips database connection', async () => {
-    // 1. Occupy an ephemeral port with a raw net server
+    // Match the LOCAL application's exact IPv4 bind address. On macOS an
+    // unspecified bind can occupy IPv6 without blocking 127.0.0.1.
     const blockerServer = net.createServer();
-    const occupiedPort = await new Promise<number>((resolve) => {
-      blockerServer.listen(0, () => {
-        const addr = blockerServer.address() as net.AddressInfo;
-        resolve(addr.port);
+    const occupiedPort = await new Promise<number>((resolve, reject) => {
+      blockerServer.once('error', reject);
+      blockerServer.listen(0, '127.0.0.1', () => {
+        blockerServer.removeListener('error', reject);
+        resolve((blockerServer.address() as net.AddressInfo).port);
       });
     });
 
-    // 2. Register an unrelated external listener on mongoose.connection to verify isolation
     const externalListener = () => {};
     mongoose.connection.on('disconnected', externalListener);
     const baselineDisconnectedCount = mongoose.connection.listenerCount('disconnected');
     const baselineReconnectedCount = mongoose.connection.listenerCount('reconnected');
     const baselineErrorCount = mongoose.connection.listenerCount('error');
-
-    // 3. Create test-controlled MongoManager
     const mongoManager = new MongoManager();
     const connectSpy = vi.spyOn(mongoManager, 'connect');
 
-    // Listeners are attached to mongoose.connection upon creation (+1 each)
-    expect(mongoose.connection.listenerCount('disconnected')).toBe(baselineDisconnectedCount + 1);
+    try {
+      expect(mongoose.connection.listenerCount('disconnected')).toBe(baselineDisconnectedCount + 1);
+      const env = loadEnv({
+        NODE_ENV: 'development',
+        PORT: 8787,
+        WEB_ORIGIN: 'http://localhost:5173',
+        INGRESS_MODE: 'LOCAL',
+        MOCK_DATABASE: false,
+        MONGODB_URI: 'mongodb://localhost:27017/eaddrinuse_db',
+      });
 
-    const env = loadEnv({
-      NODE_ENV: 'development',
-      PORT: 8787,
-      WEB_ORIGIN: 'http://localhost:5173',
-      MOCK_DATABASE: false,
-      MONGODB_URI: 'mongodb://localhost:27017/eaddrinuse_db',
-    });
+      // Assert the precise bind error, not merely any rejection. If startup
+      // unexpectedly succeeds, keep its handle for afterEach cleanup instead
+      // of dumping the entire live server/DB object into assertion output.
+      let startupError: unknown;
+      try {
+        runningServer = await startServer({ env, mongoManager, port: occupiedPort });
+      } catch (error) {
+        startupError = error;
+      }
 
-    // 4. Attempt startup on occupied port - must reject cleanly
-    await expect(
-      startServer({
-        env,
-        mongoManager,
-        port: occupiedPort,
-      })
-    ).rejects.toThrow();
-
-    // 5. Verification:
-    // a) No database connection attempt was made
-    expect(connectSpy).not.toHaveBeenCalled();
-
-    // b) Manager-owned listeners were cleanly removed
-    expect(mongoose.connection.listenerCount('disconnected')).toBe(baselineDisconnectedCount);
-    expect(mongoose.connection.listenerCount('reconnected')).toBe(baselineReconnectedCount);
-    expect(mongoose.connection.listenerCount('error')).toBe(baselineErrorCount);
-
-    // c) Unrelated external listener is still registered
-    expect(mongoose.connection.listeners('disconnected')).toContain(externalListener);
-
-    // Clean up
-    mongoose.connection.removeListener('disconnected', externalListener);
-    await new Promise<void>((resolve) => blockerServer.close(() => resolve()));
+      expect(startupError).toMatchObject({ code: 'EADDRINUSE' });
+      expect(connectSpy).not.toHaveBeenCalled();
+      expect(mongoose.connection.listenerCount('disconnected')).toBe(baselineDisconnectedCount);
+      expect(mongoose.connection.listenerCount('reconnected')).toBe(baselineReconnectedCount);
+      expect(mongoose.connection.listenerCount('error')).toBe(baselineErrorCount);
+      expect(mongoose.connection.listeners('disconnected')).toContain(externalListener);
+    } finally {
+      connectSpy.mockRestore();
+      mongoManager.removeConnectionListeners();
+      mongoose.connection.removeListener('disconnected', externalListener);
+      await new Promise<void>((resolve, reject) => {
+        blockerServer.close(error => error ? reject(error) : resolve());
+      });
+    }
   });
 
   it('R2-03: Repeated calls to stop() are safe and idempotent', async () => {
