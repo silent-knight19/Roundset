@@ -76,6 +76,7 @@ describe.skipIf(!enabled)('P2-AUTH-03b replica-set HTTP lifecycle', () => {
       post('/verify-email').set('Cookie', receipt).send({ registrationId, code })
     ));
     expect(verified.map(res => res.status).sort()).toEqual([204, 400]);
+    expect(verified.find(res => res.status === 400)?.body.error.code).toBe('OTP_INVALID');
     const user = await users.findOne({ emailNormalized: email }).orFail();
     expect(await identities.countDocuments({ userId: user._id, provider: 'PASSWORD' })).toBe(1);
     const first = await post('/login').send({ email, password });
@@ -93,6 +94,7 @@ describe.skipIf(!enabled)('P2-AUTH-03b replica-set HTTP lifecycle', () => {
       post('/password/reset').send({ email, code: recoveryCode, newPassword })
     ));
     expect(resets.map(res => res.status).sort()).toEqual([204, 400]);
+    expect(resets.find(res => res.status === 400)?.body.error.code).toBe('OTP_INVALID');
     const changed = await users.findById(user._id).orFail();
     expect(changed.identityVersion).toBe(user.identityVersion + 1);
     expect(changed.sessionEpoch).toBe(user.sessionEpoch + 1);
@@ -189,27 +191,53 @@ describe.skipIf(!enabled)('P2-AUTH-03b replica-set HTTP lifecycle', () => {
     const users = getUserModel(conn!);
     const identities = getAuthIdentityModel(conn!);
     const sessions = getSessionModel(conn!);
-    const subject = await users.findOne({ emailNormalized: email }).orFail();
+    // Own fixture: a failed lifecycle test must not silently leave this
+    // race test using an unexpected password or incomplete registration.
+    const raceEmail = 'race-' + randomBytes(12).toString('hex') + '@example.test';
+    const post = (path: string) => request(app).post('/api/v1/auth' + path).set('Origin', origin);
+    const registration = await post('/register').send({
+      email: raceEmail, password: newPassword, consentVersion: env.POLICY_CONSENT_VERSION,
+    });
+    expect(registration.status).toBe(202);
+    const registrationId = registration.body.data.registrationId as string;
+    const receipt = registration.headers['set-cookie'][0].split(';')[0];
+    const code = sender.getTestOtp(registrationId);
+    expect(code).toMatch(/^\d{6}$/);
+    expect((await post('/verify-email').set('Cookie', receipt).send({ registrationId, code })).status).toBe(204);
+    const subject = await users.findOne({ emailNormalized: raceEmail }).orFail();
+    expect((await post('/login').send({ email: raceEmail, password: newPassword })).status).toBe(200);
+    expect(await sessions.countDocuments({ userId: subject._id, status: 'ACTIVE' })).toBe(1);
     const secret = randomBytes(32).toString('hex');
     const passwords = createPasswordService();
     const rateLimits = new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(conn!), hmacSecret: secret });
     const otp = new OtpChallengeService({ challengeModel: getVerificationChallengeModel(conn!), hmacSecret: secret });
     const recovery = new PasswordRecoveryService({ connection: conn!, passwords, otp, rateLimits, emailSender: sender,
       hmacSecret: secret, emailAvailable: () => true });
-    await recovery.forgot({ email }, 'race-forgot');
-    const record = sender.sentRecords.filter(x => x.purpose === 'RESET_PASSWORD').at(-1)!;
-    const recoveryCode = sender.getTestOtp(record.correlationId)!;
+    const sendCount = sender.sentRecords.length;
+    await recovery.forgot({ email: raceEmail }, 'race-forgot');
+    const records = sender.sentRecords.slice(sendCount).filter(x => x.purpose === 'RESET_PASSWORD');
+    expect(records).toHaveLength(1);
+    const recoveryCode = sender.getTestOtp(records[0].correlationId)!;
+    expect(recoveryCode).toMatch(/^\d{6}$/);
     const verify = passwords.verifyPassword.bind(passwords);
+    let resetCommitted = false;
     passwords.verifyPassword = async (candidate, hash) => {
       const valid = await verify(candidate, hash);
-      if (valid) await recovery.reset({ email, code: recoveryCode, newPassword: 'third-synthetic-password!' }, 'race-reset');
+      if (valid) {
+        await recovery.reset({ email: raceEmail, code: recoveryCode, newPassword: 'third-synthetic-password!' }, 'race-reset');
+        resetCommitted = true;
+      }
       return valid;
     };
     const keyring = new SessionKeyring(env);
     const login = new PasswordLoginService({ connection: conn!, config: env, keyring, passwords, rateLimits });
     const previousCount = await sessions.countDocuments({ userId: subject._id });
-    await expect(login.login({ email, password: newPassword }, 'race-login', '00000000-0000-4000-8000-000000000005', false))
+    await expect(login.login({ email: raceEmail, password: newPassword }, 'race-login', '00000000-0000-4000-8000-000000000005', false))
       .rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' });
+    expect(resetCommitted).toBe(true);
+    const changed = await users.findById(subject._id).orFail();
+    expect(changed.identityVersion).toBe(subject.identityVersion + 1);
+    expect(changed.sessionEpoch).toBe(subject.sessionEpoch + 1);
     expect(await sessions.countDocuments({ userId: subject._id })).toBe(previousCount);
     expect(await sessions.countDocuments({ userId: subject._id, status: 'ACTIVE' })).toBe(0);
     const credential = await identities.findOne({ userId: subject._id, provider: 'PASSWORD' }).orFail();
