@@ -2,6 +2,14 @@ import {
   ApiErrorResponseSchema,
   AuthMetaResponseSchema,
   SessionResponseSchema,
+  AuthErrorCodeSchema, AuthProviderSchema, GoogleExchangeRequestSchema, LoginRequestSchema, GetMeResponseSchema,
+  ReauthRequestSchema, ReauthResponseSchema, LinkGoogleRequestSchema,
+  LinkPasswordStartRequestSchema, GenericMessageResponseSchema,
+  LinkPasswordRequestSchema, LinkIdentityResponseSchema, UnlinkIdentityRequestSchema,
+  type GoogleExchangeRequest, type LoginRequest, type GetMeResponse, type ReauthRequest, type LinkGoogleRequest,
+  type LinkPasswordStartRequest, type LinkPasswordRequest, type UnlinkIdentityRequest,
+  type AuthProvider, type AuthErrorCode, type ReauthResponseData, type LinkIdentityResponseData,
+  type GenericMessageResponseData,
   type AuthMetaResponseData,
   type ResponseMeta,
   type SessionData,
@@ -63,6 +71,7 @@ interface DeadlineFetchResult {
   status?: number;
   json?: unknown;
   jsonParseError?: boolean;
+  retryAfterSeconds?: number;
   error?: string;
 }
 
@@ -101,6 +110,11 @@ async function fetchAuthWithDeadline(
       signal: controller.signal,
     });
 
+    // Do not accept unbounded or nonnumeric retry intervals from an upstream.
+    const retryHeader = response.headers?.get('Retry-After');
+    const seconds = retryHeader && /^\d{1,7}$/.test(retryHeader) ? Number(retryHeader) : undefined;
+    const retryAfterSeconds = seconds !== undefined && seconds > 0 ? seconds : undefined;
+
     // 204 No Content has no JSON body
     if (response.status === 204) {
       return {
@@ -121,6 +135,7 @@ async function fetchAuthWithDeadline(
         kind: 'response',
         afterDispatch: true,
         status: response.status,
+        retryAfterSeconds,
         jsonParseError: true,
         error: 'Failed to parse JSON response body',
       };
@@ -130,6 +145,7 @@ async function fetchAuthWithDeadline(
       kind: 'response',
       afterDispatch: true,
       status: response.status,
+      retryAfterSeconds,
       json: rawJson,
     };
   } catch (err: unknown) {
@@ -462,4 +478,143 @@ export async function logoutAllSessions(
     status,
     error: apiErr.message ?? `Logout-all endpoint returned HTTP ${status}`,
   };
+}
+
+/** FE-03 transport only. A successful HTTP response is not installed into
+ * AuthContext by this module. The eventual popup/session owner must serialize
+ * cookie-changing requests with SessionCoordinator and discard stale results.
+ * Never persist a Firebase ID token, ticket, password or app access token here.
+ */
+export type IdentityMutationResult<T> =
+  | { kind: 'success'; data: T }
+  | { kind: 'rejected'; status: number; code?: AuthErrorCode; retryAfterSeconds?: number }
+  | { kind: 'invalid_input' }
+  | { kind: 'aborted' }
+  | { kind: 'uncertain'; reason: 'timeout' | 'network' | 'aborted_after_dispatch' | 'invalid_response' | 'server_error' };
+
+type SafeParser<T> = {
+  safeParse(value: unknown): { success: true; data: T } | { success: false };
+};
+
+async function identityMutation<I, O>(
+  path: string, input: unknown, requestSchema: SafeParser<I>,
+  expectedStatus: number, responseSchema: SafeParser<{ data: O }> | null,
+  options: AuthRequestOptions | undefined, authorization: { bearer: string } | null,
+): Promise<IdentityMutationResult<O>> {
+  const parsedInput = requestSchema.safeParse(input);
+  if (!parsedInput.success || (authorization && (
+    !authorization.bearer || authorization.bearer.length > 16384 || /\s/.test(authorization.bearer)
+  ))) return { kind: 'invalid_input' };
+  const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
+  if (authorization) headers.Authorization = 'Bearer ' + authorization.bearer;
+  const response = await fetchAuthWithDeadline('/api/v1/auth' + path, {
+    method: 'POST', headers, body: JSON.stringify(parsedInput.data), redirect: 'error', cache: 'no-store',
+  }, options);
+  // Sensitive mutations are deliberately not retried. A network or server
+  // failure may happen after commit; callers must reconcile, not replay proof.
+  if (response.kind === 'aborted') return response.afterDispatch
+    ? { kind: 'uncertain', reason: 'aborted_after_dispatch' } : { kind: 'aborted' };
+  if (response.kind === 'offline') return { kind: 'uncertain', reason: 'network' };
+  if (response.kind === 'timeout') return { kind: 'uncertain', reason: 'timeout' };
+  const status = response.status ?? 0;
+  if (status >= 500) return { kind: 'uncertain', reason: 'server_error' };
+  if (status !== expectedStatus) {
+    if (status < 400 || status >= 500) return { kind: 'uncertain', reason: 'invalid_response' };
+    const known = AuthErrorCodeSchema.safeParse(parseApiError(response.json).code);
+    return { kind: 'rejected', status, ...(known.success ? { code: known.data } : {}),
+      ...(status === 429 && response.retryAfterSeconds !== undefined ? { retryAfterSeconds: response.retryAfterSeconds } : {}) };
+  }
+  if (!responseSchema) return { kind: 'success', data: undefined as O };
+  const parsed = responseSchema.safeParse(response.json);
+  if (!parsed.success) return { kind: 'uncertain', reason: 'invalid_response' };
+  return { kind: 'success', data: parsed.data.data };
+}
+
+/** Returning Google users may omit consentVersion. Do not infer acceptance
+ * from clicking a sign-in button, or auto-retry CONSENT_REQUIRED. */
+export async function exchangeGoogleProof(
+  input: GoogleExchangeRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<SessionData>> {
+  const result = await identityMutation('/google/exchange', input, GoogleExchangeRequestSchema, 200,
+    SessionResponseSchema, options, null);
+  if (result.kind === 'success' && (!result.data.user.emailVerified || result.data.user.accountStatus !== 'ACTIVE')) {
+    return { kind: 'uncertain', reason: 'invalid_response' };
+  }
+  return result;
+}
+
+export async function requestReauthTicket(
+  bearer: string, input: ReauthRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<ReauthResponseData>> {
+  const result = await identityMutation('/reauth', input, ReauthRequestSchema, 200, ReauthResponseSchema, options, { bearer });
+  if (result.kind === 'success' && Date.parse(result.data.expiresAt) <= Date.now()) {
+    return { kind: 'uncertain', reason: 'invalid_response' };
+  }
+  return result;
+}
+
+export async function linkGoogleIdentity(
+  bearer: string, input: LinkGoogleRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<LinkIdentityResponseData>> {
+  const result = await identityMutation('/identities/link-google', input, LinkGoogleRequestSchema, 200,
+    LinkIdentityResponseSchema, options, { bearer });
+  return result.kind === 'success' && result.data.provider !== 'FIREBASE_GOOGLE'
+    ? { kind: 'uncertain', reason: 'invalid_response' } : result;
+}
+
+export function startPasswordLink(
+  bearer: string, input: LinkPasswordStartRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<GenericMessageResponseData>> {
+  return identityMutation('/identities/link-password/start', input, LinkPasswordStartRequestSchema, 202,
+    GenericMessageResponseSchema, options, { bearer });
+}
+
+export async function completePasswordLink(
+  bearer: string, input: LinkPasswordRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<LinkIdentityResponseData>> {
+  const result = await identityMutation('/identities/link-password', input, LinkPasswordRequestSchema, 200,
+    LinkIdentityResponseSchema, options, { bearer });
+  return result.kind === 'success' && result.data.provider !== 'PASSWORD'
+    ? { kind: 'uncertain', reason: 'invalid_response' } : result;
+}
+
+export function unlinkIdentity(
+  bearer: string, provider: AuthProvider, input: UnlinkIdentityRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<void>> {
+  const parsed = AuthProviderSchema.safeParse(provider);
+  if (!parsed.success) return Promise.resolve({ kind: 'invalid_input' });
+  // Only closed provider enums become part of the URL. Successful 204 revokes
+  // all sessions; the eventual UI must clear in-memory state across tabs.
+  return identityMutation('/identities/' + parsed.data + '/unlink', input, UnlinkIdentityRequestSchema, 204,
+    null, options, { bearer });
+}
+
+export async function loginWithPassword(
+  input: LoginRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<SessionData>> {
+  const result = await identityMutation('/login', input, LoginRequestSchema, 200,
+    SessionResponseSchema, options, null);
+  return result.kind === 'success' && (!result.data.user.emailVerified || result.data.user.accountStatus !== 'ACTIVE')
+    ? { kind: 'uncertain', reason: 'invalid_response' } : result;
+}
+
+/** Read-only existing auth.v1 self projection; no user ID supplied by client. */
+export async function getIdentityProfile(
+  bearer: string, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<GetMeResponse['data']>> {
+  if (!bearer || bearer.length > 16384 || /\s/.test(bearer)) return { kind: 'invalid_input' };
+  const result = await fetchAuthWithDeadline('/api/v1/me', {
+    method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer ' + bearer },
+    redirect: 'error', cache: 'no-store',
+  }, options);
+  if (result.kind === 'aborted') return { kind: 'aborted' };
+  if (result.kind === 'timeout') return { kind: 'uncertain', reason: 'timeout' };
+  if (result.kind === 'offline') return { kind: 'uncertain', reason: 'network' };
+  const status = result.status ?? 0;
+  if (status !== 200) {
+    const code = AuthErrorCodeSchema.safeParse(parseApiError(result.json).code);
+    return { kind: 'rejected', status, ...(code.success ? { code: code.data } : {}) };
+  }
+  const parsed = GetMeResponseSchema.safeParse(result.json);
+  return parsed.success ? { kind: 'success', data: parsed.data.data } : { kind: 'uncertain', reason: 'invalid_response' };
 }

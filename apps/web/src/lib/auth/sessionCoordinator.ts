@@ -6,26 +6,34 @@ import {
   type LogoutAllResult,
   type LogoutResult,
   type RefreshSessionResult,
+  type IdentityMutationResult,
 } from './authClient';
 
 export const AUTH_REFRESH_LOCK_NAME = 'roundset:auth:refresh';
 export const AUTH_BROADCAST_CHANNEL_NAME = 'roundset:auth:channel';
 export const AUTH_SYNC_MARKER_KEY = 'roundset:auth:sync_marker';
+// Noncredential random event boundary; never a user ID, session ID or token.
+export const AUTH_SESSION_BOUNDARY_KEY = 'roundset:auth:boundary';
+export interface SessionFence { generation: number; boundary: string | null }
 export const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 
 export type AuthBroadcastEvent =
   | {
       type: 'LOGOUT';
       senderId: string;
+      boundary?: string | null;
     }
   | {
       type: 'LOGOUT_ALL';
       senderId: string;
+      boundary?: string | null;
     }
+  | { type: 'SESSION_REPLACED'; senderId: string; boundary: string }
   | {
       type: 'SESSION_INVALIDATED';
       senderId: string;
       reason: 'replay_detected' | 'relogin_required' | 'uncertain_refresh';
+      boundary?: string | null;
     };
 
 export type CrossTabSyncStatus =
@@ -67,6 +75,11 @@ export function isWebLocksSupported(): boolean {
 
 export function isBroadcastChannelSupported(): boolean {
   return typeof BroadcastChannel !== 'undefined';
+}
+
+function readBoundary(): string | null | undefined {
+  try { return localStorage.getItem(AUTH_SESSION_BOUNDARY_KEY); }
+  catch { return undefined; }
 }
 
 function writeCrossTabSyncMarker(marker: CrossTabSyncMarker): boolean {
@@ -174,9 +187,23 @@ export class SessionCoordinator {
     promise: Promise<RefreshSessionResult>;
   } | null = null;
   private generation = 0;
+  private knownBoundary = readBoundary();
+  private explicitInFlight = false;
   private inMemoryUnresolvedState: CrossTabSyncStatus | null = null;
   private channel: BroadcastChannel | null = null;
   private callbacks: SessionCoordinatorCallbacks | null = null;
+
+  // Storage events carry no authority or credentials. Read the actual
+  // current boundary rather than trusting delayed event payloads.
+  private readonly onBoundaryStorage = (event: StorageEvent) => {
+    if (event.key !== AUTH_SESSION_BOUNDARY_KEY && event.key !== null) return;
+    const boundary = readBoundary();
+    if (boundary === this.knownBoundary) return;
+    this.knownBoundary = boundary;
+    this.inMemoryUnresolvedState = 'relogin_required';
+    this.bumpGeneration();
+    this.callbacks?.onExternalInvalidation('relogin_required');
+  };
 
   public readonly crossTabSupported: boolean;
 
@@ -197,7 +224,17 @@ export class SessionCoordinator {
           return;
         }
 
-        if (msg.type === 'LOGOUT') {
+        // Ignore delayed notifications for a superseded cookie boundary.
+        if (msg.boundary !== undefined && msg.boundary !== readBoundary()) return;
+        const alreadyObserved = msg.boundary !== undefined && msg.boundary === this.knownBoundary;
+        if (msg.boundary !== undefined) this.knownBoundary = msg.boundary;
+
+        if (msg.type === 'SESSION_REPLACED') {
+          if (alreadyObserved) return;
+          this.inMemoryUnresolvedState = 'relogin_required';
+          this.bumpGeneration();
+          this.callbacks?.onExternalInvalidation('relogin_required');
+        } else if (msg.type === 'LOGOUT') {
           this.inMemoryUnresolvedState = null;
           this.bumpGeneration();
           this.callbacks?.onExternalLogout('logout');
@@ -223,14 +260,122 @@ export class SessionCoordinator {
   public attachCallbacks(callbacks: SessionCoordinatorCallbacks): void {
     this.callbacks = callbacks;
     this.ensureChannel();
+    if (typeof window !== 'undefined') window.addEventListener('storage', this.onBoundaryStorage);
   }
 
   public dispose(): void {
+    if (typeof window !== 'undefined') window.removeEventListener('storage', this.onBoundaryStorage);
     if (this.channel) {
       this.channel.close();
       this.channel = null;
     }
     this.callbacks = null;
+  }
+
+  public hasCurrentBoundary(): boolean {
+    return this.knownBoundary === readBoundary();
+  }
+
+  public captureFence(): SessionFence | null {
+    const boundary = readBoundary();
+    if (boundary === undefined || boundary !== this.knownBoundary) return null;
+    return { generation: this.generation, boundary };
+  }
+
+  public isFenceCurrent(fence: SessionFence): boolean {
+    return fence.generation === this.generation && fence.boundary === readBoundary();
+  }
+
+  private publishBoundary(): string | undefined {
+    const next = createTabId();
+    try {
+      localStorage.setItem(AUTH_SESSION_BOUNDARY_KEY, next);
+      this.knownBoundary = next;
+      return next;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Waiters that time out or abort cannot dispatch later. Cookie writers share
+   * the existing refresh Web Lock; unlike refresh, explicit sign-in/unlink
+   * fails closed when coordination is unavailable. */
+  private withCookieLock<T>(work: () => Promise<T>, blocked: T, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted || !isWebLocksSupported()) return Promise.resolve(blocked);
+    return new Promise<T>(resolve => {
+      let cancelled = false;
+      let acquired = false;
+      const finishWaiting = () => {
+        if (acquired) return;
+        cancelled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finishWaiting);
+        resolve(blocked);
+      };
+      const timer = setTimeout(finishWaiting, DEFAULT_LOCK_TIMEOUT_MS);
+      signal?.addEventListener('abort', finishWaiting, { once: true });
+      const onLockError = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finishWaiting);
+        resolve(blocked);
+      };
+      try {
+        Promise.resolve(navigator.locks.request(AUTH_REFRESH_LOCK_NAME, async () => {
+          if (cancelled || signal?.aborted) return blocked;
+          acquired = true;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', finishWaiting);
+          return work();
+        })).then(resolve, onLockError);
+      } catch { onLockError(); }
+    });
+  }
+
+  /** Only a validated, explicitly requested session mutation can clear a
+   * prior uncertainty marker. Never retry an ambiguous cookie write. */
+  public async explicitMutation<T>(
+    fence: SessionFence, kind: 'login' | 'unlink',
+    request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal,
+  ): Promise<{ result: IdentityMutationResult<T>; fence: SessionFence | null }> {
+    const blocked = { result: { kind: 'aborted' } as const, fence: null };
+    if (!this.crossTabSupported || this.explicitInFlight || !this.isFenceCurrent(fence)) return blocked;
+    this.explicitInFlight = true;
+    try {
+      return await this.withCookieLock(async () => {
+        if (signal?.aborted || !this.isFenceCurrent(fence)) return blocked;
+        const prior = readCrossTabSyncMarker();
+        if (!prior.ok || !writeCrossTabSyncMarker({ status: 'in_progress', at: Date.now() })) return blocked;
+        let result: IdentityMutationResult<T>;
+        try { result = await request(); }
+        catch { result = { kind: 'uncertain', reason: 'network' }; }
+
+        // A definitive rejection did not change cookies. Restore the previous
+        // unresolved marker rather than treating failed proof as fresh login.
+        if (result.kind !== 'success' && result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
+          const restored = prior.marker ? writeCrossTabSyncMarker(prior.marker) : clearCrossTabSyncMarker();
+          if (restored) return { result, fence: this.captureFence() };
+          result = { kind: 'uncertain', reason: 'invalid_response' };
+        }
+        const current = this.isFenceCurrent(fence);
+        this.bumpGeneration();
+        const boundary = this.publishBoundary();
+        if (result.kind === 'success' && current && boundary !== undefined && !signal?.aborted &&
+            clearCrossTabSyncMarker()) {
+          this.inMemoryUnresolvedState = null;
+          this.broadcast(kind === 'login'
+            ? { type: 'SESSION_REPLACED', senderId: this.tabId, boundary }
+            : { type: 'LOGOUT_ALL', senderId: this.tabId, boundary });
+          return { result, fence: this.captureFence() };
+        }
+        this.inMemoryUnresolvedState = 'uncertain';
+        writeCrossTabSyncMarker({ status: 'uncertain', at: Date.now() });
+        this.broadcast({ type: 'SESSION_INVALIDATED', senderId: this.tabId,
+          reason: 'uncertain_refresh', ...(boundary !== undefined ? { boundary } : {}) });
+        return { result: { kind: 'uncertain', reason: 'invalid_response' } as const, fence: null };
+      }, blocked, signal);
+    } finally {
+      this.explicitInFlight = false;
+    }
   }
 
   public getGeneration(): number {
@@ -286,6 +431,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'replay_detected',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
       return;
     }
@@ -299,6 +445,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'relogin_required',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
       return;
     }
@@ -312,6 +459,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'uncertain_refresh',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
     }
   }
@@ -324,6 +472,9 @@ export class SessionCoordinator {
       return Promise.resolve({ kind: 'aborted' });
     }
 
+    if (!this.hasCurrentBoundary()) {
+      return Promise.resolve({ kind: 'relogin_required', status: 403, error: 'Session changed in another tab. Sign in again.' });
+    }
     if (this.inMemoryUnresolvedState) {
       return Promise.resolve(markerToBlockedResult(this.inMemoryUnresolvedState));
     }
@@ -383,7 +534,7 @@ export class SessionCoordinator {
       Promise.resolve(
         navigator.locks.request(AUTH_REFRESH_LOCK_NAME, async () => {
           // Timed-out or cancelled waiters must never dispatch after lock acquisition.
-          if (waiterCancelled || settled || this.generation !== opGeneration) {
+          if (waiterCancelled || settled || this.generation !== opGeneration || !this.hasCurrentBoundary()) {
             return { kind: 'aborted' } satisfies RefreshSessionResult;
           }
 
@@ -426,7 +577,7 @@ export class SessionCoordinator {
           }
 
           const res = await refreshSession(options);
-          if (this.generation === opGeneration) {
+          if (this.generation === opGeneration && this.hasCurrentBoundary()) {
             this.resolveRotationMarker(res, true);
           }
           return res;
@@ -466,7 +617,7 @@ export class SessionCoordinator {
       const joinedOp = this.inFlightRefresh;
       return joinedOp.promise.then((result) => ({
         result,
-        stale: this.generation !== joinedOp.generation,
+        stale: this.generation !== joinedOp.generation || !this.hasCurrentBoundary(),
       }));
     }
 
@@ -488,13 +639,25 @@ export class SessionCoordinator {
 
     return promise.then((result) => ({
       result,
-      stale: this.generation !== opGeneration,
+      stale: this.generation !== opGeneration || !this.hasCurrentBoundary(),
     }));
   }
 
   public async logout(
     options: AuthRequestOptions & { accessToken?: string | null } = {},
   ): Promise<LogoutResult> {
+    const fence = this.captureFence();
+    if (isWebLocksSupported()) {
+      if (!fence) return { kind: 'error', error: 'Session changed. Sign in again.' };
+      return this.withCookieLock(() => this.isFenceCurrent(fence)
+        ? this.performLogout(options)
+        : Promise.resolve({ kind: 'error', error: 'Session changed. Sign in again.' } as const),
+      { kind: 'error', error: 'Session coordination unavailable.' }, options.signal);
+    }
+    return this.performLogout(options);
+  }
+
+  private async performLogout(options: AuthRequestOptions & { accessToken?: string | null }): Promise<LogoutResult> {
     const result = await logoutSession(options);
 
     if (
@@ -509,14 +672,18 @@ export class SessionCoordinator {
       // Only confirmed 204 server-side revocation clears unresolved uncertainty.
       this.inMemoryUnresolvedState = null;
       clearCrossTabSyncMarker();
+      const boundary = this.publishBoundary();
       this.broadcast({
         type: 'LOGOUT',
         senderId: this.tabId,
+        ...(boundary !== undefined ? { boundary } : {}),
       });
     } else if (result.kind === 'already_logged_out') {
+      const boundary = this.publishBoundary();
       this.broadcast({
         type: 'LOGOUT',
         senderId: this.tabId,
+        ...(boundary !== undefined ? { boundary } : {}),
       });
     } else if (result.kind === 'mismatch') {
       this.inMemoryUnresolvedState = 'relogin_required';
@@ -527,6 +694,7 @@ export class SessionCoordinator {
         type: 'SESSION_INVALIDATED',
         senderId: this.tabId,
         reason: 'relogin_required',
+        ...(this.knownBoundary !== undefined ? { boundary: this.knownBoundary } : {}),
       });
     }
 
@@ -536,6 +704,18 @@ export class SessionCoordinator {
   public async logoutAll(
     options: AuthRequestOptions & { accessToken: string },
   ): Promise<LogoutAllResult> {
+    const fence = this.captureFence();
+    if (isWebLocksSupported()) {
+      if (!fence) return { kind: 'error', error: 'Session changed. Sign in again.' };
+      return this.withCookieLock(() => this.isFenceCurrent(fence)
+        ? this.performLogoutAll(options)
+        : Promise.resolve({ kind: 'error', error: 'Session changed. Sign in again.' } as const),
+      { kind: 'error', error: 'Session coordination unavailable.' }, options.signal);
+    }
+    return this.performLogoutAll(options);
+  }
+
+  private async performLogoutAll(options: AuthRequestOptions & { accessToken: string }): Promise<LogoutAllResult> {
     const result = await logoutAllSessions(options);
 
     if (result.kind === 'logged_out_all' || result.kind === 'unauthenticated') {
@@ -546,9 +726,11 @@ export class SessionCoordinator {
       // Only confirmed 204 server-side revocation clears unresolved uncertainty.
       this.inMemoryUnresolvedState = null;
       clearCrossTabSyncMarker();
+      const boundary = this.publishBoundary();
       this.broadcast({
         type: 'LOGOUT_ALL',
         senderId: this.tabId,
+        ...(boundary !== undefined ? { boundary } : {}),
       });
     }
 

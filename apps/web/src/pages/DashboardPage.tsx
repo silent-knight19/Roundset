@@ -24,6 +24,9 @@ export function DashboardPage() {
           </ul>
         </div>
 
+        <div className="mt-6">
+          <Link to="/account/identities" className="inline-block rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-blue-700">Manage sign-in methods</Link>
+        </div>
         <div className="mt-6 pt-6 border-t border-[#E2E8F0] flex items-center justify-between">
           <span className="text-xs text-slate-400">No fake accounts or simulated metrics are displayed in Phase 1.</span>
           <Link
