@@ -1,0 +1,312 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Types, type ClientSession, type Connection } from 'mongoose';
+import {
+  isValidReauthActionRule, type AuthProvider, type ReauthAction, type ReauthMethod,
+  type ReauthRequest, type PasswordChangeRequest, type LinkGoogleRequest,
+  type LinkPasswordRequest, type LinkPasswordStartRequest, type UnlinkIdentityRequest,
+} from '@roundset/contracts';
+import { HttpError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../../core/errors.js';
+import {
+  getUserModel, getSessionModel, getAuthIdentityModel, getReauthTicketModel,
+  getVerificationChallengeModel, getSecurityAuditEventModel,
+} from '../../identity/models/index.js';
+import type { SessionKeyring } from '../session/keyring.js';
+import { verifyAccessToken } from '../session/jwt.js';
+import type { AccessTokenPayload } from '../session/types.js';
+import { runAuthTransaction } from '../transaction.js';
+import type { PasswordService } from '../password/password.service.js';
+import { PasswordHashPolicyError } from '../password/types.js';
+import type { FirebaseGoogleVerifier, VerifiedGoogleProof } from '../google/firebase-verifier.js';
+import type { AuthRateLimitService } from '../rate-limit/rate-limit.service.js';
+import type { OtpChallengeService } from '../otp/otp.service.js';
+import { OtpInvalidError, type ChallengeSubjectInput, type VerifiedOtpChallengeProof } from '../otp/types.js';
+import { computeDomainHmac, computeSubjectDigest } from '../otp/crypto.js';
+import type { EmailSender } from '../email/types.js';
+
+const TTL = 300_000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+type LinkBinding = Extract<ChallengeSubjectInput, { purpose: 'LINK_PASSWORD' }>;
+
+export interface StepUpOptions {
+  connection: Connection;
+  keyring: SessionKeyring;
+  passwords: PasswordService;
+  rateLimits: AuthRateLimitService;
+  otp: OtpChallengeService;
+  emailSender: EmailSender;
+  hmacSecret: string;
+  google?: Pick<FirebaseGoogleVerifier, 'verifyFresh'>;
+}
+function required(): HttpError { return new HttpError(403, 'REAUTH_REQUIRED', 'Recent authentication is required'); }
+function conflict(): HttpError { return new HttpError(409, 'STATE_CONFLICT', 'Identity state conflict'); }
+function alreadyLinked(): HttpError { return new HttpError(409, 'IDENTITY_ALREADY_LINKED', 'Identity already linked'); }
+function fresh(proof: VerifiedGoogleProof): boolean {
+  const now = Math.floor(Date.now() / 1000);
+  return proof.expiresAt > now && now - proof.authTime <= 300 && proof.authTime <= now + 30;
+}
+
+/** All protected writes use an actual shared user write and session fence.
+ * Tickets are never trusted from a JWT, request body or mutable in-memory proof. */
+export class StepUpService {
+  constructor(private readonly options: StepUpOptions) {}
+  private get users() { return getUserModel(this.options.connection); }
+  private get sessions() { return getSessionModel(this.options.connection); }
+  private get identities() { return getAuthIdentityModel(this.options.connection); }
+  private get tickets() { return getReauthTicketModel(this.options.connection); }
+
+  async authenticate(raw: string | undefined): Promise<AccessTokenPayload> {
+    if (!raw || raw.length > 16384 || !raw.startsWith('Bearer ')) throw new UnauthorizedError();
+    if (this.options.connection.readyState !== 1) throw new ServiceUnavailableError();
+    const claims = await verifyAccessToken(this.options.keyring, raw.slice(7).trim());
+    if (!/^[a-f0-9]{24}$/.test(claims.sub) || !UUID.test(claims.sid)) throw new UnauthorizedError();
+    await this.authority(claims);
+    return claims;
+  }
+
+  private async authority(claims: AccessTokenPayload, session?: ClientSession) {
+    const now = new Date();
+    if (claims.exp <= Math.floor(now.getTime() / 1000)) throw new UnauthorizedError();
+    const userId = new Types.ObjectId(claims.sub);
+    const opts = session ? { session } : undefined;
+    const user = await this.users.findOne({
+      _id: userId, accountStatus: 'ACTIVE', sessionEpoch: claims.epoch,
+      emailVerifiedAt: { $type: 'date' },
+    }, null, opts).exec();
+    if (!user?.emailNormalized) throw new UnauthorizedError();
+    const active = await this.sessions.findOne({
+      sessionId: claims.sid, userId, status: 'ACTIVE', epochAtIssue: claims.epoch,
+      idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
+    }, null, opts).exec();
+    if (!active) throw new UnauthorizedError();
+    const factors = await this.identities.find({ userId }, null, opts).exec();
+    return { user, active, factors, email: user.emailNormalized };
+  }
+
+  private async checkAction(claims: AccessTokenPayload, state: Awaited<ReturnType<StepUpService['authority']>>,
+    action: ReauthAction, target: string | null, method: ReauthMethod, session?: ClientSession) {
+    if (!isValidReauthActionRule(action, target, method)) throw required();
+    const factor = state.factors.find(x => x.provider === method);
+    if (!factor || (method === 'PASSWORD' && (!factor.passwordHash || factor.subject !== state.email))) throw required();
+    if (action === 'LINK_GOOGLE' && state.factors.some(x => x.provider === 'FIREBASE_GOOGLE')) throw alreadyLinked();
+    if (action === 'LINK_PASSWORD' && state.factors.some(x => x.provider === 'PASSWORD')) throw alreadyLinked();
+    if (action === 'UNLINK_IDENTITY' && (state.factors.length < 2 || !state.factors.some(x => x.provider === target))) throw conflict();
+    if (action === 'REVOKE_OTHER_SESSION') {
+      if (!target || !UUID.test(target) || target === claims.sid ||
+          !(await this.sessions.exists({ sessionId: target, userId: state.user._id }).session(session ?? null).exec())) throw new NotFoundError();
+    }
+    if (action === 'DELETE_ACCOUNT' && state.user.role === 'ADMIN') {
+      if (await this.users.countDocuments({ role: 'ADMIN', accountStatus: 'ACTIVE' }).session(session ?? null).exec() <= 1) throw conflict();
+    }
+    return factor;
+  }
+
+  private async fence(claims: AccessTokenPayload, state: Awaited<ReturnType<StepUpService['authority']>>,
+    session: ClientSession, identityChange = false, revoke = false) {
+    const now = new Date();
+    if (claims.exp <= Math.floor(now.getTime() / 1000)) throw new UnauthorizedError();
+    const u = state.user;
+    // Actual write even if another action used the same millisecond.
+    const userWrite = await this.users.updateOne({
+      _id: u._id, accountStatus: 'ACTIVE', identityVersion: u.identityVersion, sessionEpoch: u.sessionEpoch,
+      emailNormalized: state.email, emailVerifiedAt: { $type: 'date' },
+    }, {
+      $set: { updatedAt: new Date(Math.max(now.getTime(), (u.updatedAt?.getTime() ?? 0) + 1)) },
+      ...(identityChange ? { $inc: { identityVersion: 1, ...(revoke ? { sessionEpoch: 1 } : {}) } } : {}),
+    }, { session, timestamps: false }).exec();
+    if (userWrite.modifiedCount !== 1) throw conflict();
+    // Fence single-session logout, refresh replay and device revoke. Do not
+    // extend idle/absolute expiry or change refresh generation/digest.
+    const sessionWrite = await this.sessions.updateOne({
+      sessionId: claims.sid, userId: u._id, status: 'ACTIVE', epochAtIssue: claims.epoch,
+      idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
+    }, { $set: { lastUsedAt: new Date(Math.max(now.getTime(), state.active.lastUsedAt.getTime() + 1)) } }, { session }).exec();
+    if (sessionWrite.modifiedCount !== 1) throw new UnauthorizedError();
+  }
+
+  private digest(raw: string): string {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(raw)) throw required();
+    return computeDomainHmac(this.options.hmacSecret, ['REAUTH_TICKET_V1', raw]);
+  }
+
+  private async verifyGoogle(token: string): Promise<VerifiedGoogleProof> {
+    if (!this.options.google) throw new HttpError(503, 'AUTH_PROVIDER_UNAVAILABLE', 'Google authentication is unavailable');
+    try {
+      const proof = await this.options.google.verifyFresh(token);
+      if (!fresh(proof)) throw required();
+      return proof;
+    } catch (err) {
+      if (err instanceof HttpError && err.statusCode === 503) throw err;
+      throw required();
+    }
+  }
+
+  async reauth(claims: AccessTokenPayload, input: ReauthRequest, ip: string) {
+    const { connection, rateLimits, passwords } = this.options;
+    await rateLimits.consumeOrThrow('REAUTH_IP', ip);
+    await rateLimits.consumeOrThrow('REAUTH_USER', claims.sub);
+    const target = input.target ?? null;
+    const initial = await this.authority(claims);
+    const factor = await this.checkAction(claims, initial, input.action, target, input.method);
+    let googleProof: VerifiedGoogleProof | undefined;
+    if (input.method === 'PASSWORD') {
+      try {
+        if (!(await passwords.verifyPassword(input.password, factor.passwordHash))) throw required();
+      } catch (err) {
+        if (err instanceof PasswordHashPolicyError) throw required();
+        throw err;
+      }
+    } else {
+      googleProof = await this.verifyGoogle(input.firebaseIdToken);
+      if (googleProof.uid !== factor.subject) throw required();
+    }
+    const raw = randomBytes(32).toString('base64url');
+    const ticketDigest = this.digest(raw);
+    // One fixed expiry across retries. Never extend step-up on a retry.
+    const expiresAt = new Date(Date.now() + TTL);
+    await runAuthTransaction(connection, async session => {
+      const state = await this.authority(claims, session);
+      if (state.user.identityVersion !== initial.user.identityVersion || state.email !== initial.email ||
+          expiresAt.getTime() <= Date.now() || (googleProof && !fresh(googleProof))) throw required();
+      const current = await this.checkAction(claims, state, input.action, target, input.method, session);
+      if (!current._id.equals(factor._id) || current.subject !== factor.subject ||
+          current.passwordHash !== factor.passwordHash) throw required();
+      await this.fence(claims, state, session);
+      await this.tickets.create([{
+        ticketDigest, userId: state.user._id, sessionId: claims.sid, action: input.action,
+        target, methodUsed: input.method, sessionEpochAtIssue: state.user.sessionEpoch,
+        identityVersionAtIssue: state.user.identityVersion, expiresAt,
+      }], { session });
+    });
+    return { reauthTicket: raw, expiresAt: expiresAt.toISOString() };
+  }
+
+  private async ticket(claims: AccessTokenPayload, raw: string, action: ReauthAction,
+    target: string | null, session?: ClientSession) {
+    const state = await this.authority(claims, session);
+    const ticketDigest = this.digest(raw);
+    const filter = {
+      ticketDigest, userId: state.user._id, sessionId: claims.sid, action, target,
+      sessionEpochAtIssue: claims.epoch, identityVersionAtIssue: state.user.identityVersion,
+      consumedAt: { $exists: false }, expiresAt: { $gt: new Date() },
+    };
+    const ticket = await this.tickets.findOne(filter, null, session ? { session } : undefined).exec();
+    if (!ticket) throw required();
+    await this.checkAction(claims, state, action, target, ticket.methodUsed, session);
+    return { state, ticket, filter, ticketDigest };
+  }
+
+  private async consume(context: Awaited<ReturnType<StepUpService['ticket']>>, session: ClientSession) {
+    const consumed = await this.tickets.updateOne({
+      ...context.filter, _id: context.ticket._id, methodUsed: context.ticket.methodUsed,
+      expiresAt: { $gt: new Date() },
+    }, { $set: { consumedAt: new Date() } }, { session }).exec();
+    if (consumed.modifiedCount !== 1) throw required();
+  }
+
+  private async revokeAll(userId: Types.ObjectId, reason: string, session: ClientSession) {
+    await this.sessions.updateMany({ userId, status: 'ACTIVE' }, {
+      $set: { status: 'REVOKED', revokedAt: new Date(), revokedReason: reason },
+      $unset: { currentRefreshDigest: 1 },
+    }, { session }).exec();
+  }
+
+  private async audit(userId: Types.ObjectId, eventType: string, requestId: string, session: ClientSession) {
+    await getSecurityAuditEventModel(this.options.connection).create([{
+      eventId: randomUUID(), eventType, actorId: String(userId), targetId: String(userId),
+      requestId, outcome: 'SUCCESS', at: new Date(),
+    }], { session });
+  }
+
+  async changePassword(claims: AccessTokenPayload, input: PasswordChangeRequest, requestId: string): Promise<void> {
+    await this.ticket(claims, input.reauthTicket, 'CHANGE_PASSWORD', null);
+    const passwordHash = await this.options.passwords.hashPassword(input.newPassword);
+    await runAuthTransaction(this.options.connection, async session => {
+      const ctx = await this.ticket(claims, input.reauthTicket, 'CHANGE_PASSWORD', null, session);
+      await this.fence(claims, ctx.state, session, true, true);
+      await this.consume(ctx, session);
+      const result = await this.identities.updateOne({ userId: ctx.state.user._id, provider: 'PASSWORD',
+        subject: ctx.state.email }, { $set: { passwordHash } }, { session }).exec();
+      if (result.matchedCount !== 1) throw conflict();
+      await this.revokeAll(ctx.state.user._id, 'PASSWORD_CHANGE', session);
+      await this.audit(ctx.state.user._id, 'PASSWORD_CHANGED', requestId, session);
+    });
+  }
+
+  async linkGoogle(claims: AccessTokenPayload, input: LinkGoogleRequest, requestId: string) {
+    await this.ticket(claims, input.reauthTicket, 'LINK_GOOGLE', null);
+    const proof = await this.verifyGoogle(input.firebaseIdToken);
+    return runAuthTransaction(this.options.connection, async session => {
+      const ctx = await this.ticket(claims, input.reauthTicket, 'LINK_GOOGLE', null, session);
+      if (!fresh(proof) || proof.email !== ctx.state.email) throw required();
+      if (await this.identities.exists({ provider: 'FIREBASE_GOOGLE', subject: proof.uid }).session(session).exec()) throw alreadyLinked();
+      await this.fence(claims, ctx.state, session, true);
+      await this.consume(ctx, session);
+      const now = new Date();
+      await this.identities.create([{ userId: ctx.state.user._id, provider: 'FIREBASE_GOOGLE',
+        subject: proof.uid, linkedAt: now, lastUsedAt: now }], { session });
+      await this.audit(ctx.state.user._id, 'GOOGLE_LINKED', requestId, session);
+      return { provider: 'FIREBASE_GOOGLE' as const, linkedAt: now.toISOString() };
+    });
+  }
+
+  private binding(ctx: Awaited<ReturnType<StepUpService['ticket']>>): LinkBinding {
+    return { purpose: 'LINK_PASSWORD', emailNormalized: ctx.state.email, userId: ctx.state.user._id,
+      sessionId: ctx.ticket.sessionId, reauthTicketDigest: ctx.ticketDigest };
+  }
+
+  async startLinkPassword(claims: AccessTokenPayload, input: LinkPasswordStartRequest, ip: string): Promise<void> {
+    const { otp, rateLimits, emailSender } = this.options;
+    await rateLimits.consumeOrThrow('LINK_PASSWORD_IP', ip);
+    await rateLimits.consumeOrThrow('LINK_PASSWORD_USER', claims.sub);
+    const ctx = await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null);
+    const binding = this.binding(ctx);
+    const issued = await otp.issueChallenge(binding);
+    // Check ticket/authority once more before external delivery. A subsequent
+    // state change cannot authorize completion: ticket/version/OTP bind there.
+    await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null);
+    let accepted = false;
+    try {
+      accepted = (await emailSender.sendOtpEmail({ purpose: 'LINK_PASSWORD', toEmail: binding.emailNormalized,
+        otpCode: issued.otpCode, correlationId: issued.challengeId, generation: issued.generation })).accepted;
+    } catch { /* fail closed */ }
+    const recorded = await otp.markDeliveryState(issued.challengeId, issued.generation, accepted ? 'ACCEPTED' : 'FAILED');
+    if (!accepted || !recorded) throw new HttpError(503, 'AUTH_PROVIDER_UNAVAILABLE', 'Email verification is unavailable');
+  }
+
+  async linkPassword(claims: AccessTokenPayload, input: LinkPasswordRequest, requestId: string) {
+    const { connection, otp, hmacSecret, passwords } = this.options;
+    const pre = await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null);
+    const binding = this.binding(pre);
+    const challenge = await getVerificationChallengeModel(connection).findOne({
+      purpose: 'LINK_PASSWORD', subjectDigest: computeSubjectDigest(hmacSecret, binding),
+      userId: binding.userId, sessionId: binding.sessionId, reauthTicketDigest: binding.reauthTicketDigest,
+      state: 'ISSUED', deliveryState: 'ACCEPTED', expiresAt: { $gt: new Date() },
+    }).exec();
+    if (!challenge) throw new OtpInvalidError();
+    const proof: VerifiedOtpChallengeProof = await otp.claimAndVerifyAttempt(binding, challenge.challengeId, challenge.generation, input.emailCode);
+    const passwordHash = await passwords.hashPassword(input.newPassword);
+    return runAuthTransaction(connection, async session => {
+      const ctx = await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null, session);
+      await this.fence(claims, ctx.state, session, true);
+      await this.consume(ctx, session);
+      await otp.consumeVerifiedChallenge(proof, session);
+      const now = new Date();
+      await this.identities.create([{ userId: ctx.state.user._id, provider: 'PASSWORD',
+        subject: ctx.state.email, passwordHash, linkedAt: now, lastUsedAt: now }], { session });
+      await this.audit(ctx.state.user._id, 'PASSWORD_LINKED', requestId, session);
+      return { provider: 'PASSWORD' as const, linkedAt: now.toISOString() };
+    });
+  }
+
+  async unlink(claims: AccessTokenPayload, provider: AuthProvider, input: UnlinkIdentityRequest, requestId: string): Promise<void> {
+    await runAuthTransaction(this.options.connection, async session => {
+      const ctx = await this.ticket(claims, input.reauthTicket, 'UNLINK_IDENTITY', provider, session);
+      await this.fence(claims, ctx.state, session, true, true);
+      await this.consume(ctx, session);
+      const result = await this.identities.deleteOne({ userId: ctx.state.user._id, provider }, { session }).exec();
+      if (result.deletedCount !== 1) throw conflict();
+      await this.revokeAll(ctx.state.user._id, 'IDENTITY_UNLINK', session);
+      await this.audit(ctx.state.user._id, 'IDENTITY_UNLINKED', requestId, session);
+    });
+  }
+}

@@ -17,8 +17,11 @@ import type { SessionKeyring } from '../session/keyring.js';
 import { PasswordLoginService } from './login.service.js';
 import { PasswordRecoveryService } from './recovery.service.js';
 import { createPasswordService } from './password.service.js';
+import { StepUpService } from '../step-up/step-up.service.js';
+import type { FirebaseGoogleVerifier } from '../google/firebase-verifier.js';
 
 export interface PasswordAuthRuntime extends PasswordAuthRouteServices {
+  createStepUp(google?: Pick<FirebaseGoogleVerifier, 'verifyFresh'>): StepUpService;
   initialize(): Promise<void>;
   dispose(): void;
 }
@@ -111,6 +114,7 @@ export function createPasswordAuthRuntime(options: {
   }
 
   return {
+    createStepUp(google) { return new StepUpService({ connection, keyring, passwords, rateLimits, otp, emailSender, hmacSecret, google }); },
     registration: new RegistrationWorkflow({ connection, policy: config, pending, activation, rateLimits, emailAvailable: () => true }),
     login: new PasswordLoginService({ connection, config, keyring, passwords, rateLimits }),
     recovery: new PasswordRecoveryService({ connection, passwords, otp, rateLimits, emailSender, hmacSecret, emailAvailable: () => true }),

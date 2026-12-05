@@ -1,6 +1,6 @@
 import express, { Express, Router } from 'express';
 import type { Logger } from 'pino';
-import { loadEnv, type AppConfig } from './config/env.js';
+import { loadEnv, isIsolatedMockAuthConfig, type AppConfig } from './config/env.js';
 import { requestIdMiddleware } from './core/request-id.js';
 import {
   createHelmetMiddleware,
@@ -17,6 +17,7 @@ import { createV1Router } from './routes/index.js';
 import { createAuthRouter, type GoogleAuthRouteServices } from './routes/auth.js';
 import { createFloodShedderMiddleware } from './modules/auth/rate-limit/flood-shedder.js';
 import { createPasswordAuthRouter, type PasswordAuthRouteServices } from './routes/password-auth.js';
+import { createStepUpRouter, type StepUpRouteServices } from './routes/step-up.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -26,6 +27,7 @@ export interface CreateAppOptions {
   sessionService?: SessionService;
   passwordAuth?: PasswordAuthRouteServices;
   googleAuth?: GoogleAuthRouteServices;
+  stepUp?: StepUpRouteServices;
 }
 
 /**
@@ -81,6 +83,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
     allowedOrigin: config.WEB_ORIGIN,
     isProduction: config.NODE_ENV === 'production',
     flood: authFlood,
+  }));
+
+  app.use('/api/v1/auth', createStepUpRouter({
+    allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', flood: authFlood,
+    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
   }));
 
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes
