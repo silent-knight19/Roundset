@@ -1,0 +1,33 @@
+name: Step-up rate limiter dependency validation (isolated)
+on:
+  push:
+    branches: ['probe/p2-auth-07a-rate-limit-lock']
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Resolve and inspect exact dependency
+        run: |
+          npm install --workspace @roundset/api --save-exact express-rate-limit@8.7.5 --package-lock-only --ignore-scripts --no-audit
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const before=JSON.parse(execFileSync('git',['show','HEAD:package-lock.json'],{encoding:'utf8'}));
+          const after=JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          for(const [key,value] of Object.entries(after.packages)){
+            if(JSON.stringify(before.packages[key])!==JSON.stringify(value)) console.log('LOCK_RECORD '+JSON.stringify([key,value]));
+          }
+          for(const key of Object.keys(before.packages)) if(!(key in after.packages)) console.log('LOCK_DELETE '+JSON.stringify(key));
+          console.log('LOCK_COUNT '+Object.keys(after.packages).length);
+          console.log('MANIFEST '+JSON.stringify(JSON.parse(fs.readFileSync('apps/api/package.json','utf8'))));
+          NODE
+      - run: npm ci
+      - run: npm audit --omit=dev
+      - run: npm audit
