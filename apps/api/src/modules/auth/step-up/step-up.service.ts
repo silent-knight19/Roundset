@@ -116,10 +116,12 @@ export class StepUpService {
     if (userWrite.modifiedCount !== 1) throw conflict();
     // Fence single-session logout, refresh replay and device revoke. Do not
     // extend idle/absolute expiry or change refresh generation/digest.
+    const sessionNow = new Date();
+    if (claims.exp <= Math.floor(sessionNow.getTime() / 1000)) throw new UnauthorizedError();
     const sessionWrite = await this.sessions.updateOne({
       sessionId: claims.sid, userId: u._id, status: 'ACTIVE', epochAtIssue: claims.epoch,
-      idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
-    }, { $set: { lastUsedAt: new Date(Math.max(now.getTime(), state.active.lastUsedAt.getTime() + 1)) } }, { session }).exec();
+      idleExpiresAt: { $gt: sessionNow }, absoluteExpiresAt: { $gt: sessionNow },
+    }, { $set: { lastUsedAt: new Date(Math.max(sessionNow.getTime(), state.active.lastUsedAt.getTime() + 1)) } }, { session }).exec();
     if (sessionWrite.modifiedCount !== 1) throw new UnauthorizedError();
   }
 
@@ -171,6 +173,7 @@ export class StepUpService {
       if (!current._id.equals(factor._id) || current.subject !== factor.subject ||
           current.passwordHash !== factor.passwordHash) throw required();
       await this.fence(claims, state, session);
+      if (expiresAt.getTime() <= Date.now() || (googleProof && !fresh(googleProof))) throw required();
       await this.tickets.create([{
         ticketDigest, userId: state.user._id, sessionId: claims.sid, action: input.action,
         target, methodUsed: input.method, sessionEpochAtIssue: state.user.sessionEpoch,
@@ -240,6 +243,7 @@ export class StepUpService {
       if (!fresh(proof) || proof.email !== ctx.state.email) throw required();
       if (await this.identities.exists({ provider: 'FIREBASE_GOOGLE', subject: proof.uid }).session(session).exec()) throw alreadyLinked();
       await this.fence(claims, ctx.state, session, true);
+      if (!fresh(proof)) throw required();
       await this.consume(ctx, session);
       const now = new Date();
       await this.identities.create([{ userId: ctx.state.user._id, provider: 'FIREBASE_GOOGLE',
