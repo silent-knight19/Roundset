@@ -233,9 +233,14 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       expect(res.status).toBe(401);
       expect(res.body.error.code).toBe('SESSION_REPLAY_DETECTED');
 
-      // Family revocation executed
+      // Family revocation is conditional on current owner, epoch, generation and expiry.
       expect(updateSessionSpy).toHaveBeenCalledWith(
-        { sessionId, status: 'ACTIVE' },
+        {
+          sessionId, userId, status: 'ACTIVE', epochAtIssue: 1,
+          generation: { $gt: 1 },
+          idleExpiresAt: { $gt: expect.any(Date) },
+          absoluteExpiresAt: { $gt: expect.any(Date) },
+        },
         expect.objectContaining({
           $set: expect.objectContaining({
             status: 'REVOKED',
@@ -303,65 +308,106 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       expect(res.body.error.code).toBe('AUTH_REQUIRED');
     });
 
-    it('concurrent refresh requests result in exactly one successful successor commit', async () => {
+    it('classifies a CAS loser as replay after observing an active successor', async () => {
       const userId = new Types.ObjectId();
       const sessionId = 'sess_concurrency_race';
       const now = new Date();
-
-      const { rawToken: rawRefresh, digest } = createRefreshToken(keyring, {
-        sessionId,
-        generation: 1,
-      });
+      const { rawToken, digest } = createRefreshToken(keyring, { sessionId, generation: 1 });
       const csrfToken = createCsrfToken(keyring, { sessionId });
-
-      const mockSession = {
-        sessionId,
-        userId,
-        status: 'ACTIVE',
-        generation: 1,
-        currentRefreshDigest: digest,
+      const original = {
+        sessionId, userId, status: 'ACTIVE', generation: 1, currentRefreshDigest: digest,
         epochAtIssue: 1,
-        idleExpiresAt: new Date(now.getTime() + 7 * 24 * 3600 * 1000),
-        absoluteExpiresAt: new Date(now.getTime() + 30 * 24 * 3600 * 1000),
+        idleExpiresAt: new Date(now.getTime() + 60_000),
+        absoluteExpiresAt: new Date(now.getTime() + 120_000),
       };
-
-      const mockUser = {
-        _id: userId,
-        emailNormalized: 'user@example.test',
-        emailVerifiedAt: now,
-        displayName: 'Test Candidate',
-        role: 'CANDIDATE',
-        accountStatus: 'ACTIVE',
-        sessionEpoch: 1,
-      };
-
-      vi.spyOn(SessionModel, 'findOne').mockResolvedValue(mockSession as unknown as SessionDocument);
-      vi.spyOn(UserModel, 'findById').mockResolvedValue(mockUser as unknown as UserDocument);
-
-      // Simulate atomic CAS: first caller succeeds, subsequent concurrent calls return null
-      let commitCount = 0;
-      vi.spyOn(SessionModel, 'findOneAndUpdate').mockImplementation(async () => {
-        if (commitCount === 0) {
-          commitCount++;
-          return { ...mockSession, generation: 2 } as unknown as SessionDocument;
-        }
-        return null;
+      const successor = { ...original, generation: 2, currentRefreshDigest: 'successor-digest' };
+      const user = { _id: userId, accountStatus: 'ACTIVE', sessionEpoch: 1 };
+      const read = vi.spyOn(SessionModel, 'findOne')
+        .mockResolvedValueOnce(original as unknown as SessionDocument)
+        .mockResolvedValueOnce(successor as unknown as SessionDocument);
+      vi.spyOn(UserModel, 'findById').mockResolvedValue(user as unknown as UserDocument);
+      const cas = vi.spyOn(SessionModel, 'findOneAndUpdate').mockResolvedValue(null);
+      const revoke = vi.spyOn(SessionModel, 'updateOne').mockResolvedValue({
+        modifiedCount: 1, matchedCount: 1, acknowledged: true, upsertedCount: 0, upsertedId: null,
       });
+      const audit = vi.spyOn(SecurityAuditEventModel, 'create')
+        .mockResolvedValue({} as unknown as SecurityAuditEventDocument);
 
-      const makeRequest = () =>
-        request(app)
-          .post('/api/v1/auth/refresh')
-          .set('Origin', allowedOrigin)
-          .set('Cookie', `roundset_refresh=${rawRefresh}; roundset_csrf=${csrfToken}`)
-          .set('X-CSRF-Token', csrfToken)
-          .send({});
+      const res = await request(app).post('/api/v1/auth/refresh')
+        .set('Origin', allowedOrigin)
+        .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrfToken}`)
+        .set('X-CSRF-Token', csrfToken).send({});
 
-      const [res1, res2] = await Promise.all([makeRequest(), makeRequest()]);
-
-      const statuses = [res1.status, res2.status];
-      expect(statuses).toContain(200);
-      expect(statuses).toContain(401);
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('SESSION_REPLAY_DETECTED');
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(cas).toHaveBeenCalledTimes(1);
+      expect(revoke).toHaveBeenCalledTimes(1);
+      expect(revoke).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId, userId, epochAtIssue: 1, status: 'ACTIVE', generation: { $gt: 1 },
+      }), expect.objectContaining({ $set: expect.objectContaining({ status: 'REVOKED' }) }));
+      expect(audit).toHaveBeenCalledTimes(1);
+      expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+        eventType: 'SESSION_REPLAY_DETECTED',
+        metadata: { tokenGeneration: 1, currentGeneration: 2 },
+      }));
     });
+
+    it.each(['missing', 'revoked', 'expired', 'epoch', 'owner', 'unchanged', 'user-epoch', 'suspended', 'revocation-lost'] as const)(
+      'returns normal 401 without replay audit for CAS-loss state %s',
+      async (state) => {
+        const userId = new Types.ObjectId();
+        const sessionId = 'sess_cas_state';
+        const now = new Date();
+        const { rawToken, digest } = createRefreshToken(keyring, { sessionId, generation: 1 });
+        const csrfToken = createCsrfToken(keyring, { sessionId });
+        const original = {
+          sessionId, userId, status: 'ACTIVE', generation: 1, currentRefreshDigest: digest,
+          epochAtIssue: 1,
+          idleExpiresAt: new Date(now.getTime() + 60_000),
+          absoluteExpiresAt: new Date(now.getTime() + 120_000),
+        };
+        const successor = { ...original, generation: 2 };
+        const latest = state === 'missing' ? null : {
+          ...successor,
+          ...(state === 'revoked' ? { status: 'REVOKED' } : {}),
+          ...(state === 'expired' ? { idleExpiresAt: new Date(now.getTime() - 1000) } : {}),
+          ...(state === 'epoch' ? { epochAtIssue: 2 } : {}),
+          ...(state === 'owner' ? { userId: new Types.ObjectId() } : {}),
+          ...(state === 'unchanged' ? { generation: 1 } : {}),
+        };
+        const user = { _id: userId, accountStatus: 'ACTIVE', sessionEpoch: 1 };
+        vi.spyOn(SessionModel, 'findOne')
+          .mockResolvedValueOnce(original as unknown as SessionDocument)
+          .mockResolvedValueOnce(latest as unknown as SessionDocument | null);
+        vi.spyOn(UserModel, 'findById')
+          .mockResolvedValueOnce(user as unknown as UserDocument)
+          .mockResolvedValue({
+            ...user,
+            ...(state === 'user-epoch' ? { sessionEpoch: 2 } : {}),
+            ...(state === 'suspended' ? { accountStatus: 'SUSPENDED' } : {}),
+          } as unknown as UserDocument);
+        const cas = vi.spyOn(SessionModel, 'findOneAndUpdate').mockResolvedValue(null);
+        const revoke = vi.spyOn(SessionModel, 'updateOne').mockResolvedValue({
+          modifiedCount: 0, matchedCount: 0, acknowledged: true, upsertedCount: 0, upsertedId: null,
+        });
+        const audit = vi.spyOn(SecurityAuditEventModel, 'create')
+          .mockResolvedValue({} as unknown as SecurityAuditEventDocument);
+
+        const res = await request(app).post('/api/v1/auth/refresh')
+          .set('Origin', allowedOrigin)
+          .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrfToken}`)
+          .set('X-CSRF-Token', csrfToken).send({});
+
+        expect(res.status).toBe(401);
+        expect(res.body.error.code).toBe('AUTH_REQUIRED');
+        expect(res.headers['set-cookie']).toBeUndefined();
+        expect(cas).toHaveBeenCalledTimes(1);
+        expect(revoke).toHaveBeenCalledTimes(state === 'revocation-lost' ? 1 : 0);
+        expect(audit).not.toHaveBeenCalled();
+      }
+    );
   });
 
   describe('POST /api/v1/auth/logout', () => {
