@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import mongoose, { Types, type Connection } from 'mongoose';
 import { createApp } from '../src/app.js';
@@ -26,6 +26,8 @@ import { OtpInvalidError } from '../src/modules/auth/otp/types.js';
 import { getReauthTicketModel } from '../src/modules/identity/models/index.js';
 import { signAccessToken } from '../src/modules/auth/session/jwt.js';
 import { bootstrapAdmin, purgePendingAccount } from '../src/modules/auth/privacy/operator.js';
+import { MockSmsSender } from '../src/modules/auth/phone/mock-sms.sender.js';
+import { computeSubjectDigest } from '../src/modules/auth/otp/crypto.js';
 
 // Deliberately restricted to an ephemeral loopback replica-set database.
 // No Atlas credentials or shared production/development database are accepted.
@@ -499,6 +501,165 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     }
     return { user, first, second, proof, sender, runtime, post, issue, app, local, verifier };
   }
+
+  function phoneFixture(f: Awaited<ReturnType<typeof fixture>>, accept = true) {
+    const sms = new MockSmsSender({ nodeEnv: 'test', enableTestOtpCapture: true, shouldAccept: accept });
+    const phoneApp = createApp({ env: f.local, sessionService: new SessionService(f.local, keyring, conn),
+      phone: { service: f.runtime.createPhone(sms), assertReady: f.runtime.assertReady } });
+    const post = (path: string, body: object, token = f.first.token) =>
+      request(phoneApp).post('/api/v1/auth/phone/' + path).set('Origin', origin).set('Authorization', 'Bearer ' + token).send(body);
+    async function challenge(userId: Types.ObjectId, phoneE164: string) {
+      return getVerificationChallengeModel(conn).findOne({ purpose: 'PHONE_VERIFY',
+        subjectDigest: computeSubjectDigest(f.local.AUTH_CHALLENGE_HMAC_KEY!, { purpose: 'PHONE_VERIFY', userId, phoneE164 }),
+        userId }).orFail();
+    }
+    return { sms, post, challenge };
+  }
+
+  it('A06: starts and atomically verifies an own contact without issuing authentication credentials', async () => {
+    const f = await fixture(['PASSWORD']);
+    const p = phoneFixture(f);
+    const phoneE164 = '+12025550101';
+    try {
+      const started = await p.post('start', { phoneE164 });
+      expect(started.status).toBe(202);
+      expect(started.body.data.message).toContain('no SMS was sent');
+      expect(started.headers['x-roundset-phone-verification']).toBe('development-mock');
+      expect(started.headers['cache-control']).toBe('no-store');
+      expect(started.headers['set-cookie']).toBeUndefined();
+      const challenge = await p.challenge(f.user._id, phoneE164);
+      expect(challenge.deliveryState).toBe('ACCEPTED');
+      const code = p.sms.getTestOtp(challenge.challengeId)!;
+      expect(code).toMatch(/^\d{6}$/);
+      expect(challenge.otpDigest).not.toBe(code);
+      expect(JSON.stringify(challenge.toObject())).not.toContain(phoneE164);
+      expect(JSON.stringify(started.body)).not.toContain(code);
+      expect((await getUserModel(conn).findById(f.user._id))?.phoneE164).toBeUndefined();
+      const body = { phoneE164, code };
+      const results = await Promise.all([p.post('verify', body), p.post('verify', body)]);
+      expect(results.map(r => r.status).sort()).toEqual([200, 400]);
+      const ok = results.find(r => r.status === 200)!;
+      expect(ok.body.data).toEqual({ phoneE164, phoneVerifiedAt: expect.any(String) });
+      expect(ok.headers['set-cookie']).toBeUndefined();
+      expect(ok.headers['x-roundset-phone-verification']).toBe('development-mock');
+      expect((await p.challenge(f.user._id, phoneE164)).state).toBe('CONSUMED');
+      const user = await getUserModel(conn).findById(f.user._id).orFail();
+      expect(user.phoneE164).toBe(phoneE164);
+      expect(user.phoneVerifiedAt?.toISOString()).toBe(ok.body.data.phoneVerifiedAt);
+      expect(user.sessionEpoch).toBe(f.user.sessionEpoch);
+      expect(user.identityVersion).toBe(f.user.identityVersion);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: user._id })).toBe(1);
+      expect(await getSessionModel(conn).countDocuments({ userId: user._id, status: 'ACTIVE' })).toBe(2);
+      const audit = await getSecurityAuditEventModel(conn).findOne({ targetId: String(user._id), eventType: 'PHONE_CONTACT_VERIFIED' }).orFail();
+      expect(audit.reasonCode).toBe('DEVELOPMENT_MOCK');
+      expect(JSON.stringify(audit.toObject())).not.toContain(phoneE164);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('A06: isolates same-phone challenge slots and enforces unique ownership in concurrent verification', async () => {
+    const f = await fixture(['PASSWORD']), g = await fixture(['PASSWORD']);
+    const p = phoneFixture(f);
+    const phoneE164 = '+12025550102';
+    try {
+      // Deliberately use ONE service/HMAC for both principals.
+      expect((await p.post('start', { phoneE164 })).status).toBe(202);
+      const a = await p.challenge(f.user._id, phoneE164);
+      const codeA = p.sms.getTestOtp(a.challengeId)!;
+      expect((await p.post('verify', { phoneE164, code: codeA }, g.first.token)).status).toBe(400);
+      expect((await p.post('start', { phoneE164 }, g.first.token)).status).toBe(202);
+      const b = await p.challenge(g.user._id, phoneE164);
+      expect(a.subjectDigest).not.toBe(b.subjectDigest);
+      expect((await p.challenge(f.user._id, phoneE164)).challengeId).toBe(a.challengeId);
+      const codeB = p.sms.getTestOtp(b.challengeId)!;
+      const results = await Promise.all([
+        p.post('verify', { phoneE164, code: codeA }),
+        p.post('verify', { phoneE164, code: codeB }, g.first.token),
+      ]);
+      expect(results.map(r => r.status).sort()).toEqual([200, 400]);
+      const winner = results[0]!.status === 200 ? f : g;
+      const loser = winner === f ? g : f;
+      expect(await getUserModel(conn).countDocuments({ phoneE164 })).toBe(1);
+      expect((await getUserModel(conn).findById(winner.user._id))?.phoneE164).toBe(phoneE164);
+      expect((await getUserModel(conn).findById(loser.user._id))?.phoneE164).toBeUndefined();
+      expect((await p.challenge(winner.user._id, phoneE164)).state).toBe('CONSUMED');
+      expect((await p.challenge(loser.user._id, phoneE164)).state).toBe('ISSUED');
+    } finally { f.runtime.dispose(); g.runtime.dispose(); }
+  }, 30000);
+
+  it('A06: replacement, failed delivery, expiry and five-guess exhaustion cannot verify', async () => {
+    const f = await fixture(['PASSWORD']);
+    const p = phoneFixture(f);
+    const rejected = phoneFixture(f, false);
+    const phoneE164 = '+12025550103';
+    try {
+      expect((await p.post('start', { phoneE164 })).status).toBe(202);
+      const first = await p.challenge(f.user._id, phoneE164);
+      const firstCode = p.sms.getTestOtp(first.challengeId)!;
+      expect((await rejected.post('start', { phoneE164 })).status).toBe(503);
+      const failed = await p.challenge(f.user._id, phoneE164);
+      expect(failed.generation).toBe(first.generation + 1);
+      expect(failed.deliveryState).toBe('FAILED');
+      expect((await p.post('verify', { phoneE164, code: firstCode })).status).toBe(400);
+      expect((await p.post('start', { phoneE164 })).status).toBe(202);
+      const third = await p.challenge(f.user._id, phoneE164);
+      expect(third.generation).toBe(failed.generation + 1);
+      const code = p.sms.getTestOtp(third.challengeId)!;
+      const wrong = code === '000000' ? '000001' : '000000';
+      // The correct code is rejected after five prior guesses.
+      for (let i = 0; i < 6; i++) expect((await p.post('verify', { phoneE164, code: wrong })).status).toBe(400);
+      expect((await p.challenge(f.user._id, phoneE164)).attempts).toBe(5);
+      expect((await p.post('verify', { phoneE164, code })).status).toBe(400);
+      const capped = await p.post('start', { phoneE164: '+12025550104' });
+      expect(capped.status).toBe(429);
+      expect(Number(capped.headers['retry-after'])).toBeGreaterThan(0);
+      expect((await getUserModel(conn).findById(f.user._id))?.phoneE164).toBeUndefined();
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('A06: rejects expired and revoked authority, and rolls back contact plus OTP on audit failure', async () => {
+    const f = await fixture(['PASSWORD']);
+    const p = phoneFixture(f);
+    const phoneE164 = '+12025550105';
+    try {
+      expect((await p.post('start', { phoneE164 })).status).toBe(202);
+      const c = await p.challenge(f.user._id, phoneE164);
+      const code = p.sms.getTestOtp(c.challengeId)!;
+      const audit = vi.spyOn(getSecurityAuditEventModel(conn), 'create').mockRejectedValueOnce(new Error('synthetic audit failure'));
+      try {
+        expect((await p.post('verify', { phoneE164, code })).status).toBe(503);
+      } finally { audit.mockRestore(); }
+      expect((await getUserModel(conn).findById(f.user._id))?.phoneE164).toBeUndefined();
+      expect((await p.challenge(f.user._id, phoneE164)).state).toBe('ISSUED');
+      expect((await p.challenge(f.user._id, phoneE164)).attempts).toBe(1);
+      await getVerificationChallengeModel(conn).updateOne({ challengeId: c.challengeId }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      expect((await p.post('verify', { phoneE164, code })).status).toBe(400);
+      expect((await p.post('start', { phoneE164 })).status).toBe(202);
+      const next = await p.challenge(f.user._id, phoneE164);
+      await getSessionModel(conn).updateOne({ sessionId: f.first.sessionId }, { $set: { status: 'REVOKED' } });
+      expect((await p.post('verify', { phoneE164, code: p.sms.getTestOtp(next.challengeId)! })).status).toBe(401);
+      expect((await p.challenge(f.user._id, phoneE164)).attempts).toBe(0);
+      expect((await p.post('start', { phoneE164 })).status).toBe(401);
+      await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' }, $inc: { sessionEpoch: 1 } });
+      expect((await p.post('verify', { phoneE164, code: p.sms.getTestOtp(next.challengeId)! }, f.second.token)).status).toBe(401);
+      expect((await getUserModel(conn).findById(f.user._id))?.phoneE164).toBeUndefined();
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('A06: enforces persistent shared IP start cap before challenge issuance', async () => {
+    const f = await fixture(['PASSWORD']);
+    const p = phoneFixture(f);
+    const phoneE164 = '+12025550106';
+    try {
+      const limiter = new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(conn), hmacSecret: f.local.AUTH_CHALLENGE_HMAC_KEY! });
+      // The real loopback ingress normalizes IPv4-mapped IPv6 to IPv4.
+      // Seed exactly the durable buckets consumed by the endpoint.
+      const ips = ['127.0.0.1', '::ffff:127.0.0.1', '::1', 'unknown'];
+      for (const ip of ips) for (let i = 0; i < 20; i++) await limiter.consumeOrThrow('PHONE_START_IP', ip);
+      const blocked = await p.post('start', { phoneE164 });
+      expect(blocked.status).toBe(429);
+      expect(await getVerificationChallengeModel(conn).countDocuments({ userId: f.user._id, purpose: 'PHONE_VERIFY' })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
 
   it('profile and consent are self-only; export preserves policy history and enforces durable caps', async () => {
     const f = await fixture(), other = await fixture();
