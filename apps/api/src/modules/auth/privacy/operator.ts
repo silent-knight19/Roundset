@@ -106,10 +106,12 @@ export async function purgePendingAccount(connection: Connection, userId: string
       await providerStep(() => firebase.revokeRefreshTokens(provider.subject));
       await providerStep(() => firebase.deleteUser(provider.subject));
     } catch {
-      await audit.create([{
-        eventId: randomUUID(), eventType: 'ACCOUNT_FIREBASE_CLEANUP', actorId: 'OPERATOR', targetId: userId,
-        requestId, outcome: 'FAILURE', reasonCode: 'EXTERNAL_CLEANUP_UNCONFIRMED', at: new Date(),
-      }], { writeConcern: { w: 'majority' } });
+      await runAuthTransaction(connection, async session => {
+        await audit.create([{
+          eventId: randomUUID(), eventType: 'ACCOUNT_FIREBASE_CLEANUP', actorId: 'OPERATOR', targetId: userId,
+          requestId, outcome: 'FAILURE', reasonCode: 'EXTERNAL_CLEANUP_UNCONFIRMED', at: new Date(),
+        }], { session });
+      });
       throw new ServiceUnavailableError('Firebase cleanup unconfirmed');
     }
   }

@@ -600,9 +600,20 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(pending.emailNormalized).toBe(f.proof.email);
       expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(0);
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(1);
+      const markerId = crypto.randomUUID();
+      await getSessionModel(conn).create({
+        sessionId: markerId, userId: f.user._id, status: 'REVOKED', generation: 2, epochAtIssue: 1,
+        revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: new Date(),
+        idleExpiresAt: new Date(Date.now() + 60_000), absoluteExpiresAt: new Date(Date.now() + 120_000),
+      });
       const calls: string[] = [];
       const cleanup = { revokeRefreshTokens: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('revoke'); },
         deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); throw new Error('synthetic provider failure'); } };
+      // A surviving replay marker must never be purged before its audit exists.
+      await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+      expect(calls).toEqual([]);
+      expect(await getSessionModel(conn).exists({ sessionId: markerId })).toBeTruthy();
+      await new SessionService(f.local, keyring, conn).reconcileReplayAuditForSession(markerId, crypto.randomUUID());
       await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual(['revoke', 'delete']);
       expect((await getUserModel(conn).findById(f.user._id))?.emailNormalized).toBe(f.proof.email);
@@ -617,6 +628,7 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
       expect(await getAuthIdentityModel(conn).countDocuments({ userId: other.user._id })).toBe(2);
       expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(1);
+      expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
       await purgePendingAccount(conn, String(f.user._id), cleanup);
       expect(calls).toEqual(['revoke', 'delete', 'revoke', 'confirmed']);
     } finally { f.runtime.dispose(); other.runtime.dispose(); }

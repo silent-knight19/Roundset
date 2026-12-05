@@ -22,3 +22,5 @@ Production gate: operational durable replay recovery/retention (F-04), approved 
 ## Tests
 
 Real isolated MongoDB integration tests exercise strict profile allowlist, consent revision history, export ownership and rate cap, cross-session/foreign revocation, pending deletion, provider failure/retry, atomic bootstrap and concurrent last-admin deletion. Exact-head CI and independent review required. No local red baseline executed; no actual Firebase deletion or production mutation.
+
+Initial candidate 51901d7 failed TypeScript because Mongoose CreateOptions does not accept writeConcern. Replaced that error-audit write with the existing majority-commit transaction helper. Added real-database replay marker preservation/reconciliation assertions. No test bypass or dependency change.
