@@ -174,8 +174,8 @@ describe('FE-03 explicit authentication and session boundaries', () => {
     const fetch = vi.fn().mockResolvedValue(response(200, session));
     vi.stubGlobal('fetch', fetch);
     loginView();
-    fireEvent.change(screen.getByLabelText('Email address'), { target: { value: user.email } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic-current-password' } });
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: user.email } });
+    fireEvent.change(screen.getByLabelText(/^Password/i), { target: { value: 'synthetic-current-password' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
     await screen.findByText('Dashboard');
     expect(fetch.mock.calls[0]?.[0]).toBe('/api/v1/auth/login');
@@ -201,6 +201,24 @@ describe('FE-03 explicit authentication and session boundaries', () => {
     expect(fetch).not.toHaveBeenCalled();
     await act(async () => flushMessages());
     assertNoPersistedSecrets();
+  });
+
+  it('invalidates an old tab via storage events before delayed broadcast delivery', async () => {
+    delayMessages = true;
+    const old = coordinator(), current = coordinator();
+    const invalidated = vi.fn();
+    old.attachCallbacks({ onExternalLogout: vi.fn(), onExternalInvalidation: invalidated });
+    const fence = old.captureFence()!;
+    expect((await current.explicitMutation(current.captureFence()!, 'login', async () =>
+      ({ kind: 'success', data: session }))).result.kind).toBe('success');
+    expect(old.isFenceCurrent(fence)).toBe(false);
+    window.dispatchEvent(new StorageEvent('storage', { key: AUTH_SESSION_BOUNDARY_KEY }));
+    expect(invalidated).toHaveBeenCalledExactlyOnceWith('relogin_required');
+    flushMessages();
+    expect(invalidated).toHaveBeenCalledTimes(1);
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    expect((await old.refresh()).result.kind).toBe('relogin_required');
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('blocks automatic refresh in new tabs after an ambiguous explicit mutation', async () => {

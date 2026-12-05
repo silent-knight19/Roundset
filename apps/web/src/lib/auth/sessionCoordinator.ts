@@ -193,6 +193,18 @@ export class SessionCoordinator {
   private channel: BroadcastChannel | null = null;
   private callbacks: SessionCoordinatorCallbacks | null = null;
 
+  // Storage events carry no authority or credentials. Read the actual
+  // current boundary rather than trusting delayed event payloads.
+  private readonly onBoundaryStorage = (event: StorageEvent) => {
+    if (event.key !== AUTH_SESSION_BOUNDARY_KEY && event.key !== null) return;
+    const boundary = readBoundary();
+    if (boundary === this.knownBoundary) return;
+    this.knownBoundary = boundary;
+    this.inMemoryUnresolvedState = 'relogin_required';
+    this.bumpGeneration();
+    this.callbacks?.onExternalInvalidation('relogin_required');
+  };
+
   public readonly crossTabSupported: boolean;
 
   constructor(callbacks?: SessionCoordinatorCallbacks) {
@@ -214,9 +226,11 @@ export class SessionCoordinator {
 
         // Ignore delayed notifications for a superseded cookie boundary.
         if (msg.boundary !== undefined && msg.boundary !== readBoundary()) return;
+        const alreadyObserved = msg.boundary !== undefined && msg.boundary === this.knownBoundary;
         if (msg.boundary !== undefined) this.knownBoundary = msg.boundary;
 
         if (msg.type === 'SESSION_REPLACED') {
+          if (alreadyObserved) return;
           this.inMemoryUnresolvedState = 'relogin_required';
           this.bumpGeneration();
           this.callbacks?.onExternalInvalidation('relogin_required');
@@ -246,9 +260,11 @@ export class SessionCoordinator {
   public attachCallbacks(callbacks: SessionCoordinatorCallbacks): void {
     this.callbacks = callbacks;
     this.ensureChannel();
+    if (typeof window !== 'undefined') window.addEventListener('storage', this.onBoundaryStorage);
   }
 
   public dispose(): void {
+    if (typeof window !== 'undefined') window.removeEventListener('storage', this.onBoundaryStorage);
     if (this.channel) {
       this.channel.close();
       this.channel = null;

@@ -156,6 +156,12 @@ export function AuthProvider({
         return;
       }
 
+      // A changed cookie boundary must clear the old UI even if the
+      // cross-tab notification has not arrived yet.
+      if (!coordinator.hasCurrentBoundary()) {
+        clearInMemorySession('relogin_required', 'forbidden', 'Session changed in another tab. Sign in again.');
+        return;
+      }
       // Stale async responses (e.g., completed after logout/logout-all) must never restore a session.
       if (stale || (result.kind === 'authenticated' && (!initialFence || !coordinator.isFenceCurrent(initialFence)))) {
         setState((prev) => {
