@@ -27,6 +27,13 @@ jobs:
           for(const file of files){
             for(const run of JSON.parse(fs.readFileSync('probe-results/'+file,'utf8')).runs){
               for(const r of run.results??[]){
+                if(r.ruleId==='js/insufficient-password-hash'){
+                  for(const flow of r.codeFlows??[]){
+                    for(const thread of flow.threadFlows??[]){
+                      console.log('HASH_PATH '+JSON.stringify((thread.locations??[]).map(l=>({path:l.location?.physicalLocation?.artifactLocation?.uri,line:l.location?.physicalLocation?.region?.startLine,column:l.location?.physicalLocation?.region?.startColumn}))));
+                    }
+                  }
+                }
                 for(const l of r.locations??[]){
                   const p=l.physicalLocation;
                   console.log('SCAN_RESULT '+JSON.stringify({rule:r.ruleId,path:p?.artifactLocation?.uri,line:p?.region?.startLine,level:r.level}));
