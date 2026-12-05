@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import mongoose, { Types } from 'mongoose';
 import { createApp } from '../src/app.js';
+import { ServiceUnavailableError } from '../src/core/errors.js';
 import { loadEnv } from '../src/config/env.js';
 import { MockReadinessProvider } from '../src/core/readiness.js';
 import {
@@ -84,6 +85,65 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
   });
 
   describe('POST /api/v1/auth/refresh', () => {
+    it('does not issue or revoke credentials when session index readiness fails', async () => {
+      const sessionId = 'sess_index_gate';
+      const { rawToken } = createRefreshToken(keyring, { sessionId, generation: 1 });
+      const csrf = createCsrfToken(keyring, { sessionId });
+      const bearer = await signAccessToken(keyring, { userId: String(new Types.ObjectId()), sessionId, epoch: 1 });
+      const assertReady = vi.fn(async () => { throw new ServiceUnavailableError('Authentication database is not ready'); });
+      const guarded = createApp({ env, sessionService: new SessionService(env, keyring, mongoose.connection, assertReady) });
+      const lookup = vi.spyOn(SessionModel, 'findOne');
+      const cas = vi.spyOn(SessionModel, 'findOneAndUpdate');
+      for (const path of ['/refresh', '/logout', '/logout-all']) {
+        const res = await request(guarded).post('/api/v1/auth' + path).set('Origin', allowedOrigin)
+          .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrf}`)
+          .set('X-CSRF-Token', csrf).set('Authorization', `Bearer ${bearer}`).send({});
+        expect(res.status).toBe(503);
+        expect(res.headers['set-cookie']).toBeUndefined();
+      }
+      expect(assertReady).toHaveBeenCalledTimes(3);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(cas).not.toHaveBeenCalled();
+      expect(SessionModel.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('retains the replay revocation if audit storage fails and allows operator reconciliation', async () => {
+      const userId = new Types.ObjectId();
+      const sessionId = 'sess_replay_audit_recovery';
+      const now = new Date();
+      const { rawToken } = createRefreshToken(keyring, { sessionId, generation: 1 });
+      const csrf = createCsrfToken(keyring, { sessionId });
+      const active = {
+        sessionId, userId, status: 'ACTIVE', generation: 2, epochAtIssue: 1,
+        idleExpiresAt: new Date(now.getTime() + 60_000), absoluteExpiresAt: new Date(now.getTime() + 120_000),
+      };
+      vi.spyOn(SessionModel, 'findOne').mockResolvedValue(active as unknown as SessionDocument);
+      vi.spyOn(UserModel, 'findById').mockResolvedValue({ _id: userId, accountStatus: 'ACTIVE', sessionEpoch: 1 } as unknown as UserDocument);
+      const revoke = vi.spyOn(SessionModel, 'updateOne').mockResolvedValue({
+        modifiedCount: 1, matchedCount: 1, acknowledged: true, upsertedCount: 0, upsertedId: null,
+      });
+      const audit = vi.spyOn(SecurityAuditEventModel, 'create').mockRejectedValueOnce(new Error('audit unavailable'))
+        .mockResolvedValue({} as unknown as SecurityAuditEventDocument);
+      const res = await request(app).post('/api/v1/auth/refresh').set('Origin', allowedOrigin)
+        .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrf}`)
+        .set('X-CSRF-Token', csrf).send({});
+      expect(res.status).toBe(503);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(revoke).toHaveBeenCalledOnce();
+      const marker = { ...active, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: now };
+      vi.spyOn(SessionModel, 'findOne').mockResolvedValue(marker as unknown as SessionDocument);
+      const exists = vi.spyOn(SecurityAuditEventModel, 'exists').mockResolvedValueOnce(null)
+        .mockResolvedValue({ _id: new Types.ObjectId() });
+      await sessionService.reconcileReplayAuditForSession(sessionId, 'operator-recovery-1');
+      await sessionService.reconcileReplayAuditForSession(sessionId, 'operator-recovery-2');
+      expect(exists).toHaveBeenCalledTimes(2);
+      expect(audit).toHaveBeenCalledTimes(2);
+      expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({
+        eventId: 'session-replay:' + sessionId, at: now, metadata: { currentGeneration: 2, reconciled: true },
+      }));
+      expect(revoke).toHaveBeenCalledOnce();
+    });
+
     it('rejects a valid Bearer for another session before any refresh lookup or mutation', async () => {
       const { rawToken } = createRefreshToken(keyring, { sessionId: 'sess_cookie_a', generation: 1 });
       const csrf = createCsrfToken(keyring, { sessionId: 'sess_cookie_a' });

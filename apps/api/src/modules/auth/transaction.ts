@@ -114,6 +114,10 @@ export async function runAuthTransaction<T>(
           await new Promise<void>(resolve => setTimeout(resolve, delayMs));
           continue;
         }
+        if (typeof error === 'object' && error !== null && 'code' in error &&
+            (error.code === 20 || error.code === 263)) {
+          throw new ServiceUnavailableError('Database transactions are not supported');
+        }
         if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) {
           throw new HttpError(409, 'STATE_CONFLICT', 'Concurrent state conflict');
         }

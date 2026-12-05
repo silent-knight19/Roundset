@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Types, type Connection } from 'mongoose';
 import { runAuthTransaction, AuthCommitUnconfirmedError } from '../transaction.js';
+import { createSessionIndexReadiness } from './readiness.js';
 import type { AppConfig } from '../../../config/env.js';
 import { SessionKeyring } from './keyring.js';
 import {
@@ -46,11 +47,20 @@ import type {
 } from '@roundset/contracts';
 
 export class SessionService {
+  private readonly assertReady: () => Promise<void>;
+
   constructor(
     private readonly config: AppConfig,
     public readonly keyring: SessionKeyring,
-    private readonly conn?: Connection
-  ) {}
+    private readonly conn?: Connection,
+    assertReady?: () => Promise<void>
+  ) {
+    // Test fixtures may inject a readiness boundary. Every non-test runtime
+    // checks the identity indexes, independently of email/Google availability.
+    this.assertReady = assertReady ?? (config.NODE_ENV === 'test'
+      ? async () => undefined
+      : createSessionIndexReadiness(this.conn ?? getSessionModel().db));
+  }
 
   private get sessionModel() {
     return getSessionModel(this.conn);
@@ -128,6 +138,8 @@ export class SessionService {
     }
     const currentRefreshDigest = computeRefreshDigest(digestKey, rawRefreshToken);
 
+    await this.assertReady();
+
     // 4. Retrieve session from database
     const session = await this.sessionModel.findOne({ sessionId: parsed.sid });
     if (!session) {
@@ -136,11 +148,6 @@ export class SessionService {
 
     // If session is already revoked or expired, fail closed without replay panic
     if (session.status !== 'ACTIVE') {
-      // A durable replay marker remains available for idempotent audit recovery.
-      // Only MAC/CSRF-verified requests reach this branch.
-      if (session.status === 'REVOKED' && session.revokedReason === 'SESSION_REPLAY_DETECTED' && session.generation > parsed.generation) {
-        await this.reconcileReplayAudit(session, requestId);
-      }
       throw new UnauthorizedError(`Session is ${session.status.toLowerCase()}`);
     }
 
@@ -205,6 +212,11 @@ export class SessionService {
         epochAtIssue: user.sessionEpoch,
         idleExpiresAt: { $gt: now },
         absoluteExpiresAt: { $gt: now },
+        // The server-side clock also fences delay after dispatch to MongoDB.
+        $expr: { $and: [
+          { $gt: ['$idleExpiresAt', '$NOW'] },
+          { $gt: ['$absoluteExpiresAt', '$NOW'] },
+        ] },
       },
       {
         $set: {
@@ -339,18 +351,15 @@ export class SessionService {
 
     try {
       await this.auditEventModel.create({
-      eventId: this.replayAuditId(session.sessionId),
-      eventType: 'SESSION_REPLAY_DETECTED',
-      actorId: String(session.userId),
-      targetId: session.sessionId,
-      requestId,
-      outcome: 'FAILURE',
-      reasonCode: 'STALE_GENERATION_REPLAY',
-      at,
-      metadata: {
-        tokenGeneration,
-        currentGeneration: session.generation,
-      },
+        eventId: this.replayAuditId(session.sessionId),
+        eventType: 'SESSION_REPLAY_DETECTED',
+        actorId: String(session.userId),
+        targetId: session.sessionId,
+        requestId,
+        outcome: 'FAILURE',
+        reasonCode: 'STALE_GENERATION_REPLAY',
+        at,
+        metadata: { tokenGeneration, currentGeneration: session.generation },
       });
     } catch {
       // Do not roll back a revocation because audit storage is unavailable.
@@ -365,8 +374,16 @@ export class SessionService {
     return 'session-replay:' + sessionId;
   }
 
-  private async reconcileReplayAudit(session: ISession, requestId: string): Promise<void> {
-    if (!session.revokedAt) throw new ServiceUnavailableError('Security audit reconciliation unavailable');
+  /** Trusted operator-only recovery. Never mount as an HTTP route.
+   * Invoke after the original operation has settled, before the session TTL.
+   * Existing legacy records and concurrent recovery attempts are idempotent.
+   */
+  public async reconcileReplayAuditForSession(sessionId: string, requestId: string): Promise<void> {
+    await this.assertReady();
+    const session = await this.sessionModel.findOne({ sessionId, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' });
+    if (!session || session.status !== 'REVOKED' || session.revokedReason !== 'SESSION_REPLAY_DETECTED' || !session.revokedAt) {
+      throw new NotFoundError('Replay revocation marker not found');
+    }
     try {
       // Legacy records used random event IDs. Do not duplicate existing events.
       if (await this.auditEventModel.exists({ eventType: 'SESSION_REPLAY_DETECTED', targetId: session.sessionId })) return;
@@ -450,6 +467,8 @@ export class SessionService {
       throw new UnauthorizedError('Authentication credentials required for logout');
     }
 
+    // The readiness check depends only on MongoDB/indexes, never a provider or step-up.
+    await this.assertReady();
     // Revoke target session only if currently ACTIVE to preserve terminal status and revokedReason
     const session = await this.sessionModel.findOne({ sessionId: targetSessionId });
     if (!session) {
@@ -485,6 +504,7 @@ export class SessionService {
     }
 
     const payload = await verifyAccessToken(this.keyring, bearerToken);
+    await this.assertReady();
     const connection = this.conn ?? this.sessionModel.db;
     if (!connection || typeof connection.startSession !== 'function') {
       throw new ServiceUnavailableError('Database transactions are not available');
@@ -503,7 +523,7 @@ export class SessionService {
           idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
         }, { $set: { status: 'REVOKED', revokedAt: now, revokedReason: 'LOGOUT_ALL' },
           $unset: { currentRefreshDigest: 1 } }, { session: clientSession });
-        if (fenceResult.matchedCount !== 1) throw new UnauthorizedError('Initiating session write-fence rejected');
+        if (fenceResult.matchedCount !== 1) throw new UnauthorizedError('Session is not active or write-fence rejected');
         const updateResult = await this.userModel.updateOne({
           _id: user._id, sessionEpoch: payload.epoch, accountStatus: 'ACTIVE',
         }, { $inc: { sessionEpoch: 1 } }, { session: clientSession });
