@@ -26,6 +26,7 @@ export function createGoogleAuthRuntime(options: {
     rateLimits: new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(connection), hmacSecret: config.AUTH_CHALLENGE_HMAC_KEY }),
   });
   return {
+    verifier,
     exchange: service.exchange.bind(service),
     assertReady: options.assertReady,
     async dispose() { await deleteApp(firebase); },

@@ -23,6 +23,8 @@ import { PasswordRecoveryService } from '../src/modules/auth/password/recovery.s
 import { BudgetedEmailSender } from '../src/modules/auth/email/budgeted-email.sender.js';
 import { runAuthTransaction } from '../src/modules/auth/transaction.js';
 import { OtpInvalidError } from '../src/modules/auth/otp/types.js';
+import { getReauthTicketModel } from '../src/modules/identity/models/index.js';
+import { signAccessToken } from '../src/modules/auth/session/jwt.js';
 
 // Deliberately restricted to an ephemeral loopback replica-set database.
 // No Atlas credentials or shared production/development database are accepted.
@@ -426,5 +428,285 @@ describe.skipIf(!enabled)('P2-AUTH-02 Google exchange with real MongoDB and synt
       const other = await getUserModel(conn).findOne({ emailNormalized: otherEmail }).orFail();
       expect(await getAuthIdentityModel(conn).countDocuments({ userId: other._id, provider: 'FIREBASE_GOOGLE' })).toBe(0);
     } finally { runtime.dispose(); }
+  }, 30000);
+});
+
+describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operations', () => {
+  let conn: Connection;
+  let keyring: SessionKeyring;
+  const env = loadEnv({ NODE_ENV: 'test', WEB_ORIGIN: origin, AUTH_DEV_MOCK_EMAIL: 'true', MONGODB_URI: testUri,
+    AUTH_CHALLENGE_HMAC_KEY: randomBytes(32).toString('hex'), REFRESH_HMAC_KEY: randomBytes(32).toString('hex'),
+    REFRESH_DIGEST_KEY: randomBytes(32).toString('hex'), CSRF_HMAC_KEY: randomBytes(32).toString('hex') });
+  const oldPassword = 'synthetic-current-password!';
+  const newPassword = 'synthetic-changed-password!';
+  const passwords = createPasswordService();
+  let storedHash: string;
+  const project = 'roundset-test-fixture';
+  beforeAll(async () => {
+    if (process.env.MONGODB_TEST_URI !== testUri) throw Error('Only disposable loopback replica set permitted');
+    conn = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
+    await ensureIdentityIndexes(conn);
+    keyring = new SessionKeyring(env);
+    await keyring.ensureInitialized();
+    storedHash = await passwords.hashPassword(oldPassword);
+  }, 30000);
+  afterAll(async () => { await conn?.close(); });
+
+  async function fixture(factors: Array<'PASSWORD' | 'FIREBASE_GOOGLE'> = ['PASSWORD', 'FIREBASE_GOOGLE']) {
+    const id = new Types.ObjectId();
+    const email = id.toHexString() + '@example.test';
+    const uid = 'google-' + id.toHexString();
+    const now = new Date();
+    const user = await getUserModel(conn).create({
+      _id: id, emailNormalized: email, emailVerifiedAt: now, displayName: 'Candidate', role: 'CANDIDATE',
+      accountStatus: 'ACTIVE', sessionEpoch: 1, identityVersion: 1, consentVersion: env.POLICY_CONSENT_VERSION, consentAt: now,
+    });
+    await getAuthIdentityModel(conn).create(factors.map(provider => ({ userId: id, provider,
+      subject: provider === 'PASSWORD' ? email : uid, ...(provider === 'PASSWORD' ? { passwordHash: storedHash } : {}),
+      linkedAt: now, lastUsedAt: now })));
+    async function createSession() {
+      const sessionId = crypto.randomUUID();
+      await getSessionModel(conn).create({ sessionId, userId: id, status: 'ACTIVE', generation: 1,
+        currentRefreshDigest: randomBytes(32).toString('hex'), epochAtIssue: 1, createdAt: now, lastUsedAt: now,
+        idleExpiresAt: new Date(Date.now() + 3600000), absoluteExpiresAt: new Date(Date.now() + 7200000) });
+      return { sessionId, token: await signAccessToken(keyring, { userId: String(id), sessionId, epoch: 1 }) };
+    }
+    const first = await createSession(), second = await createSession();
+    const sender = new MockEmailSender({ nodeEnv: 'test', enableTestOtpCapture: true });
+    const proof = { uid, email, authTime: Math.floor(Date.now() / 1000) - 10 };
+    const verifier = new FirebaseGoogleVerifier({ verifyIdToken: async () => {
+      const at = Math.floor(Date.now() / 1000);
+      return { uid: proof.uid, sub: proof.uid, aud: project, iss: 'https://securetoken.google.com/' + project,
+        email: proof.email, email_verified: true, auth_time: proof.authTime, iat: at, exp: at + 3600,
+        firebase: { sign_in_provider: 'google.com' } };
+    } }, project);
+    // Independent HMAC rate buckets per test fixture; no inherited IP exhaustion.
+    const local = { ...env, AUTH_CHALLENGE_HMAC_KEY: randomBytes(32).toString('hex') };
+    const runtime = createPasswordAuthRuntime({ config: local, connection: conn, keyring, emailSender: sender });
+    await runtime.initialize();
+    const app = createApp({ env: local, passwordAuth: runtime, sessionService: new SessionService(local, keyring, conn),
+      stepUp: { service: runtime.createStepUp(verifier), assertReady: runtime.assertReady } });
+    const post = (path: string, body: object, token = first.token) => request(app).post('/api/v1/auth' + path)
+      .set('Origin', origin).set('Authorization', 'Bearer ' + token).send(body);
+    async function issue(action: string, method: 'PASSWORD' | 'FIREBASE_GOOGLE' = 'PASSWORD', target?: string, token = first.token) {
+      const res = await post('/reauth', { action, ...(target ? { target } : {}), method,
+        ...(method === 'PASSWORD' ? { password: oldPassword } : { firebaseIdToken: 'synthetic.header.signature' }) }, token);
+      expect(res.status).toBe(200);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.body.data.reauthTicket).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      return res.body.data.reauthTicket as string;
+    }
+    return { user, first, second, proof, sender, runtime, post, issue };
+  }
+
+  it('binds password change to action, session, owner and epoch and revokes every session', async () => {
+    const f = await fixture(), other = await fixture();
+    try {
+      const ticket = await f.issue('CHANGE_PASSWORD');
+      const rows = await getReauthTicketModel(conn).find({ userId: f.user._id });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.ticketDigest).not.toBe(ticket);
+      expect(rows[0]!.methodUsed).toBe('PASSWORD');
+      expect(rows[0]!.sessionId).toBe(f.first.sessionId);
+      expect(rows[0]!.expiresAt.getTime() - Date.now()).toBeLessThanOrEqual(300000);
+      const body = { newPassword, reauthTicket: ticket };
+      expect((await f.post('/password/change', body, f.second.token)).body.error.code).toBe('REAUTH_REQUIRED');
+      expect((await other.post('/password/change', body)).body.error.code).toBe('REAUTH_REQUIRED');
+      expect((await f.post('/identities/FIREBASE_GOOGLE/unlink', { reauthTicket: ticket })).body.error.code).toBe('REAUTH_REQUIRED');
+      const recovery = await f.post('/password/forgot', { email: f.user.emailNormalized });
+      expect(recovery.status).toBe(202);
+      const resetRecord = f.sender.sentRecords.find(record => record.purpose === 'RESET_PASSWORD')!;
+      const resetCode = f.sender.getTestOtp(resetRecord.correlationId)!;
+      expect(resetCode).toMatch(/^\d{6}$/);
+      const changed = await f.post('/password/change', body);
+      expect(changed.status).toBe(204);
+      expect(changed.headers['set-cookie']).toHaveLength(2);
+      expect((await getUserModel(conn).findById(f.user._id).orFail()).sessionEpoch).toBe(2);
+      expect((await getUserModel(conn).findById(f.user._id).orFail()).identityVersion).toBe(2);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(0);
+      expect((await getReauthTicketModel(conn).findOne({ userId: f.user._id }).orFail()).consumedAt).toBeInstanceOf(Date);
+      expect(await passwords.verifyPassword(newPassword, (await getAuthIdentityModel(conn).findOne({ userId: f.user._id, provider: 'PASSWORD' }).orFail()).passwordHash)).toBe(true);
+      expect((await f.post('/password/change', body)).status).toBe(401);
+      expect((await f.post('/password/reset', { email: f.user.emailNormalized, code: resetCode,
+        newPassword: 'synthetic-old-recovery-rejected!' })).body.error.code).toBe('OTP_INVALID');
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('requires same email, fresh Google proof and unused UID; linking invalidates other tickets without revoking session', async () => {
+    const f = await fixture(['PASSWORD']), other = await fixture(['FIREBASE_GOOGLE']);
+    try {
+      const ticket = await f.issue('LINK_GOOGLE'), old = await f.issue('CHANGE_PASSWORD');
+      const body = { firebaseIdToken: 'synthetic.header.signature', reauthTicket: ticket };
+      const original = { ...f.proof };
+      f.proof.email = 'other@example.test';
+      expect((await f.post('/identities/link-google', body)).body.error.code).toBe('REAUTH_REQUIRED');
+      f.proof.email = original.email; f.proof.authTime = Math.floor(Date.now() / 1000) - 301;
+      expect((await f.post('/identities/link-google', body)).body.error.code).toBe('REAUTH_REQUIRED');
+      f.proof.authTime = original.authTime; f.proof.uid = other.proof.uid;
+      expect((await f.post('/identities/link-google', body)).status).toBe(409);
+      f.proof.uid = original.uid;
+      expect((await f.post('/identities/link-google', body)).status).toBe(200);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(2);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(2);
+      expect((await f.post('/password/change', { newPassword, reauthTicket: old })).body.error.code).toBe('REAUTH_REQUIRED');
+      expect((await f.post('/identities/link-google', body)).body.error.code).toBe('REAUTH_REQUIRED');
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('uses only ticket-bound LINK_PASSWORD OTP and consumes both proofs atomically', async () => {
+    const f = await fixture(['FIREBASE_GOOGLE']);
+    try {
+      const ticket = await f.issue('LINK_PASSWORD', 'FIREBASE_GOOGLE');
+      const other = await f.issue('LINK_PASSWORD', 'FIREBASE_GOOGLE');
+      expect((await f.post('/identities/link-password/start', { reauthTicket: ticket })).status).toBe(202);
+      const issued = f.sender.sentRecords.at(-1)!;
+      expect(issued.purpose).toBe('LINK_PASSWORD');
+      const code = f.sender.getTestOtp(issued.correlationId)!;
+      expect(code).toMatch(/^\d{6}$/);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+      expect((await f.post('/identities/link-password', { newPassword, emailCode: code, reauthTicket: other })).body.error.code).toBe('OTP_INVALID');
+      const wrong = code === '000000' ? '000001' : '000000';
+      expect((await f.post('/identities/link-password', { newPassword, emailCode: wrong, reauthTicket: ticket })).body.error.code).toBe('OTP_INVALID');
+      const body = { newPassword, emailCode: code, reauthTicket: ticket };
+      const result = await Promise.all([f.post('/identities/link-password', body), f.post('/identities/link-password', body)]);
+      expect(result.filter(r => r.status === 200)).toHaveLength(1);
+      expect(result.every(r => [200, 400, 403, 409].includes(r.status))).toBe(true);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id, provider: 'PASSWORD' })).toBe(1);
+      const linked = await getAuthIdentityModel(conn).findOne({ userId: f.user._id, provider: 'PASSWORD' }).orFail();
+      expect(linked.passwordHash).toMatch(/^\$argon2id\$/);
+      expect(await passwords.verifyPassword(newPassword, linked.passwordHash)).toBe(true);
+      expect(await passwords.verifyPassword(oldPassword, linked.passwordHash)).toBe(false);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(1);
+      expect(await getVerificationChallengeModel(conn).countDocuments({ userId: f.user._id, purpose: 'LINK_PASSWORD', state: 'CONSUMED' })).toBe(1);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('serializes concurrent opposite-factor unlinks and never removes the last factor', async () => {
+    const f = await fixture();
+    try {
+      const passwordTicket = await f.issue('UNLINK_IDENTITY', 'FIREBASE_GOOGLE', 'PASSWORD');
+      const googleTicket = await f.issue('UNLINK_IDENTITY', 'PASSWORD', 'FIREBASE_GOOGLE', f.second.token);
+      const results = await Promise.all([
+        f.post('/identities/PASSWORD/unlink', { reauthTicket: passwordTicket }),
+        f.post('/identities/FIREBASE_GOOGLE/unlink', { reauthTicket: googleTicket }, f.second.token),
+      ]);
+      expect(results.filter(r => r.status === 204)).toHaveLength(1);
+      expect(results.every(r => [204, 401, 403, 409].includes(r.status))).toBe(true);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(1);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(0);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(1);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('rejects expired ticket and expired OTP independently without consuming either', async () => {
+    const f = await fixture(['FIREBASE_GOOGLE']);
+    try {
+      const first = await f.issue('LINK_PASSWORD', 'FIREBASE_GOOGLE');
+      expect((await f.post('/identities/link-password/start', { reauthTicket: first })).status).toBe(202);
+      const record = f.sender.sentRecords.at(-1)!;
+      const code = f.sender.getTestOtp(record.correlationId)!;
+      await getReauthTicketModel(conn).updateOne({ userId: f.user._id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      expect((await f.post('/identities/link-password', { newPassword, emailCode: code, reauthTicket: first })).body.error.code).toBe('REAUTH_REQUIRED');
+      const next = await f.issue('LINK_PASSWORD', 'FIREBASE_GOOGLE');
+      expect((await f.post('/identities/link-password/start', { reauthTicket: next })).status).toBe(202);
+      const nextRecord = f.sender.sentRecords.at(-1)!;
+      const nextCode = f.sender.getTestOtp(nextRecord.correlationId)!;
+      await getVerificationChallengeModel(conn).updateOne({ challengeId: nextRecord.correlationId }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      expect((await f.post('/identities/link-password', { newPassword, emailCode: nextCode, reauthTicket: next })).body.error.code).toBe('OTP_INVALID');
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id, provider: 'PASSWORD' })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('cannot use a ticket after the issuing session has been revoked or transfer it to another session', async () => {
+    const f = await fixture(['PASSWORD']);
+    try {
+      const ticket = await f.issue('CHANGE_PASSWORD');
+      await getSessionModel(conn).updateOne({ sessionId: f.first.sessionId }, {
+        $set: { status: 'REVOKED', revokedAt: new Date(), revokedReason: 'TEST_LOGOUT' },
+        $unset: { currentRefreshDigest: 1 },
+      });
+      const body = { newPassword, reauthTicket: ticket };
+      expect((await f.post('/password/change', body)).status).toBe(401);
+      expect((await f.post('/password/change', body, f.second.token)).body.error.code).toBe('REAUTH_REQUIRED');
+      expect((await getUserModel(conn).findById(f.user._id).orFail()).identityVersion).toBe(1);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('rejects a ticket whose proving method is corrupted and leaves identity state intact', async () => {
+    const f = await fixture();
+    try {
+      const ticket = await f.issue('UNLINK_IDENTITY', 'PASSWORD', 'FIREBASE_GOOGLE');
+      await getReauthTicketModel(conn).updateOne({ userId: f.user._id, action: 'UNLINK_IDENTITY' },
+        { $set: { methodUsed: 'FIREBASE_GOOGLE' } });
+      const result = await f.post('/identities/FIREBASE_GOOGLE/unlink', { reauthTicket: ticket });
+      expect(result.status).toBe(403);
+      expect(result.body.error.code).toBe('REAUTH_REQUIRED');
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(2);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(2);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('rejects a malformed stored password hash as step-up proof', async () => {
+    const f = await fixture();
+    try {
+      await getAuthIdentityModel(conn).updateOne({ userId: f.user._id, provider: 'PASSWORD' },
+        { $set: { passwordHash: 'synthetic-invalid-encoded-hash' } });
+      const result = await f.post('/reauth', { action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: oldPassword });
+      expect(result.status).toBe(403);
+      expect(result.body.error.code).toBe('REAUTH_REQUIRED');
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('enforces the durable reauth user budget before password proof', async () => {
+    const f = await fixture(['PASSWORD']);
+    try {
+      for (let i = 0; i < 5; i++) {
+        expect((await f.post('/reauth', { action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: 'synthetic-wrong-password!' })).status).toBe(403);
+      }
+      const blocked = await f.post('/reauth', { action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: oldPassword });
+      expect(blocked.status).toBe(429);
+      expect(blocked.body.error.code).toBe('AUTH_RATE_LIMITED');
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('caps repeated password-link starts at three and does not consume the reauth ticket', async () => {
+    const f = await fixture(['FIREBASE_GOOGLE']);
+    try {
+      const ticket = await f.issue('LINK_PASSWORD', 'FIREBASE_GOOGLE');
+      for (let i = 0; i < 3; i++) expect((await f.post('/identities/link-password/start', { reauthTicket: ticket })).status).toBe(202);
+      const blocked = await f.post('/identities/link-password/start', { reauthTicket: ticket });
+      expect(blocked.status).toBe(429);
+      expect(blocked.body.error.code).toBe('OTP_RATE_LIMITED');
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(f.sender.sentRecords.filter(r => r.purpose === 'LINK_PASSWORD')).toHaveLength(3);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(0);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('rejects foreign and missing device targets identically, invalid factor combinations and stale Google proof', async () => {
+    const f = await fixture(), other = await fixture();
+    try {
+      const requestBody = { action: 'REVOKE_OTHER_SESSION', method: 'PASSWORD', password: oldPassword };
+      const foreign = await f.post('/reauth', { ...requestBody, target: other.first.sessionId });
+      const missing = await f.post('/reauth', { ...requestBody, target: crypto.randomUUID() });
+      expect(foreign.status).toBe(404); expect(missing.status).toBe(404);
+      expect(foreign.body.error.code).toBe(missing.body.error.code);
+      expect(foreign.body.error.message).toBe(missing.body.error.message);
+      expect((await f.post('/reauth', { action: 'UNLINK_IDENTITY', target: 'PASSWORD', method: 'PASSWORD', password: oldPassword })).status).toBe(403);
+      const originalUid = f.proof.uid;
+      f.proof.uid = other.proof.uid;
+      expect((await f.post('/reauth', { action: 'UNLINK_IDENTITY', target: 'PASSWORD', method: 'FIREBASE_GOOGLE',
+        firebaseIdToken: 'synthetic.header.signature' })).body.error.code).toBe('REAUTH_REQUIRED');
+      f.proof.uid = originalUid;
+      f.proof.authTime = Math.floor(Date.now() / 1000) - 301;
+      expect((await f.post('/reauth', { action: 'UNLINK_IDENTITY', target: 'PASSWORD', method: 'FIREBASE_GOOGLE',
+        firebaseIdToken: 'synthetic.header.signature' })).status).toBe(403);
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
 });
