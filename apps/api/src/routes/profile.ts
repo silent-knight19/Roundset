@@ -1,0 +1,93 @@
+import { Router, json, type Request, type Response, type RequestHandler } from 'express';
+import { z } from 'zod';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import { isIP } from 'node:net';
+import {
+  GetMeResponseSchema, PatchMeRequestSchema, PostConsentRequestSchema, PostConsentResponseSchema,
+  GetSessionsResponseSchema, RevokeSessionRequestSchema, DataExportResponseSchema,
+  DeleteAccountRequestSchema, DeleteAccountResponseSchema,
+} from '@roundset/contracts';
+import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
+import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
+import { getRequestId } from '../core/request-id.js';
+import { createOriginAndFetchMetadataMiddleware } from '../modules/auth/session/middleware.js';
+import { serializeClearCookies } from '../modules/auth/session/cookies.js';
+import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/rate-limit/types.js';
+import { InProcessFloodShedder, createFloodShedderMiddleware } from '../modules/auth/rate-limit/flood-shedder.js';
+import type { StepUpRouteServices } from './step-up.js';
+import type { StepUpService } from '../modules/auth/step-up/step-up.service.js';
+import type { AccessTokenPayload } from '../modules/auth/session/types.js';
+
+export function createProfileRouter(options: {
+  allowedOrigin: string; isProduction: boolean; admission: InProcessFloodShedder;
+  policy: { id: string; version: string }; services?: StepUpRouteServices;
+}): Router {
+  const router = Router();
+  const origin = createOriginAndFetchMetadataMiddleware(options.allowedOrigin);
+  const flood = createFloodShedderMiddleware(options.admission);
+  const subnetLimit = rateLimit({
+    windowMs: 60_000, limit: 60, legacyHeaders: false, standardHeaders: false, passOnStoreError: false,
+    keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
+    handler: (_req, res, next) => {
+      res.setHeader('Retry-After', '60');
+      next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED'));
+    },
+  });
+  const parse = json({ limit: JSON_BODY_LIMIT_BYTES });
+  const noStore: RequestHandler = (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); };
+  let active = 0;
+  function route<S extends z.ZodType>(method: 'get' | 'post' | 'patch', path: string, schema: S,
+    handle: (service: StepUpService, claims: AccessTokenPayload, body: z.infer<S>, req: Request, res: Response) => Promise<void>) {
+    const middleware = method === 'get' ? [noStore, flood, subnetLimit] : [noStore, origin, flood, subnetLimit, parse];
+    router[method](path, ...middleware, async (req, res, next) => {
+      try {
+        const input = schema.safeParse(method === 'get' ? {} : req.body);
+        if (!input.success) throw new InvalidInputError('Invalid profile request');
+        if (options.isProduction || !options.services || active >= 4) throw new ServiceUnavailableError('Profile operations unavailable');
+        active++;
+        try {
+          await options.services.assertReady();
+          const service = options.services.service;
+          const claims = await service.authenticate(req.headers.authorization);
+          await handle(service, claims, input.data, req, res);
+        } finally { active--; }
+      } catch (error) {
+        if (error instanceof RateLimitExceededError) res.setHeader('Retry-After', String(error.retryAfterSeconds));
+        next(error instanceof HttpError ? error : new ServiceUnavailableError('Profile operations unavailable'));
+      }
+    });
+  }
+  const meta = (req: Request, res: Response) => ({ requestId: getRequestId(res, req) });
+  const empty = z.object({}).strict();
+  function clear(req: Request, res: Response) {
+    res.setHeader('Set-Cookie', serializeClearCookies({ isSecure: req.secure, isProduction: options.isProduction }));
+  }
+  route('get', '/me', empty, async (service, claims, _body, req, res) => {
+    res.json(GetMeResponseSchema.parse({ data: await service.getProfile(claims), meta: meta(req, res) }));
+  });
+  route('patch', '/me', PatchMeRequestSchema, async (service, claims, body, req, res) => {
+    res.json(GetMeResponseSchema.parse({ data: await service.patchProfile(claims, body), meta: meta(req, res) }));
+  });
+  route('post', '/me/consent', PostConsentRequestSchema, async (service, claims, body, req, res) => {
+    const m = meta(req, res);
+    res.json(PostConsentResponseSchema.parse({ data: await service.acceptConsent(claims, body.consentVersion, options.policy, m.requestId), meta: m }));
+  });
+  route('get', '/me/data-export', empty, async (service, claims, _body, req, res) => {
+    res.json(DataExportResponseSchema.parse({ data: await service.exportData(claims, extractTrustedClientIp(req)), meta: meta(req, res) }));
+  });
+  route('get', '/auth/sessions', empty, async (service, claims, _body, req, res) => {
+    res.json(GetSessionsResponseSchema.parse({ data: await service.listSessions(claims), meta: meta(req, res) }));
+  });
+  route('post', '/auth/sessions/:sessionId/revoke', RevokeSessionRequestSchema, async (service, claims, body, req, res) => {
+    const target = typeof req.params.sessionId === 'string' ? req.params.sessionId : '';
+    if (await service.revokeDevice(claims, target, body.reauthTicket, meta(req, res).requestId)) clear(req, res);
+    res.status(204).end();
+  });
+  route('post', '/me/account/delete', DeleteAccountRequestSchema, async (service, claims, body, req, res) => {
+    const m = meta(req, res);
+    const data = await service.requestDeletion(claims, body, m.requestId);
+    clear(req, res);
+    res.status(202).json(DeleteAccountResponseSchema.parse({ data, meta: m }));
+  });
+  return router;
+}
