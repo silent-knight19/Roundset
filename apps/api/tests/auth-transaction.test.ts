@@ -76,6 +76,53 @@ describe('P2-AUTH-03b bounded auth transactions', () => {
     expect(f.session.startTransaction).toHaveBeenCalledTimes(2);
   });
 
+  it('backs off after abort before retrying a contended transaction', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const jitter = vi.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      const f = fixture();
+      const work = vi.fn<() => Promise<string>>()
+        .mockRejectedValueOnce(mongoLabel('TransientTransactionError'))
+        .mockRejectedValueOnce(mongoLabel('TransientTransactionError'))
+        .mockResolvedValueOnce('ok');
+      const result = runAuthTransaction(f.conn, work);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(f.session.abortTransaction).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(work).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(work).toHaveBeenCalledTimes(2);
+      expect(f.session.abortTransaction).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(work).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(result).resolves.toBe('ok');
+      expect(work).toHaveBeenCalledTimes(3);
+      expect(f.session.commitTransaction).toHaveBeenCalledTimes(1);
+    } finally {
+      jitter.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not wait or retry when backoff cannot fit the remaining deadline', async () => {
+    const f = fixture();
+    const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const work = vi.fn(async () => {
+      now.mockReturnValue(14_980);
+      throw mongoLabel('TransientTransactionError');
+    });
+    try {
+      await expect(runAuthTransaction(f.conn, work)).rejects.toMatchObject({
+        statusCode: 503, message: 'Authentication transaction deadline exceeded',
+      });
+      expect(work).toHaveBeenCalledOnce();
+      expect(f.session.abortTransaction).toHaveBeenCalledOnce();
+      expect(f.session.commitTransaction).not.toHaveBeenCalled();
+    } finally { now.mockRestore(); }
+  });
+
   it('bounds transient retries and sanitizes exhausted failures', async () => {
     const f = fixture();
     const work = vi.fn(async () => { throw mongoLabel('TransientTransactionError'); });
