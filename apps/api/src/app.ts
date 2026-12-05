@@ -19,6 +19,7 @@ import { InProcessFloodShedder, createFloodShedderMiddleware } from './modules/a
 import { createPasswordAuthRouter, type PasswordAuthRouteServices } from './routes/password-auth.js';
 import { createStepUpRouter, type StepUpRouteServices } from './routes/step-up.js';
 import { createProfileRouter } from './routes/profile.js';
+import { createPhoneRouter, type PhoneRouteServices } from './routes/phone.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -29,6 +30,7 @@ export interface CreateAppOptions {
   passwordAuth?: PasswordAuthRouteServices;
   googleAuth?: GoogleAuthRouteServices;
   stepUp?: StepUpRouteServices;
+  phone?: PhoneRouteServices;
 }
 
 /**
@@ -96,6 +98,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
     policy: { id: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION },
     services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
+  }));
+
+  app.use('/api/v1/auth', createPhoneRouter({
+    allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
+    enabled: isIsolatedMockAuthConfig(config), services: options.phone,
   }));
 
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes

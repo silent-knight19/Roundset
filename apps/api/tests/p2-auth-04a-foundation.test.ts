@@ -124,7 +124,13 @@ function createInMemoryChallengeModel() {
     filter: Record<string, unknown>
   ): boolean {
     for (const [key, val] of Object.entries(filter)) {
-      if (key === 'expiresAt' && typeof val === 'object' && val !== null) {
+      if (key === '$expr') {
+        // Phone-only database-clock expiry predicate. Real Mongo semantics are
+        // independently exercised by the integration suite.
+        const expr = val as { $gt: string[] };
+        if (expr.$gt?.[0] !== '$expiresAt' || expr.$gt?.[1] !== '$$NOW' ||
+            !((doc.expiresAt as Date) > new Date())) return false;
+      } else if (key === 'expiresAt' && typeof val === 'object' && val !== null) {
         const gt = (val as { $gt?: Date }).$gt;
         if (gt && !((doc.expiresAt as Date) > gt)) return false;
       } else if (key === 'attempts' && typeof val === 'object' && val !== null) {

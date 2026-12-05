@@ -19,9 +19,12 @@ import { PasswordRecoveryService } from './recovery.service.js';
 import { createPasswordService } from './password.service.js';
 import { StepUpService } from '../step-up/step-up.service.js';
 import type { FirebaseGoogleVerifier } from '../google/firebase-verifier.js';
+import { MockSmsSender, type SmsSender } from '../phone/mock-sms.sender.js';
+import { PhoneContactService } from '../phone/phone-contact.service.js';
 
 export interface PasswordAuthRuntime extends PasswordAuthRouteServices {
   createStepUp(google?: Pick<FirebaseGoogleVerifier, 'verifyFresh'>): StepUpService;
+  createPhone(sender?: SmsSender): PhoneContactService;
   initialize(): Promise<void>;
   dispose(): void;
 }
@@ -115,6 +118,9 @@ export function createPasswordAuthRuntime(options: {
 
   return {
     createStepUp(google) { return new StepUpService({ connection, keyring, passwords, rateLimits, otp, emailSender, hmacSecret, google }); },
+    createPhone(sender = new MockSmsSender({ nodeEnv: config.NODE_ENV })) {
+      return new PhoneContactService({ config, connection, keyring, otp, rateLimits, hmacSecret, sender });
+    },
     registration: new RegistrationWorkflow({ connection, policy: config, pending, activation, rateLimits, emailAvailable: () => true }),
     login: new PasswordLoginService({ connection, config, keyring, passwords, rateLimits }),
     recovery: new PasswordRecoveryService({ connection, passwords, otp, rateLimits, emailSender, hmacSecret, emailAvailable: () => true }),
