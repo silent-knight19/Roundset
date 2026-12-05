@@ -154,36 +154,9 @@ export class SessionService {
       throw new UnauthorizedError('Session epoch mismatch');
     }
 
-    // 6. Security Replay Detection:
-    // If MAC is authentic and generation is older than active session generation -> REVOKE family and audit.
+    // A MAC-authenticated older generation must revoke the active family.
     if (session.generation > parsed.generation) {
-      await this.sessionModel.updateOne(
-        { sessionId: parsed.sid, status: 'ACTIVE' },
-        {
-          $set: {
-            status: 'REVOKED',
-            revokedAt: now,
-            revokedReason: 'SESSION_REPLAY_DETECTED',
-          },
-        }
-      );
-
-      await this.auditEventModel.create({
-        eventId: crypto.randomUUID(),
-        eventType: 'SESSION_REPLAY_DETECTED',
-        actorId: String(user._id),
-        targetId: parsed.sid,
-        requestId,
-        outcome: 'FAILURE',
-        reasonCode: 'STALE_GENERATION_REPLAY',
-        at: now,
-        metadata: {
-          tokenGeneration: parsed.generation,
-          currentGeneration: session.generation,
-        },
-      });
-
-      throw new SessionReplayError('Session replay detected');
+      await this.rejectStaleRefresh(session, parsed.generation, requestId);
     }
 
     if (
@@ -233,6 +206,21 @@ export class SessionService {
     );
 
     if (!updatedSession) {
+      // A concurrent winner may have advanced this session after our initial
+      // read. Classify the losing request against durable state, not timing.
+      // Never retry the rotation or issue a second successor.
+      const latest = await this.sessionModel.findOne({ sessionId: parsed.sid });
+      if (latest && latest.status === 'ACTIVE' &&
+          String(latest.userId) === String(session.userId) &&
+          latest.epochAtIssue === session.epochAtIssue &&
+          latest.generation > parsed.generation) {
+        const latestUser = await this.userModel.findById(latest.userId);
+        if (latestUser?.accountStatus === 'ACTIVE' &&
+            latestUser.sessionEpoch === latest.epochAtIssue &&
+            new Date() < latest.idleExpiresAt && new Date() < latest.absoluteExpiresAt) {
+          await this.rejectStaleRefresh(latest, parsed.generation, requestId);
+        }
+      }
       throw new UnauthorizedError('Concurrent refresh race or session state modified');
     }
 
@@ -296,6 +284,57 @@ export class SessionService {
       sessionResponse,
       setCookieHeaders: [refreshCookie, csrfCookie],
     };
+  }
+
+  /**
+   * Called only after refresh MAC, CSRF, principal and epoch validation.
+   * Only the request that actually revokes the still-active family writes
+   * the replay audit. A concurrent logout/revocation/expiry is a normal 401.
+   */
+  private async rejectStaleRefresh(
+    session: ISession,
+    tokenGeneration: number,
+    requestId: string
+  ): Promise<never> {
+    const at = new Date();
+    const result = await this.sessionModel.updateOne(
+      {
+        sessionId: session.sessionId,
+        userId: session.userId,
+        status: 'ACTIVE',
+        epochAtIssue: session.epochAtIssue,
+        generation: { $gt: tokenGeneration },
+        idleExpiresAt: { $gt: at },
+        absoluteExpiresAt: { $gt: at },
+      },
+      {
+        $set: {
+          status: 'REVOKED',
+          revokedAt: at,
+          revokedReason: 'SESSION_REPLAY_DETECTED',
+        },
+      }
+    );
+    if (result.modifiedCount !== 1) {
+      throw new UnauthorizedError('Session state modified');
+    }
+
+    await this.auditEventModel.create({
+      eventId: crypto.randomUUID(),
+      eventType: 'SESSION_REPLAY_DETECTED',
+      actorId: String(session.userId),
+      targetId: session.sessionId,
+      requestId,
+      outcome: 'FAILURE',
+      reasonCode: 'STALE_GENERATION_REPLAY',
+      at,
+      metadata: {
+        tokenGeneration,
+        currentGeneration: session.generation,
+      },
+    });
+
+    throw new SessionReplayError('Session replay detected');
   }
 
   public async logout(options: {
