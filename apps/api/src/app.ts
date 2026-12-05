@@ -14,6 +14,8 @@ import { MockReadinessProvider, type ReadinessProvider } from './core/readiness.
 import { createIngressMiddleware } from './core/ingress.js';
 import { SessionKeyring, SessionService } from './modules/auth/session/index.js';
 import { createV1Router } from './routes/index.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createFloodShedderMiddleware } from './modules/auth/rate-limit/flood-shedder.js';
 import { createPasswordAuthRouter, type PasswordAuthRouteServices } from './routes/password-auth.js';
 
 export interface CreateAppOptions {
@@ -62,13 +64,21 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // 6. Structured HTTP logging
   app.use(createHttpLogger(logger));
 
-  // 7. Password authentication admits requests before parsing their bodies.
-  // The router owns its parser and is mounted exactly once; other routes retain
-  // the original application parser and middleware ordering.
+  // 7. One shared per-process flood budget for authentication mutations.
+  // Both routers perform Origin, admission and bounded JSON parsing in
+  // that order. Switching auth endpoints cannot reset the budget.
+  const authFlood = createFloodShedderMiddleware();
   app.use('/api/v1/auth', createPasswordAuthRouter({
     allowedOrigin: config.WEB_ORIGIN,
     isProduction: config.NODE_ENV === 'production',
     services: options.passwordAuth,
+    flood: authFlood,
+  }));
+  app.use('/api/v1/auth', createAuthRouter({
+    sessionService,
+    allowedOrigin: config.WEB_ORIGIN,
+    isProduction: config.NODE_ENV === 'production',
+    flood: authFlood,
   }));
 
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes
@@ -79,14 +89,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
     app.use('/api/v1', options.extraRouter);
   }
 
-  // 10. Core API v1 routes (health and auth)
+  // 10. Remaining core API v1 routes (health); auth is mounted above.
   app.use(
     '/api/v1',
     createV1Router({
       readinessProvider,
-      sessionService,
-      allowedOrigin: config.WEB_ORIGIN,
-      isProduction: config.NODE_ENV === 'production',
     })
   );
 

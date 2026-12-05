@@ -56,11 +56,12 @@ export function createPasswordAuthRouter(options: {
   allowedOrigin: string;
   isProduction: boolean;
   services?: PasswordAuthRouteServices;
+  flood?: RequestHandler;
 }): Router {
   const router = Router();
   const { allowedOrigin, isProduction, services } = options;
   const origin = createOriginAndFetchMetadataMiddleware(allowedOrigin);
-  const flood = createFloodShedderMiddleware();
+  const flood = options.flood ?? createFloodShedderMiddleware();
   const parseBody = json({ limit: JSON_BODY_LIMIT_BYTES });
 
   // Keep slots until work actually settles, including if a client disconnects.

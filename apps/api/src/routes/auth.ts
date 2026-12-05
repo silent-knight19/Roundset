@@ -1,4 +1,6 @@
-import { Router } from 'express';
+import { Router, json, type RequestHandler } from 'express';
+import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
+import { createFloodShedderMiddleware } from '../modules/auth/rate-limit/flood-shedder.js';
 import {
   AuthMetaResponseSchema,
   SessionResponseSchema,
@@ -29,6 +31,7 @@ export interface AuthRouteOptions {
   sessionService: SessionService;
   allowedOrigin: string;
   isProduction?: boolean;
+  flood?: RequestHandler;
 }
 
 export function createAuthRouter(options: AuthRouteOptions): Router {
@@ -37,6 +40,12 @@ export function createAuthRouter(options: AuthRouteOptions): Router {
 
   // Origin & Fetch Metadata middleware for protected auth routes
   const requireOrigin = createOriginAndFetchMetadataMiddleware(allowedOrigin);
+  const flood = options.flood ?? createFloodShedderMiddleware();
+  const parseBody = json({ limit: JSON_BODY_LIMIT_BYTES });
+  const noStore: RequestHandler = (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  };
 
   // GET /api/v1/auth/meta (Public)
   router.get('/meta', (req, res, next) => {
@@ -52,10 +61,9 @@ export function createAuthRouter(options: AuthRouteOptions): Router {
   });
 
   // POST /api/v1/auth/refresh (Cookie + CSRF + Origin)
-  router.post('/refresh', requireOrigin, async (req, res, next) => {
+  router.post('/refresh', noStore, requireOrigin, flood, parseBody, async (req, res, next) => {
     try {
       validateStrictEmptyObjectBody(req.body);
-      res.setHeader('Cache-Control', 'no-store');
       const requestId = getRequestId(res, req);
 
       const cookies = parseCookies(req.headers.cookie);
@@ -82,10 +90,9 @@ export function createAuthRouter(options: AuthRouteOptions): Router {
   });
 
   // POST /api/v1/auth/logout (Cookie + CSRF OR Bearer-only)
-  router.post('/logout', requireOrigin, async (req, res, next) => {
+  router.post('/logout', noStore, requireOrigin, flood, parseBody, async (req, res, next) => {
     try {
       validateStrictEmptyObjectBody(req.body);
-      res.setHeader('Cache-Control', 'no-store');
       const requestId = getRequestId(res, req);
 
       const cookies = parseCookies(req.headers.cookie);
@@ -123,10 +130,9 @@ export function createAuthRouter(options: AuthRouteOptions): Router {
   });
 
   // POST /api/v1/auth/logout-all (Bearer + Origin)
-  router.post('/logout-all', requireOrigin, async (req, res, next) => {
+  router.post('/logout-all', noStore, requireOrigin, flood, parseBody, async (req, res, next) => {
     try {
       validateStrictEmptyObjectBody(req.body);
-      res.setHeader('Cache-Control', 'no-store');
       const requestId = getRequestId(res, req);
 
       let bearerToken: string | undefined;

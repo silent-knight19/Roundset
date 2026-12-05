@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { loadEnv } from '../src/config/env.js';
+import { SessionKeyring, SessionService } from '../src/modules/auth/session/index.js';
 import { OtpInvalidError } from '../src/modules/auth/otp/types.js';
 import { RateLimitExceededError } from '../src/modules/auth/rate-limit/types.js';
 import type { PasswordAuthRouteServices } from '../src/routes/password-auth.js';
@@ -41,8 +42,9 @@ function fixture() {
     },
     recovery: { forgot: vi.fn(async () => {}), reset: vi.fn(async () => {}) },
   } satisfies PasswordAuthRouteServices;
-  const app = createApp({ env, passwordAuth: services });
-  return { services, post: (path: string) => request(app).post('/api/v1/auth' + path).set('Origin', origin) };
+  const sessionService = new SessionService(env, new SessionKeyring(env));
+  const app = createApp({ env, passwordAuth: services, sessionService });
+  return { app, services, sessionService, post: (path: string) => request(app).post('/api/v1/auth' + path).set('Origin', origin) };
 }
 
 describe('P2-AUTH-03b HTTP contract', () => {
@@ -194,9 +196,65 @@ describe('P2-AUTH-03b HTTP contract', () => {
     expect(services.login.login).not.toHaveBeenCalled();
     expect(services.recovery.forgot).not.toHaveBeenCalled();
     expect(services.recovery.reset).not.toHaveBeenCalled();
-    // Non-password session endpoints still use the original body parser.
-    expect((await post('/refresh').type('application/json').send('{')).status).toBe(400);
-    expect((await post('/refresh').type('application/json').send(oversized)).status).toBe(413);
+    // The same admission cap now protects session mutations before parsing.
+    for (const path of ['/refresh', '/logout', '/logout-all']) {
+      for (const body of ['{', oversized]) {
+        const blocked = await post(path).type('application/json').send(body);
+        expect(blocked.status).toBe(429);
+        expect(blocked.body.error.code).toBe('AUTH_RATE_LIMITED');
+        expect(blocked.headers['cache-control']).toBe('no-store');
+        expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      }
+    }
+  }, 15000);
+
+  it('charges session mutations before parsing and shares their cap with password routes', async () => {
+    const { app, post, services, sessionService } = fixture();
+    const rotate = vi.spyOn(sessionService, 'rotateSession');
+    const logout = vi.spyOn(sessionService, 'logout');
+    const logoutAll = vi.spyOn(sessionService, 'logoutAll');
+    const paths = ['/refresh', '/logout', '/logout-all'];
+    const oversized = JSON.stringify({ extra: 'x'.repeat(64 * 1024) });
+    for (let i = 0; i < 60; i += 1) {
+      const body = i % 2 === 0 ? '{' : oversized;
+      const response = await post(paths[i % paths.length]!).type('application/json').send(body);
+      expect(response.status).toBe(i % 2 === 0 ? 400 : 413);
+      expect(response.headers['cache-control']).toBe('no-store');
+    }
+    for (const path of [...paths, '/register', '/otp/resend', '/verify-email', '/login', '/password/forgot', '/password/reset']) {
+      const response = await post(path).send({});
+      expect(response.status).toBe(429);
+      expect(response.body.error.code).toBe('AUTH_RATE_LIMITED');
+      expect(Number(response.headers['retry-after'])).toBeGreaterThan(0);
+      expect(response.headers['cache-control']).toBe('no-store');
+    }
+    expect(rotate).not.toHaveBeenCalled();
+    expect(logout).not.toHaveBeenCalled();
+    expect(logoutAll).not.toHaveBeenCalled();
+    expect(services.assertReady).not.toHaveBeenCalled();
+    expect((await request(app).get('/api/v1/auth/meta')).status).toBe(200);
+    expect((await request(app).get('/api/v1/health/live')).status).toBe(200);
+  }, 15000);
+
+  it('shares the global cap across trusted edge IPs and both auth routers', async () => {
+    const edgeSecret = randomBytes(32).toString('hex');
+    const proxyEnv = loadEnv({
+      NODE_ENV: 'test', WEB_ORIGIN: origin, INGRESS_MODE: 'PAGES_PROXY',
+      EDGE_AUTH_SECRET_CURRENT: edgeSecret,
+    });
+    const app = createApp({ env: proxyEnv });
+    const send = (path: string, ip: string) => request(app)
+      .post('/api/v1/auth' + path).set('Origin', origin)
+      .set('X-Roundset-Edge-Auth', edgeSecret).set('X-Roundset-Client-IP', ip)
+      .set('X-Forwarded-For', '203.0.113.99').type('application/json').send('{');
+    for (let i = 0; i < 60; i += 1) {
+      expect((await send('/login', '192.0.2.1')).status).toBe(400);
+      expect((await send('/refresh', '192.0.2.2')).status).toBe(400);
+    }
+    const blocked = await send('/logout-all', '192.0.2.3');
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error.code).toBe('AUTH_RATE_LIMITED');
+    expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
   }, 15000);
 
   it('rejects invalid mock-email settings and keys', () => {
