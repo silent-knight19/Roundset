@@ -244,6 +244,7 @@ export class OtpChallengeService {
           deliveryState: 'ACCEPTED',
           expiresAt: { $gt: currentNow },
           attempts: { $lt: OTP_POLICY.maxAttempts },
+          ...(input.purpose === 'PHONE_VERIFY' ? { $expr: { $gt: ['$expiresAt', '$$NOW'] } } : {}),
           ...bindingFilter,
         },
         {
@@ -394,6 +395,7 @@ function cloneBindingFilter(input: ChallengeSubjectInput): Readonly<Record<strin
           state: 'ISSUED',
           deliveryState: 'ACCEPTED',
           expiresAt: { $gt: currentNow },
+          ...(metadata.purpose === 'PHONE_VERIFY' ? { $expr: { $gt: ['$expiresAt', '$$NOW'] } } : {}),
           ...metadata.bindingFilter,
         },
         {
