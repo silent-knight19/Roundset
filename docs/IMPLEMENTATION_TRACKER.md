@@ -2,7 +2,7 @@
 
 **Last snapshot:** 2026-11-22. `[ ]` is unimplemented/unverified; `[x]` is supported by actual evidence. Do not mark complete from docs alone.
 
-**Phase 0 evidence addendum (2026-12-02):** [Closure disposition](phase0/PHASE_0_CLOSURE_REPORT.md) and [fresh archive evidence](TEST_EVIDENCE/phase-00.md). Phase 1 remains accepted; Phase 2/4/5 contain merged foundations, not full accepted phases. No later acceptance checkbox changed; PR #15 independent security acceptance and PR #16/#17 review remain outstanding at inspection. Existing checklist is historical and must be reconciled in the respective phase integration tickets.
+**Phase 0 evidence addendum (2026-12-02):** [Closure disposition](phase0/PHASE_0_CLOSURE_REPORT.md) and [fresh archive evidence](TEST_EVIDENCE/phase-00.md). Phase 1 remains accepted; Phase 2/4/5 contain merged foundations, not full accepted phases. No later acceptance checkbox changed; PR #15 independent security acceptance and PR #16/#17 review remain outstanding at inspection. Existing checklist is historical and must be reconciled in the respective phase integration tickets. Dependency remediation PRs #19 and #22 merged on 2026-12-05; current main CI is green, but this does not independently dispose of inherited authentication alerts.
 
 ## Previously completed feasibility work
 
