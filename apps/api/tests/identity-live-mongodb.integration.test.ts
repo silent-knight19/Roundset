@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import mongoose, { Connection, Types } from 'mongoose';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1077,6 +1077,79 @@ describe.skipIf(!runLive)(
       expect(auditRecord).toBeDefined();
       expect(auditRecord?.eventType).toBe('SESSION_REPLAY_DETECTED');
       expect(auditRecord?.outcome).toBe('FAILURE');
+    });
+
+    it('rejects replay when MongoDB clock is past idle expiry even if application clock is behind', async () => {
+      const users = getUserModel(conn);
+      const sessions = getSessionModel(conn);
+      const user = await users.create({
+        emailNormalized: `${runId}_clock_fence@example.test`, displayName: 'Clock fence',
+        role: 'CANDIDATE', accountStatus: 'ACTIVE', sessionEpoch: 1, identityVersion: 1,
+        consentVersion: '2026-11-22', consentAt: new Date(),
+      });
+      createdUserIds.push(user._id);
+      const sessionId = `${runId}_clock_fence`;
+      createdSessionIds.push(sessionId);
+      const now = Date.now();
+      await sessions.create({
+        sessionId, userId: user._id, status: 'ACTIVE', generation: 2, epochAtIssue: 1,
+        currentRefreshDigest: `digest_${runId}_clock_fence`,
+        createdAt: new Date(now - 120_000), lastUsedAt: new Date(now - 120_000),
+        idleExpiresAt: new Date(now - 30_000), absoluteExpiresAt: new Date(now + 600_000),
+      });
+      const { rawToken } = createRefreshToken(serviceKeyring, { sessionId, generation: 1 });
+      const csrf = createCsrfToken(serviceKeyring, { sessionId });
+      // Only the application's wall clock changes. MongoDB and driver timers stay real.
+      vi.setSystemTime(now - 60_000);
+      try {
+        await expect(liveSessionService.rotateSession({
+          rawRefreshToken: rawToken, csrfHeader: csrf, csrfCookie: csrf, requestId: `${runId}_clock_req`,
+        })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+      } finally { vi.useRealTimers(); }
+      expect((await sessions.findOne({ sessionId }))?.status).toBe('ACTIVE');
+      expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: sessionId })).toBe(0);
+    });
+
+    it.each([true, false])('reconciles lost commit acknowledgement with real durable state (commit=%s)', async committed => {
+      const users = getUserModel(conn);
+      const sessions = getSessionModel(conn);
+      const suffix = committed ? 'commit' : 'abort';
+      const user = await users.create({
+        emailNormalized: `${runId}_uncertain_${suffix}@example.test`, displayName: 'Uncertain commit',
+        role: 'CANDIDATE', accountStatus: 'ACTIVE', sessionEpoch: 1, identityVersion: 1,
+        consentVersion: '2026-11-22', consentAt: new Date(),
+      });
+      createdUserIds.push(user._id);
+      const ids = [`${runId}_uncertain_${suffix}_1`, `${runId}_uncertain_${suffix}_2`];
+      createdSessionIds.push(...ids);
+      const now = new Date();
+      await sessions.create(ids.map(sessionId => ({
+        sessionId, userId: user._id, status: 'ACTIVE', generation: 1, epochAtIssue: 1,
+        createdAt: now, lastUsedAt: now,
+        idleExpiresAt: new Date(now.getTime() + 600_000), absoluteExpiresAt: new Date(now.getTime() + 1200_000),
+      })));
+      const bearerToken = await signAccessToken(serviceKeyring, { userId: String(user._id), sessionId: ids[0], epoch: 1 });
+      const driverSession = await conn.startSession();
+      const realCommit = driverSession.commitTransaction.bind(driverSession);
+      const realAbort = driverSession.abortTransaction.bind(driverSession);
+      let calls = 0;
+      const spy = vi.spyOn(driverSession, 'commitTransaction').mockImplementation(async () => {
+        if (++calls === 1) {
+          if (committed) await realCommit();
+          else await realAbort();
+        }
+        throw Object.assign(new Error('synthetic lost acknowledgement'), { errorLabels: ['UnknownTransactionCommitResult'] });
+      });
+      const start = vi.spyOn(conn, 'startSession').mockResolvedValueOnce(driverSession);
+      try {
+        const result = liveSessionService.logoutAll({ bearerToken, requestId: `${runId}_uncertain_${suffix}` });
+        if (committed) await expect(result).resolves.toBeUndefined();
+        else await expect(result).rejects.toMatchObject({ statusCode: 503 });
+        expect(calls).toBe(3);
+        expect(start).toHaveBeenCalledTimes(1);
+      } finally { start.mockRestore(); spy.mockRestore(); await driverSession.endSession(); }
+      expect((await users.findById(user._id))?.sessionEpoch).toBe(committed ? 2 : 1);
+      expect(await sessions.countDocuments({ sessionId: { $in: ids }, status: committed ? 'REVOKED' : 'ACTIVE' })).toBe(2);
     });
 
     it('demonstrates revoked-session logout-all is rejected in real MongoDB', async () => {

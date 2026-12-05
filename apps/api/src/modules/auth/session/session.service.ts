@@ -176,6 +176,12 @@ export class SessionService {
       throw new UnauthorizedError('Session epoch mismatch');
     }
 
+    // Recheck expiry after the asynchronous principal lookup, before classifying anomalies.
+    const classifiedAt = new Date();
+    if (classifiedAt >= session.idleExpiresAt || classifiedAt >= session.absoluteExpiresAt) {
+      throw new UnauthorizedError('Session has expired');
+    }
+
     // A MAC-authenticated older generation must revoke the active family.
     if (session.generation > parsed.generation) {
       await this.rejectStaleRefresh(session, parsed.generation, requestId);
@@ -185,6 +191,11 @@ export class SessionService {
       session.generation !== parsed.generation ||
       session.currentRefreshDigest !== currentRefreshDigest
     ) {
+      await this.auditRefreshInconsistency(
+        session,
+        session.generation < parsed.generation ? 'FUTURE_GENERATION' : 'DIGEST_MISMATCH',
+        requestId
+      );
       throw new UnauthorizedError('Refresh token generation or digest mismatch');
     }
 
@@ -322,6 +333,33 @@ export class SessionService {
     };
   }
 
+  /** At most one immutable anomaly event per observed generation and reason.
+   * No credentials, digests or attacker-supplied generation enter audit storage.
+   */
+  private async auditRefreshInconsistency(
+    session: ISession,
+    reasonCode: 'FUTURE_GENERATION' | 'DIGEST_MISMATCH',
+    requestId: string
+  ): Promise<void> {
+    try {
+      await this.auditEventModel.create({
+        eventId: 'session-inconsistency:' + session.sessionId + ':' + session.generation + ':' + reasonCode,
+        eventType: 'SESSION_REFRESH_INCONSISTENCY',
+        actorId: String(session.userId),
+        targetId: session.sessionId,
+        requestId,
+        outcome: 'FAILURE',
+        reasonCode,
+        at: new Date(),
+        metadata: { currentGeneration: session.generation },
+      });
+    } catch (error) {
+      // The deterministic ID bounds repeated reports of the same anomaly.
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) return;
+      throw new ServiceUnavailableError('Security audit unavailable');
+    }
+  }
+
   /**
    * Called only after refresh MAC, CSRF, principal and epoch validation.
    * Only the request that actually revokes the still-active family writes
@@ -342,6 +380,10 @@ export class SessionService {
         generation: { $gt: tokenGeneration },
         idleExpiresAt: { $gt: at },
         absoluteExpiresAt: { $gt: at },
+        $expr: { $and: [
+          { $gt: ['$idleExpiresAt', '$$NOW'] },
+          { $gt: ['$absoluteExpiresAt', '$$NOW'] },
+        ] },
       },
       {
         $set: {
@@ -407,7 +449,9 @@ export class SessionService {
     }
   }
 
-  private async assertCookieBearerAgreement(bearerToken: string, sid: string): Promise<void> {
+  private async assertCookieBearerAgreement(
+    bearerToken: string, sid: string, mismatchMessage = 'Cookie and Bearer session mismatch'
+  ): Promise<void> {
     let bearer;
     try { bearer = await verifyAccessToken(this.keyring, bearerToken); }
     catch (error) {
@@ -415,7 +459,7 @@ export class SessionService {
       throw error;
     }
     if (bearer.exp <= Math.floor(Date.now() / 1000)) return;
-    if (bearer.sid !== sid) throw new ForbiddenError('Cookie and Bearer session mismatch');
+    if (bearer.sid !== sid) throw new ForbiddenError(mismatchMessage);
   }
 
   public async logout(options: {
@@ -449,25 +493,12 @@ export class SessionService {
 
       targetSessionId = parsed.sid;
 
-      // If Bearer is also present:
-      if (bearerToken) {
-        try {
-          const bearerPayload = await verifyAccessToken(this.keyring, bearerToken);
-          // Valid Bearer: check session ID equality
-          if (bearerPayload.sid !== targetSessionId) {
-            // Mismatch: 403 Forbidden, NO server revocation, NO cookie clearing
-            throw new ForbiddenError('Logout credential and session mismatch');
-          }
-        } catch (err) {
-          if (err instanceof ForbiddenError) {
-            throw err;
-          }
-          // An expired or malformed Bearer does NOT block cookie-primary logout
-        }
-      }
+      // Use identical expiry/credential agreement semantics for cookie-primary operations.
+      if (bearerToken) await this.assertCookieBearerAgreement(bearerToken, targetSessionId, 'Logout credential and session mismatch');
     } else if (bearerToken) {
-      // Bearer-only logout when cookie is absent
+      // JWT clock tolerance must not authorize an already expired Bearer-only logout.
       const bearerPayload = await verifyAccessToken(this.keyring, bearerToken);
+      if (bearerPayload.exp <= Math.floor(Date.now() / 1000)) throw new UnauthorizedError('Access token has expired');
       targetSessionId = bearerPayload.sid;
     } else {
       throw new UnauthorizedError('Authentication credentials required for logout');
@@ -553,12 +584,16 @@ export class SessionService {
     originalEpoch: number
   ): Promise<boolean> {
     try {
-      const freshUser = await this.userModel.findById(userId);
+      // The three predicates are monotonic under approved auth mutations:
+      // epochs only increase, revocation is terminal, and old epochs cannot issue sessions.
+      // Do not equate local primary visibility after a lost commit ack with durability.
+      const majority = { readConcern: { level: 'majority' as const }, readPreference: 'primary' as const };
+      const freshUser = await this.userModel.findById(userId, null, majority);
       if (!freshUser || freshUser.sessionEpoch < originalEpoch + 1) {
         return false;
       }
 
-      const initiatingSession = await this.sessionModel.findOne({ sessionId });
+      const initiatingSession = await this.sessionModel.findOne({ sessionId }, null, majority);
       if (
         !initiatingSession ||
         String(initiatingSession.userId) !== String(userId) ||
@@ -573,7 +608,7 @@ export class SessionService {
         userId,
         status: 'ACTIVE',
         epochAtIssue: { $lte: originalEpoch },
-      });
+      }, majority);
 
       if (activeRemainingSessions > 0) {
         return false;
