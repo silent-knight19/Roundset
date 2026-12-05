@@ -45,7 +45,9 @@ export function createStepUpRouter(options: {
     skipSuccessfulRequests: false,
     passOnStoreError: false,
     handler: (req, res, next) => {
-      const seconds = Math.max(1, Math.ceil(((req.rateLimit?.resetTime?.getTime() ?? Date.now() + 60_000) - Date.now()) / 1000));
+      const info = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit;
+      const now = Date.now();
+      const seconds = Math.max(1, Math.ceil(((info?.resetTime?.getTime() ?? now + 60_000) - now) / 1000));
       res.setHeader('Retry-After', String(seconds));
       next(new RateLimitExceededError(seconds, 'AUTH_RATE_LIMITED'));
     },
