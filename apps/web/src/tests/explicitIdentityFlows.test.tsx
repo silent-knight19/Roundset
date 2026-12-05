@@ -254,7 +254,7 @@ describe('FE-03 identity-linking UI', () => {
     vi.stubGlobal('fetch', fetch);
     // Let the protected child mount only after AuthProvider's restore.
     identityView();
-    const link = await screen.findByRole('button', { name: 'Link Google', exact: true });
+    const link = await screen.findByRole('button', { name: 'Link Google' });
     await waitFor(() => expect(link.hasAttribute('disabled')).toBe(false));
     expect(screen.queryByRole('button', { name: 'Remove password' })).toBeNull();
     fireEvent.click(link);
@@ -280,7 +280,7 @@ describe('FE-03 identity-linking UI', () => {
       .mockResolvedValueOnce(response(200, profile(['FIREBASE_GOOGLE', 'PASSWORD'])));
     vi.stubGlobal('fetch', fetch);
     identityView();
-    const link = await screen.findByRole('button', { name: 'Link password', exact: true });
+    const link = await screen.findByRole('button', { name: 'Link password' });
     await waitFor(() => expect(link.hasAttribute('disabled')).toBe(false));
     fireEvent.click(link);
     fireEvent.click(screen.getByRole('button', { name: 'Verify Google and request code' }));
