@@ -5,6 +5,8 @@ import { HttpError, ServiceUnavailableError } from '../../core/errors.js';
 const MAX_TRANSACTION_ATTEMPTS = 3;
 const MAX_COMMIT_ATTEMPTS = 3;
 const TRANSACTION_DEADLINE_MS = 15_000;
+const TRANSIENT_RETRY_BASE_MS = 50;
+const TRANSIENT_RETRY_JITTER_MS = 25;
 
 function hasLabel(error: unknown, label: string): boolean {
   if (!error || typeof error !== 'object') return false;
@@ -97,6 +99,15 @@ export async function runAuthTransaction<T>(
           hasLabel(error, 'TransientTransactionError') &&
           attempt + 1 < MAX_TRANSACTION_ATTEMPTS
         ) {
+          // Immediate retries can repeatedly collide with the winning writer
+          // before its transaction commits. Back off only after confirmed
+          // abort, with the same attempt cap and absolute deadline.
+          const delayMs = TRANSIENT_RETRY_BASE_MS * (2 ** attempt) +
+            Math.floor(Math.random() * TRANSIENT_RETRY_JITTER_MS);
+          if (performance.now() + delayMs >= deadline) {
+            throw new ServiceUnavailableError('Authentication transaction deadline exceeded');
+          }
+          await new Promise<void>(resolve => setTimeout(resolve, delayMs));
           continue;
         }
         if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) {
