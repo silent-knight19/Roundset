@@ -1,5 +1,7 @@
 import { Router, json, type Request, type Response, type RequestHandler } from 'express';
 import type { z } from 'zod';
+import { isIP } from 'node:net';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import {
   ReauthRequestSchema, ReauthResponseSchema, PasswordChangeRequestSchema,
   LinkGoogleRequestSchema, LinkPasswordStartRequestSchema, LinkPasswordRequestSchema,
@@ -27,12 +29,33 @@ export function createStepUpRouter(options: {
   // Construct admission from the shared concrete limiter, rather than accept
   // an arbitrary middleware that could accidentally omit rate limiting.
   const flood = createFloodShedderMiddleware(options.admission);
+  // A second, independently enforced subnet cap prevents cycling IPv6 host
+  // addresses to evade per-address admission. The existing shared bounded
+  // 60/IP and 120/process shedder runs first, bounding this store's growth.
+  const subnetLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    keyGenerator: req => {
+      const ip = extractTrustedClientIp(req);
+      return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown';
+    },
+    legacyHeaders: false,
+    standardHeaders: false,
+    skipFailedRequests: false,
+    skipSuccessfulRequests: false,
+    passOnStoreError: false,
+    handler: (req, res, next) => {
+      const seconds = Math.max(1, Math.ceil(((req.rateLimit?.resetTime?.getTime() ?? Date.now() + 60_000) - Date.now()) / 1000));
+      res.setHeader('Retry-After', String(seconds));
+      next(new RateLimitExceededError(seconds, 'AUTH_RATE_LIMITED'));
+    },
+  });
   const parse = json({ limit: JSON_BODY_LIMIT_BYTES });
   const noStore: RequestHandler = (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); };
   let active = 0;
   function route<S extends z.ZodType>(path: string, schema: S,
     handler: (service: StepUpService, claims: AccessTokenPayload, body: z.infer<S>, req: Request, res: Response) => Promise<void>) {
-    router.post(path, noStore, origin, flood, parse, async (req, res, next) => {
+    router.post(path, noStore, origin, flood, subnetLimit, parse, async (req, res, next) => {
       try {
         const input = schema.safeParse(req.body);
         if (!input.success) {

@@ -68,6 +68,24 @@ describe('A07a pre-database shared flood admission', () => {
     expect(f.assertReady).not.toHaveBeenCalled();
   }, 15000);
 
+  it('blocks rotating trusted IPv6 host addresses across step-up routes within a /64', async () => {
+    const f = fixture(true);
+    for (let i = 1; i <= 60; i++) {
+      const response = await f.post(paths[i % paths.length]!, '2001:db8:1234:5678::' + i.toString(16))
+        .type('application/json').send('{');
+      expect(response.status).toBe(400);
+    }
+    const blocked = await f.post('/reauth', '2001:db8:1234:5678::ffff').send(valid[0]!);
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error.code).toBe('AUTH_RATE_LIMITED');
+    expect(blocked.headers['cache-control']).toBe('no-store');
+    expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+    const distinct = await f.post('/reauth', '2001:db8:1234:5679::1').type('application/json').send('{');
+    expect(distinct.status).toBe(400);
+    expect(f.authenticate).not.toHaveBeenCalled();
+    expect(f.assertReady).not.toHaveBeenCalled();
+  }, 15000);
+
   it('rejects missing and foreign origin before authorization and is disabled by default', async () => {
     const f = fixture();
     expect((await request(f.app).post('/api/v1/auth/reauth').send(valid[0]!)).status).toBe(403);

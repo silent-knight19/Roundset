@@ -268,11 +268,13 @@ export class StepUpService {
   }
 
   private async linkBinding(claims: AccessTokenPayload, ticketValue: string): Promise<LinkBinding> {
-    const { state, ticket, ticketDigest } = await this.ticket(claims, ticketValue, 'LINK_PASSWORD', null);
-    // Only server-verified subject and ticket metadata cross the OTP boundary.
-    // Neither the password proof nor its encoded hash is part of this object.
+    // Validate the action-bound capability, but do not propagate the returned
+    // credential/ticket authorization context into the OTP subject builder.
+    await this.ticket(claims, ticketValue, 'LINK_PASSWORD', null);
+    const state = await this.authority(claims);
+    const ticketDigest = this.digest(ticketValue);
     return { purpose: 'LINK_PASSWORD', emailNormalized: state.email, userId: state.user._id,
-      sessionId: ticket.sessionId, reauthTicketDigest: ticketDigest };
+      sessionId: claims.sid, reauthTicketDigest: ticketDigest };
   }
 
   async startLinkPassword(claims: AccessTokenPayload, input: LinkPasswordStartRequest, ip: string): Promise<void> {
