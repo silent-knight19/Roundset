@@ -106,6 +106,7 @@ export function createAuthRouter(options: AuthRouteOptions): Router {
 
       const { sessionResponse, setCookieHeaders } = await sessionService.rotateSession({
         rawRefreshToken,
+        bearerToken: req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : undefined,
         csrfHeader,
         csrfCookie,
         isSecure: req.secure,

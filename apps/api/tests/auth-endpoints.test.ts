@@ -84,6 +84,47 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
   });
 
   describe('POST /api/v1/auth/refresh', () => {
+    it('rejects a valid Bearer for another session before any refresh lookup or mutation', async () => {
+      const { rawToken } = createRefreshToken(keyring, { sessionId: 'sess_cookie_a', generation: 1 });
+      const csrf = createCsrfToken(keyring, { sessionId: 'sess_cookie_a' });
+      const bearer = await signAccessToken(keyring, { userId: String(new Types.ObjectId()), sessionId: 'sess_bearer_b', epoch: 1 });
+      const lookup = vi.spyOn(SessionModel, 'findOne');
+      const cas = vi.spyOn(SessionModel, 'findOneAndUpdate');
+      const res = await request(app).post('/api/v1/auth/refresh').set('Origin', allowedOrigin)
+        .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrf}`)
+        .set('X-CSRF-Token', csrf).set('Authorization', `Bearer ${bearer}`).send({});
+      expect(res.status).toBe(403);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(cas).not.toHaveBeenCalled();
+    });
+
+    it.each(['idle', 'absolute'] as const)('denies refresh if %s expiry passes during principal lookup', async kind => {
+      const userId = new Types.ObjectId();
+      const sessionId = 'sess_expiry_during_read';
+      const { rawToken, digest } = createRefreshToken(keyring, { sessionId, generation: 1 });
+      const csrf = createCsrfToken(keyring, { sessionId });
+      const now = Date.now();
+      vi.spyOn(SessionModel, 'findOne').mockResolvedValue({
+        sessionId, userId, status: 'ACTIVE', generation: 1, currentRefreshDigest: digest, epochAtIssue: 1,
+        idleExpiresAt: new Date(now + (kind === 'idle' ? 60_000 : 120_000)),
+        absoluteExpiresAt: new Date(now + (kind === 'absolute' ? 60_000 : 120_000)),
+      } as unknown as SessionDocument);
+      const cas = vi.spyOn(SessionModel, 'findOneAndUpdate');
+      vi.spyOn(UserModel, 'findById').mockImplementationOnce(async () => {
+        vi.setSystemTime(now + 90_000);
+        return { _id: userId, accountStatus: 'ACTIVE', sessionEpoch: 1, role: 'CANDIDATE' } as unknown as UserDocument;
+      });
+      try {
+        const res = await request(app).post('/api/v1/auth/refresh').set('Origin', allowedOrigin)
+          .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrf}`)
+          .set('X-CSRF-Token', csrf).send({});
+        expect(res.status).toBe(401);
+        expect(cas).not.toHaveBeenCalled();
+        expect(res.headers['set-cookie']).toBeUndefined();
+      } finally { vi.useRealTimers(); }
+    });
+
     it('executes successful compare-and-swap rotation and emits two Set-Cookie headers', async () => {
       const userId = new Types.ObjectId();
       const sessionId = 'sess_refresh_test_1';
@@ -1264,7 +1305,7 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       expect(sessionUpdateManySpy).not.toHaveBeenCalled();
     });
 
-    it('preserves ordinary unexpected database errors during first transactional operation as 500 server error', async () => {
+    it('sanitizes ordinary database errors during first transactional operation as 503', async () => {
       const userId = new Types.ObjectId();
       const sessionId = 'sess_ordinary_db_error';
       const bearer = await signAccessToken(keyring, {
@@ -1302,9 +1343,9 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
         .set('Authorization', `Bearer ${bearer}`)
         .send({});
 
-      // Ordinary unexpected failure must be preserved as 500 server error, not 503
-      expect(res.status).toBe(500);
-      expect(res.body.error.code).toBe('INTERNAL_ERROR');
+      // The shared transaction runner normalizes database failure without exposing driver details.
+      expect(res.status).toBe(503);
+      expect(res.body.error.code).toBe('SERVICE_UNAVAILABLE');
       expect(mockClientSession.abortTransaction).toHaveBeenCalled();
       expect(aborted).toBe(true);
       expect(mockClientSession.endSession).toHaveBeenCalled();
@@ -1358,7 +1399,7 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
         .set('Authorization', `Bearer ${bearer}`)
         .send({});
 
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(503);
       expect(mockClientSession.startTransaction).toHaveBeenCalled();
       expect(mockClientSession.abortTransaction).toHaveBeenCalled();
       expect(aborted).toBe(true);
@@ -1626,7 +1667,7 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
         .send({});
 
       // Must NOT return 204 success!
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(503);
       expect(mockClientSession.endSession).toHaveBeenCalled();
     });
 
