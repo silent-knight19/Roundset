@@ -1,0 +1,35 @@
+name: Firebase Admin dependency validation (temporary)
+on:
+  push:
+    branches: ['probe/p2-auth-02-firebase-lock']
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Resolve exact official SDK
+        run: |
+          npm install --workspace @roundset/api --save-exact firebase-admin@14.5.1 --package-lock-only --ignore-scripts --no-audit
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const before = JSON.parse(execFileSync('git', ['show','HEAD:package-lock.json'],{encoding:'utf8'}));
+          const after = JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          for(const [key, value] of Object.entries(after.packages)){
+            if(JSON.stringify(before.packages[key])!==JSON.stringify(value)) console.log('LOCK_RECORD '+JSON.stringify([key,value]));
+          }
+          for(const key of Object.keys(before.packages)) if(!(key in after.packages)) console.log('LOCK_DELETE '+JSON.stringify(key));
+          console.log('LOCK_COUNT '+Object.keys(after.packages).length);
+          console.log('SDK_MANIFEST '+JSON.stringify(JSON.parse(fs.readFileSync('apps/api/package.json','utf8'))));
+          NODE
+      - run: npm ci
+      - run: npm audit --omit=dev
+      - run: npm audit
+      - run: node --input-type=module -e "import { initializeApp, deleteApp } from 'firebase-admin/app'; import { getAuth } from 'firebase-admin/auth'; const app=initializeApp({projectId:'roundset-test-fixture'},'fixture'); if(typeof getAuth(app).verifyIdToken!=='function') throw Error('SDK missing verifier'); await deleteApp(app)"
+        working-directory: apps/api
