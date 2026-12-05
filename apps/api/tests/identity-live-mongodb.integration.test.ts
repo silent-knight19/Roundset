@@ -927,10 +927,22 @@ describe.skipIf(!runLive)(
       expect(successful.length).toBe(1);
       expect(failed.length).toBe(concurrency - 1);
 
-      // Verify the single successor was committed to MongoDB with generation 2
+      // All schedules must enforce the strict replay contract: one CAS
+      // successor, one replay revocation, no additional successful rotation.
+      // Concurrent reuse is uncertain evidence of theft versus a race.
       const finalSession = await SessionModel.findOne({ sessionId });
       expect(finalSession?.generation).toBe(2);
-      expect(finalSession?.status).toBe('ACTIVE');
+      expect(finalSession?.status).toBe('REVOKED');
+      expect(finalSession?.revokedReason).toBe('SESSION_REPLAY_DETECTED');
+      expect(failed.filter((r) => r.err instanceof SessionReplayError)).toHaveLength(1);
+      expect(failed.every((r) =>
+        r.err instanceof UnauthorizedError || r.err instanceof SessionReplayError
+      )).toBe(true);
+      const audits = await getSecurityAuditEventModel(conn).find({
+        targetId: sessionId, eventType: 'SESSION_REPLAY_DETECTED',
+      });
+      expect(audits).toHaveLength(1);
+      expect(audits[0].metadata).toEqual({ tokenGeneration: 1, currentGeneration: 2 });
     });
 
     it('demonstrates forged MAC never revokes a session in real MongoDB', async () => {
