@@ -10,3 +10,5 @@ Base 49ffcfdeb9d0d04431efe6a79287e441699360a4. Branch task/p2-auth-06. Dependenc
 ## Limits
 
 No real phone ownership proven; all verification here is isolated mock data. Production SMS is explicitly forbidden until separate owner approval and release acceptance. No new phone login, OTP-only session or UI. Actual operator interactive mock OTP retrieval is intentionally absent. Historical CodeQL inventory, full history secret scan and existing production gates remain outstanding. Independent review required; do not treat passing checks as acceptance. CI tests and exit codes must be checked at exact head; no fresh local checkout or actual SMS attempted.
+
+Initial head 1961b68 failed lint (unused ServiceUnavailableError import); removed import without behavioral or test change. No lint suppressions.

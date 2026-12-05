@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Types, type ClientSession, type Connection } from 'mongoose';
 import { PhoneE164Schema, PhoneVerifyRequestSchema, type PhoneVerifyRequest } from '@roundset/contracts';
 import { isIsolatedMockAuthConfig, type AppConfig } from '../../../config/env.js';
-import { HttpError, InvalidInputError, ServiceUnavailableError, UnauthorizedError } from '../../../core/errors.js';
+import { HttpError, InvalidInputError, UnauthorizedError } from '../../../core/errors.js';
 import { getUserModel, getSessionModel, getVerificationChallengeModel, getSecurityAuditEventModel } from '../../identity/models/index.js';
 import type { SessionKeyring } from '../session/keyring.js';
 import { verifyAccessToken } from '../session/jwt.js';
