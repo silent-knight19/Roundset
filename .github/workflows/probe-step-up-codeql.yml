@@ -1,0 +1,37 @@
+name: P2-AUTH-07a CodeQL diagnostics (isolated)
+on:
+  push:
+    branches: ['probe/p2-auth-07a-codeql-diagnostics']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          upload: never
+          output: probe-results
+      - name: Print rule identifiers and source locations only
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const files=fs.readdirSync('probe-results').filter(x=>x.endsWith('.sarif'));
+          if(!files.length) throw Error('No SARIF output');
+          for(const file of files){
+            for(const run of JSON.parse(fs.readFileSync('probe-results/'+file,'utf8')).runs){
+              for(const r of run.results??[]){
+                for(const l of r.locations??[]){
+                  const p=l.physicalLocation;
+                  console.log('SCAN_RESULT '+JSON.stringify({rule:r.ruleId,path:p?.artifactLocation?.uri,line:p?.region?.startLine,level:r.level}));
+                }
+              }
+            }
+          }
+          NODE
