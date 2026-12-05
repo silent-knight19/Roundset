@@ -2,6 +2,10 @@ import type { ClientSession, Connection } from 'mongoose';
 import { performance } from 'node:perf_hooks';
 import { HttpError, ServiceUnavailableError } from '../../core/errors.js';
 
+export class AuthCommitUnconfirmedError extends ServiceUnavailableError {
+  constructor() { super('Transaction outcome is unconfirmed'); }
+}
+
 const MAX_TRANSACTION_ATTEMPTS = 3;
 const MAX_COMMIT_ATTEMPTS = 3;
 const TRANSACTION_DEADLINE_MS = 15_000;
@@ -82,12 +86,12 @@ export async function runAuthTransaction<T>(
             throw error;
           }
         }
-        throw new ServiceUnavailableError('Transaction outcome is unconfirmed');
+        throw new AuthCommitUnconfirmedError();
       } catch (error) {
         // Once a commit has been ambiguous, do not replay or explicitly abort
         // the transaction, even if a later commit retry returns another error.
         if (commitAmbiguous) {
-          throw new ServiceUnavailableError('Transaction outcome is unconfirmed');
+          throw new AuthCommitUnconfirmedError();
         }
 
         const aborted = await abortIfActive(session);
@@ -109,6 +113,10 @@ export async function runAuthTransaction<T>(
           }
           await new Promise<void>(resolve => setTimeout(resolve, delayMs));
           continue;
+        }
+        if (typeof error === 'object' && error !== null && 'code' in error &&
+            (error.code === 20 || error.code === 263)) {
+          throw new ServiceUnavailableError('Database transactions are not supported');
         }
         if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) {
           throw new HttpError(409, 'STATE_CONFLICT', 'Concurrent state conflict');

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
-import type { Types, Connection, ClientSession } from 'mongoose';
+import { Types, type Connection } from 'mongoose';
+import { runAuthTransaction, AuthCommitUnconfirmedError } from '../transaction.js';
+import { createSessionIndexReadiness, type SessionIndexReadiness } from './readiness.js';
 import type { AppConfig } from '../../../config/env.js';
 import { SessionKeyring } from './keyring.js';
 import {
@@ -45,11 +47,26 @@ import type {
 } from '@roundset/contracts';
 
 export class SessionService {
+  private readonly assertReady: () => Promise<void>;
+  private readonly ownedReadiness?: SessionIndexReadiness;
+
   constructor(
     private readonly config: AppConfig,
     public readonly keyring: SessionKeyring,
-    private readonly conn?: Connection
-  ) {}
+    private readonly conn?: Connection,
+    assertReady?: () => Promise<void>
+  ) {
+    // Test fixtures may inject a readiness boundary. Every non-test runtime
+    // checks the identity indexes, independently of email/Google availability.
+    if (!assertReady && config.NODE_ENV !== 'test') {
+      this.ownedReadiness = createSessionIndexReadiness(this.conn ?? getSessionModel().db);
+    }
+    this.assertReady = assertReady ?? this.ownedReadiness ?? (async () => undefined);
+  }
+
+  public dispose(): void {
+    this.ownedReadiness?.dispose();
+  }
 
   private get sessionModel() {
     return getSessionModel(this.conn);
@@ -82,6 +99,7 @@ export class SessionService {
     rawRefreshToken?: string;
     csrfHeader?: string;
     csrfCookie?: string;
+    bearerToken?: string;
     isSecure?: boolean;
     requestId: string;
   }): Promise<{
@@ -89,7 +107,7 @@ export class SessionService {
     setCookieHeaders: [string, string];
   }> {
     await this.keyring.ensureInitialized();
-    const { rawRefreshToken, csrfHeader, csrfCookie: incomingCsrfCookie, isSecure, requestId } = options;
+    const { rawRefreshToken, csrfHeader, csrfCookie: incomingCsrfCookie, bearerToken, isSecure, requestId } = options;
 
     if (!rawRefreshToken) {
       throw new UnauthorizedError('Refresh token is required');
@@ -116,6 +134,9 @@ export class SessionService {
       throw new ForbiddenError('Invalid CSRF token');
     }
 
+    // Reject conflicting valid credentials before any session read or mutation.
+    if (bearerToken) await this.assertCookieBearerAgreement(bearerToken, parsed.sid);
+
     // 3. Compute Refresh Digest
     const digestKey = this.keyring.getRefreshDigestKey(parsed.kid);
     if (!digestKey) {
@@ -123,7 +144,7 @@ export class SessionService {
     }
     const currentRefreshDigest = computeRefreshDigest(digestKey, rawRefreshToken);
 
-    const now = new Date();
+    await this.assertReady();
 
     // 4. Retrieve session from database
     const session = await this.sessionModel.findOne({ sessionId: parsed.sid });
@@ -136,7 +157,8 @@ export class SessionService {
       throw new UnauthorizedError(`Session is ${session.status.toLowerCase()}`);
     }
 
-    if (now >= session.absoluteExpiresAt || now >= session.idleExpiresAt) {
+    const observedAt = new Date();
+    if (observedAt >= session.absoluteExpiresAt || observedAt >= session.idleExpiresAt) {
       throw new UnauthorizedError('Session has expired');
     }
 
@@ -178,6 +200,9 @@ export class SessionService {
       ? CANDIDATE_IDLE_TTL_SECONDS
       : ADMIN_IDLE_TTL_SECONDS;
 
+    // Re-sample after asynchronous principal lookup, just before the CAS.
+    const now = new Date();
+    if (now >= session.idleExpiresAt || now >= session.absoluteExpiresAt) throw new UnauthorizedError('Session has expired');
     const prospectiveIdle = new Date(now.getTime() + idleTtlSeconds * 1000);
     const newIdleExpiresAt =
       prospectiveIdle.getTime() > session.absoluteExpiresAt.getTime()
@@ -193,6 +218,11 @@ export class SessionService {
         epochAtIssue: user.sessionEpoch,
         idleExpiresAt: { $gt: now },
         absoluteExpiresAt: { $gt: now },
+        // The server-side clock also fences delay after dispatch to MongoDB.
+        $expr: { $and: [
+          { $gt: ['$idleExpiresAt', '$$NOW'] },
+          { $gt: ['$absoluteExpiresAt', '$$NOW'] },
+        ] },
       },
       {
         $set: {
@@ -224,6 +254,11 @@ export class SessionService {
       throw new UnauthorizedError('Concurrent refresh race or session state modified');
     }
 
+    // Never issue credentials for an absolute lifetime that has already ended.
+    if (new Date() >= session.absoluteExpiresAt || new Date() >= newIdleExpiresAt) {
+      throw new UnauthorizedError('Session has expired');
+    }
+
     // 8. Issue new signed Access JWT
     const accessToken = await signAccessToken(this.keyring, {
       userId: String(user._id),
@@ -240,8 +275,9 @@ export class SessionService {
     const remainingSeconds = computeRemainingCookieTtlSeconds(
       newIdleExpiresAt,
       session.absoluteExpiresAt,
-      now
+      new Date()
     );
+    if (remainingSeconds <= 0) throw new UnauthorizedError('Session has expired');
 
     const cookieOptions = {
       isSecure,
@@ -319,22 +355,67 @@ export class SessionService {
       throw new UnauthorizedError('Session state modified');
     }
 
-    await this.auditEventModel.create({
-      eventId: crypto.randomUUID(),
-      eventType: 'SESSION_REPLAY_DETECTED',
-      actorId: String(session.userId),
-      targetId: session.sessionId,
-      requestId,
-      outcome: 'FAILURE',
-      reasonCode: 'STALE_GENERATION_REPLAY',
-      at,
-      metadata: {
-        tokenGeneration,
-        currentGeneration: session.generation,
-      },
-    });
+    try {
+      await this.auditEventModel.create({
+        eventId: this.replayAuditId(session.sessionId),
+        eventType: 'SESSION_REPLAY_DETECTED',
+        actorId: String(session.userId),
+        targetId: session.sessionId,
+        requestId,
+        outcome: 'FAILURE',
+        reasonCode: 'STALE_GENERATION_REPLAY',
+        at,
+        metadata: { tokenGeneration, currentGeneration: session.generation },
+      });
+    } catch {
+      // Do not roll back a revocation because audit storage is unavailable.
+      // The durable revokedReason/revokedAt marker allows later reconciliation.
+      throw new ServiceUnavailableError('Session revoked; security audit unavailable');
+    }
 
     throw new SessionReplayError('Session replay detected');
+  }
+
+  private replayAuditId(sessionId: string): string {
+    return 'session-replay:' + sessionId;
+  }
+
+  /** Trusted operator-only recovery. Never mount as an HTTP route.
+   * Invoke after the original operation has settled, before the session TTL.
+   * Existing legacy records and concurrent recovery attempts are idempotent.
+   */
+  public async reconcileReplayAuditForSession(sessionId: string, requestId: string): Promise<void> {
+    await this.assertReady();
+    const session = await this.sessionModel.findOne({ sessionId, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' });
+    if (!session || session.status !== 'REVOKED' || session.revokedReason !== 'SESSION_REPLAY_DETECTED' || !session.revokedAt) {
+      throw new NotFoundError('Replay revocation marker not found');
+    }
+    try {
+      // Legacy records used random event IDs. Do not duplicate existing events.
+      if (await this.auditEventModel.exists({ eventType: 'SESSION_REPLAY_DETECTED', targetId: session.sessionId })) return;
+      await this.auditEventModel.create({
+        eventId: this.replayAuditId(session.sessionId),
+        eventType: 'SESSION_REPLAY_DETECTED',
+        actorId: String(session.userId), targetId: session.sessionId,
+        requestId, outcome: 'FAILURE', reasonCode: 'STALE_GENERATION_REPLAY',
+        at: session.revokedAt,
+        metadata: { currentGeneration: session.generation, reconciled: true },
+      });
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) return;
+      throw new ServiceUnavailableError('Security audit reconciliation unavailable');
+    }
+  }
+
+  private async assertCookieBearerAgreement(bearerToken: string, sid: string): Promise<void> {
+    let bearer;
+    try { bearer = await verifyAccessToken(this.keyring, bearerToken); }
+    catch (error) {
+      if (error instanceof UnauthorizedError) return; // Invalid/expired bearer cannot establish a second identity.
+      throw error;
+    }
+    if (bearer.exp <= Math.floor(Date.now() / 1000)) return;
+    if (bearer.sid !== sid) throw new ForbiddenError('Cookie and Bearer session mismatch');
   }
 
   public async logout(options: {
@@ -392,6 +473,8 @@ export class SessionService {
       throw new UnauthorizedError('Authentication credentials required for logout');
     }
 
+    // The readiness check depends only on MongoDB/indexes, never a provider or step-up.
+    await this.assertReady();
     // Revoke target session only if currently ACTIVE to preserve terminal status and revokedReason
     const session = await this.sessionModel.findOne({ sessionId: targetSessionId });
     if (!session) {
@@ -427,227 +510,41 @@ export class SessionService {
     }
 
     const payload = await verifyAccessToken(this.keyring, bearerToken);
-    const now = new Date();
-
-    // 1. Requirement 1: Production logout-all requires an available, supported MongoDB transaction.
-    // If startSession() fails or MongoDB cannot provide transactional guarantees,
-    // perform zero authentication-state mutations and return a 503 service-unavailable failure.
+    await this.assertReady();
     const connection = this.conn ?? this.sessionModel.db;
-    if (!connection || typeof connection.startSession !== 'function' || connection.readyState !== 1) {
+    if (!connection || typeof connection.startSession !== 'function') {
       throw new ServiceUnavailableError('Database transactions are not available');
     }
-
-    let clientSession: ClientSession;
     try {
-      clientSession = await connection.startSession();
-    } catch {
-      throw new ServiceUnavailableError('Database transactions are unavailable');
+      await runAuthTransaction(connection, async clientSession => {
+        const user = await this.userModel.findById(payload.sub, null, { session: clientSession });
+        if (!user || user.accountStatus !== 'ACTIVE' || user.sessionEpoch !== payload.epoch) {
+          throw new UnauthorizedError('User or session epoch is invalid');
+        }
+        const now = new Date();
+        if (payload.exp <= Math.floor(now.getTime() / 1000)) throw new UnauthorizedError('Access token has expired');
+        // Fence the initiating session against logout/replay before the shared user epoch write.
+        const fenceResult = await this.sessionModel.updateOne({
+          sessionId: payload.sid, userId: user._id, status: 'ACTIVE', epochAtIssue: payload.epoch,
+          idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
+        }, { $set: { status: 'REVOKED', revokedAt: now, revokedReason: 'LOGOUT_ALL' },
+          $unset: { currentRefreshDigest: 1 } }, { session: clientSession });
+        if (fenceResult.matchedCount !== 1) throw new UnauthorizedError('Session is not active or write-fence rejected');
+        const updateResult = await this.userModel.updateOne({
+          _id: user._id, sessionEpoch: payload.epoch, accountStatus: 'ACTIVE',
+        }, { $inc: { sessionEpoch: 1 } }, { session: clientSession });
+        if (updateResult.modifiedCount !== 1) throw new UnauthorizedError('Concurrent update or session epoch mismatch');
+        await this.sessionModel.updateMany({ userId: user._id, status: 'ACTIVE' }, {
+          $set: { status: 'REVOKED', revokedAt: now, revokedReason: 'LOGOUT_ALL' },
+          $unset: { currentRefreshDigest: 1 },
+        }, { session: clientSession });
+      });
+    } catch (error) {
+      // Only an ambiguous commit permits reconciliation. Never replay the mutation.
+      if (error instanceof AuthCommitUnconfirmedError && /^[a-f0-9]{24}$/i.test(payload.sub) &&
+          await this.reconcileLogoutAllCommit(new Types.ObjectId(payload.sub), payload.sid, payload.epoch)) return;
+      throw error;
     }
-
-    try {
-      clientSession.startTransaction();
-    } catch {
-      try {
-        await clientSession.endSession();
-      } catch {
-        // Ignore secondary cleanup error
-      }
-      throw new ServiceUnavailableError('Database transactions are not supported');
-    }
-
-    try {
-      // 2. Verify user exists and is active with matching session epoch
-      const user = await this.userModel.findById(payload.sub);
-      if (!user) {
-        throw new UnauthorizedError('User not found');
-      }
-
-      if (user.accountStatus !== 'ACTIVE') {
-        throw new UnauthorizedError(`User account is ${user.accountStatus.toLowerCase()}`);
-      }
-
-      if (user.sessionEpoch !== payload.epoch) {
-        throw new UnauthorizedError('Session epoch mismatch');
-      }
-
-      // 3. Requirement 2: Serialize initiating-session validity and write-fence within the transaction.
-      // Conditionally validate and write-fence the initiating session against concurrent session revocation.
-      // Requires matching sessionId, userId, ACTIVE status, epochAtIssue, and unexpired idle/absolute deadlines.
-      const fenceResult = await this.sessionModel.updateOne(
-        {
-          sessionId: payload.sid,
-          userId: user._id,
-          status: 'ACTIVE',
-          epochAtIssue: payload.epoch,
-          idleExpiresAt: { $gt: now },
-          absoluteExpiresAt: { $gt: now },
-        },
-        {
-          $set: {
-            status: 'REVOKED',
-            revokedAt: now,
-            revokedReason: 'LOGOUT_ALL',
-          },
-        },
-        { session: clientSession }
-      );
-
-      if (fenceResult.matchedCount !== 1) {
-        // Initiating session was invalid, expired, foreign, or already revoked
-        const existingSession = await this.sessionModel.findOne({ sessionId: payload.sid });
-        if (!existingSession) {
-          throw new UnauthorizedError('Session not found');
-        }
-        if (existingSession.userId.toString() !== payload.sub || !existingSession.userId.equals(user._id)) {
-          throw new UnauthorizedError('Session does not belong to user');
-        }
-        if (existingSession.status !== 'ACTIVE') {
-          throw new UnauthorizedError('Session is not active');
-        }
-        if (now >= existingSession.idleExpiresAt || now >= existingSession.absoluteExpiresAt) {
-          throw new UnauthorizedError('Session has expired');
-        }
-        if (existingSession.epochAtIssue !== payload.epoch) {
-          throw new UnauthorizedError('Session epoch mismatch');
-        }
-        throw new UnauthorizedError('Initiating session write-fence rejected');
-      }
-
-      // 4. Atomic user epoch CAS within transaction
-      const updateResult = await this.userModel.updateOne(
-        {
-          _id: user._id,
-          sessionEpoch: payload.epoch,
-          accountStatus: 'ACTIVE',
-        },
-        { $inc: { sessionEpoch: 1 } },
-        { session: clientSession }
-      );
-
-      if (updateResult.modifiedCount !== 1) {
-        throw new UnauthorizedError('Concurrent update or session epoch mismatch');
-      }
-
-      // 5. Revoke all remaining active sessions belonging to this user
-      await this.sessionModel.updateMany(
-        { userId: user._id, status: 'ACTIVE' },
-        {
-          $set: {
-            status: 'REVOKED',
-            revokedAt: now,
-            revokedReason: 'LOGOUT_ALL',
-          },
-        },
-        { session: clientSession }
-      );
-
-      // 6. Requirement 3: Bounded retry of commitTransaction() on UnknownTransactionCommitResult
-      const MAX_COMMIT_RETRIES = 3;
-      let committed = false;
-      let lastCommitError: unknown = null;
-
-      for (let attempt = 0; attempt < MAX_COMMIT_RETRIES; attempt++) {
-        try {
-          await clientSession.commitTransaction();
-          committed = true;
-          break;
-        } catch (commitErr: unknown) {
-          lastCommitError = commitErr;
-          if (this.isUnknownTransactionCommitResult(commitErr) && attempt < MAX_COMMIT_RETRIES - 1) {
-            // Driver semantics: retry commitTransaction on the same session
-            continue;
-          }
-          break;
-        }
-      }
-
-      if (!committed) {
-        if (this.isUnknownTransactionCommitResult(lastCommitError)) {
-          // Reconcile durable user and session state before claiming success
-          const isReconciled = await this.reconcileLogoutAllCommit(
-            user._id,
-            payload.sid,
-            payload.epoch
-          );
-          if (isReconciled) {
-            return;
-          }
-        }
-        if (lastCommitError instanceof Error) {
-          throw lastCommitError;
-        }
-        throw new ServiceUnavailableError('Transaction commit outcome uncertain');
-      }
-    } catch (err) {
-      if (clientSession.inTransaction()) {
-        try {
-          await clientSession.abortTransaction();
-        } catch {
-          // Ignore secondary abort failure
-        }
-      }
-      if (this.isTransactionNotSupportedError(err)) {
-        throw new ServiceUnavailableError('Database transactions are not supported');
-      }
-      throw err;
-    } finally {
-      try {
-        await clientSession.endSession();
-      } catch {
-        // Ignore secondary endSession failure
-      }
-    }
-  }
-
-  private isTransactionNotSupportedError(err: unknown): boolean {
-    if (err && typeof err === 'object') {
-      const code = (err as { code?: unknown }).code;
-      const codeName = (err as { codeName?: unknown }).codeName;
-      const message =
-        typeof (err as { message?: unknown }).message === 'string'
-          ? (err as { message: string }).message
-          : '';
-
-      // Documented MongoDB code 20 (IllegalOperation) for standalone instances attempting transactions
-      if (
-        (code === 20 || codeName === 'IllegalOperation') &&
-        message.includes('Transaction numbers are only allowed on a replica set member or mongos')
-      ) {
-        return true;
-      }
-
-      // MongoDB code 263 (OperationNotSupportedInTransaction)
-      if (code === 263 || codeName === 'OperationNotSupportedInTransaction') {
-        return true;
-      }
-
-      if (message.includes('Transaction numbers are only allowed on a replica set member or mongos')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private isUnknownTransactionCommitResult(err: unknown): boolean {
-    if (err && typeof err === 'object') {
-      if (
-        'hasErrorLabel' in err &&
-        typeof (err as { hasErrorLabel: unknown }).hasErrorLabel === 'function' &&
-        (err as { hasErrorLabel: (label: string) => boolean }).hasErrorLabel(
-          'UnknownTransactionCommitResult'
-        )
-      ) {
-        return true;
-      }
-      if (
-        'errorLabels' in err &&
-        Array.isArray((err as { errorLabels?: unknown }).errorLabels) &&
-        (err as { errorLabels: string[] }).errorLabels.includes('UnknownTransactionCommitResult')
-      ) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private async reconcileLogoutAllCommit(
@@ -664,6 +561,8 @@ export class SessionService {
       const initiatingSession = await this.sessionModel.findOne({ sessionId });
       if (
         !initiatingSession ||
+        String(initiatingSession.userId) !== String(userId) ||
+        initiatingSession.epochAtIssue !== originalEpoch ||
         initiatingSession.status !== 'REVOKED' ||
         initiatingSession.revokedReason !== 'LOGOUT_ALL'
       ) {
