@@ -341,6 +341,10 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
           generation: { $gt: 1 },
           idleExpiresAt: { $gt: expect.any(Date) },
           absoluteExpiresAt: { $gt: expect.any(Date) },
+          $expr: { $and: [
+            { $gt: ['$idleExpiresAt', '$$NOW'] },
+            { $gt: ['$absoluteExpiresAt', '$$NOW'] },
+          ] },
         },
         expect.objectContaining({
           $set: expect.objectContaining({
@@ -359,6 +363,46 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
         })
       );
     });
+
+    it.each(['FUTURE_GENERATION', 'DIGEST_MISMATCH'] as const)(
+      'audits authenticated %s without rotation or revocation', async reasonCode => {
+        const sessionId = 'sess_refresh_anomaly';
+        const userId = new Types.ObjectId();
+        const now = new Date();
+        const { rawToken } = createRefreshToken(keyring, { sessionId, generation: reasonCode === 'FUTURE_GENERATION' ? 2 : 1 });
+        const csrf = createCsrfToken(keyring, { sessionId });
+        vi.spyOn(SessionModel, 'findOne').mockResolvedValue({
+          sessionId, userId, status: 'ACTIVE', generation: 1, epochAtIssue: 1,
+          currentRefreshDigest: 'different-persisted-digest',
+          idleExpiresAt: new Date(now.getTime() + 60_000), absoluteExpiresAt: new Date(now.getTime() + 120_000),
+        } as unknown as SessionDocument);
+        vi.spyOn(UserModel, 'findById').mockResolvedValue({
+          _id: userId, accountStatus: 'ACTIVE', sessionEpoch: 1,
+        } as unknown as UserDocument);
+        const rotate = vi.spyOn(SessionModel, 'findOneAndUpdate');
+        const revoke = vi.spyOn(SessionModel, 'updateOne');
+        const audit = vi.spyOn(SecurityAuditEventModel, 'create').mockResolvedValueOnce({} as unknown as SecurityAuditEventDocument)
+          .mockRejectedValueOnce(Object.assign(new Error('duplicate'), { code: 11000 }))
+          .mockRejectedValueOnce(new Error('audit unavailable'));
+        const send = () => request(app).post('/api/v1/auth/refresh').set('Origin', allowedOrigin)
+          .set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrf}`).set('X-CSRF-Token', csrf).send({});
+        for (const status of [401, 401, 503]) {
+          const res = await send();
+          expect(res.status).toBe(status);
+          expect(res.headers['set-cookie']).toBeUndefined();
+        }
+        expect(audit).toHaveBeenCalledTimes(3);
+        expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+          eventId: 'session-inconsistency:' + sessionId + ':1:' + reasonCode,
+          eventType: 'SESSION_REFRESH_INCONSISTENCY', reasonCode, outcome: 'FAILURE',
+          actorId: String(userId), targetId: sessionId, metadata: { currentGeneration: 1 },
+        }));
+        expect(JSON.stringify(audit.mock.calls)).not.toContain(rawToken);
+        expect(JSON.stringify(audit.mock.calls)).not.toContain('different-persisted-digest');
+        expect(rotate).not.toHaveBeenCalled();
+        expect(revoke).not.toHaveBeenCalled();
+      }
+    );
 
     it('rejects cross-session CSRF token mismatch with 403 Forbidden', async () => {
       const sessionIdA = 'sess_refresh_A';
@@ -591,6 +635,38 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
         .send({});
 
       expect(res.status).toBe(204);
+    });
+
+    it.each([true, false])('recently expired foreign Bearer with cookie=%s cannot authorize or block logout', async withCookie => {
+      const sessionId = 'sess_cookie_near_expiry';
+      const { rawToken } = createRefreshToken(keyring, { sessionId, generation: 1 });
+      const csrf = createCsrfToken(keyring, { sessionId });
+      const { key, kid } = keyring.getJwtSigningKey();
+      const now = Math.floor(Date.now() / 1000);
+      const bearer = await new jose.SignJWT({ sid: 'sess_foreign_near_expiry', epoch: 1 })
+        .setSubject(String(new Types.ObjectId())).setProtectedHeader({ alg: 'EdDSA', kid })
+        .setIssuer(keyring.jwtIssuer).setAudience(keyring.jwtAudience).setJti('near_expiry')
+        .setIssuedAt(now - 600).setExpirationTime(now - 1).sign(key);
+      const lookup = vi.spyOn(SessionModel, 'findOne').mockResolvedValue({ sessionId, status: 'ACTIVE' } as unknown as SessionDocument);
+      const revoke = vi.spyOn(SessionModel, 'updateOne').mockResolvedValue({
+        modifiedCount: 1, matchedCount: 1, acknowledged: true, upsertedCount: 0, upsertedId: null,
+      });
+      const req = request(app).post('/api/v1/auth/logout').set('Origin', allowedOrigin).set('Authorization', `Bearer ${bearer}`);
+      if (withCookie) req.set('Cookie', `roundset_refresh=${rawToken}; roundset_csrf=${csrf}`).set('X-CSRF-Token', csrf);
+      const res = await req.send({});
+      if (withCookie) {
+        expect(res.status).toBe(204);
+        expect(lookup).toHaveBeenCalledWith({ sessionId });
+        expect(revoke).toHaveBeenCalledExactlyOnceWith({ sessionId, status: 'ACTIVE' }, expect.objectContaining({
+          $set: expect.objectContaining({ status: 'REVOKED', revokedReason: 'USER_LOGOUT' }),
+        }));
+        expect(res.headers['set-cookie']).toHaveLength(2);
+      } else {
+        expect(res.status).toBe(401);
+        expect(lookup).not.toHaveBeenCalled();
+        expect(revoke).not.toHaveBeenCalled();
+        expect(res.headers['set-cookie']).toBeUndefined();
+      }
     });
 
     it('a valid Bearer for a DIFFERENT session causes 403 FORBIDDEN, NO server revocation, and NO cookie clearing', async () => {
@@ -1797,6 +1873,13 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
 
       expect(res.status).toBe(204);
       expect(findUserSpy).toHaveBeenCalledTimes(2);
+      const majority = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+      expect(findUserSpy).toHaveBeenLastCalledWith(userId, null, majority);
+      expect(SessionModel.findOne).toHaveBeenCalledWith({ sessionId }, null, majority);
+      expect(SessionModel.countDocuments).toHaveBeenCalledWith({
+        userId, status: 'ACTIVE', epochAtIssue: { $lte: 1 },
+      }, majority);
+      expect(mockClientSession.abortTransaction).not.toHaveBeenCalled();
       expect(mockClientSession.endSession).toHaveBeenCalled();
     });
 
