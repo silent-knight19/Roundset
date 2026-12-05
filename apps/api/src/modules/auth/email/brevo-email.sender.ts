@@ -1,4 +1,5 @@
 import type { Model } from 'mongoose';
+import { performance } from 'node:perf_hooks';
 import { EmailNormalizedSchema, OtpCodeSchema } from '@roundset/contracts';
 import { z } from 'zod';
 import type { IEmailSendBudget } from '../../identity/models/email-send-budget.model.js';
@@ -60,6 +61,8 @@ class BrevoTransport implements EmailSender {
     private readonly config: z.infer<typeof configSchema>,
     private readonly transport: typeof fetch,
     private readonly signal: AbortSignal,
+    private readonly deadline: number,
+    private readonly accountReady: () => boolean,
   ) {}
 
   async sendOtpEmail(input: EmailSendRequest): Promise<EmailSendOutcome> {
@@ -68,7 +71,11 @@ class BrevoTransport implements EmailSender {
     if (!recipient.success || !code.success || !Object.hasOwn(subjects, input.purpose)) {
       return failure('EMAIL_INVALID_REQUEST');
     }
-    if (this.signal.aborted) return failure('EMAIL_PROVIDER_UNCONFIRMED');
+    if (this.signal.aborted || performance.now() >= this.deadline) return failure('EMAIL_PROVIDER_UNCONFIRMED');
+    try {
+      if (!this.accountReady()) return failure('EMAIL_PROVIDER_UNAVAILABLE');
+    } catch { return failure('EMAIL_PROVIDER_UNAVAILABLE'); }
+    if (this.signal.aborted || performance.now() >= this.deadline) return failure('EMAIL_PROVIDER_UNCONFIRMED');
     try {
       const response = await this.transport(ENDPOINT, {
         method: 'POST',
@@ -94,7 +101,7 @@ class BrevoTransport implements EmailSender {
         return failure('EMAIL_PROVIDER_REJECTED');
       }
       if (!(await readAcceptance(response))) return failure('EMAIL_PROVIDER_UNCONFIRMED');
-      if (this.signal.aborted) return failure('EMAIL_PROVIDER_UNCONFIRMED');
+      if (this.signal.aborted || performance.now() >= this.deadline) return failure('EMAIL_PROVIDER_UNCONFIRMED');
       // Provider acceptance is NOT inbox delivery. Do not retain provider metadata.
       return { accepted: true, provider: 'brevo' };
     } catch {
@@ -144,10 +151,12 @@ export function createBrevoEmailSender(options: BrevoSenderOptions): EmailSender
         correlationId: input.correlationId, generation: input.generation,
       };
       const controller = new AbortController();
+      const deadline = performance.now() + DEADLINE_MS;
       const budgeted = new BudgetedEmailSender(
-        options.budgetModel, new BrevoTransport(config, transport, controller.signal), options.now,
+        options.budgetModel, new BrevoTransport(config, transport, controller.signal, deadline, options.accountReady), options.now,
       );
       const work = Promise.resolve().then(() => budgeted.sendOtpEmail(request))
+        .then(outcome => performance.now() < deadline && !controller.signal.aborted ? outcome : failure('EMAIL_PROVIDER_UNCONFIRMED'))
         .catch(() => failure('EMAIL_PROVIDER_UNCONFIRMED'))
         .finally(() => { active -= 1; });
       let timer: ReturnType<typeof setTimeout> | undefined;

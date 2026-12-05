@@ -108,8 +108,8 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
   it('retains timed-out slots until actual work settles and aborts the transport', async () => {
     vi.useFakeTimers();
     const f = fixture();
-    let finish!: (response: Response) => void;
-    f.transport.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const finishes: Array<(response: Response) => void> = [];
+    f.transport.mockImplementation(() => new Promise(resolve => { finishes.push(resolve); }));
     const first = f.sender.sendOtpEmail(input);
     const second = f.sender.sendOtpEmail(input);
     await vi.advanceTimersByTimeAsync(0);
@@ -120,10 +120,18 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
     expect(await second).toMatchObject({ failureCode: 'EMAIL_PROVIDER_UNCONFIRMED' });
     expect(f.transport.mock.calls.every(([,init]) => init?.signal?.aborted)).toBe(true);
     expect(await f.sender.sendOtpEmail(input)).toMatchObject({ failureCode: 'EMAIL_PROVIDER_CAPACITY' });
-    finish(new Response('{}', { status: 201 }));
+    for (const finish of finishes) finish(new Response('{}', { status: 201 }));
     await vi.advanceTimersByTimeAsync(0);
     f.transport.mockImplementation(async () => new Response('{"messageId":"synthetic"}', { status: 201 }));
     expect(await f.sender.sendOtpEmail(input)).toEqual({ accepted: true, provider: 'brevo' });
+  });
+
+  it('rechecks account readiness after reservation and never refunds that reservation', async () => {
+    const f = fixture();
+    f.accountReady.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    expect(await f.sender.sendOtpEmail(input)).toMatchObject({ accepted: false, failureCode: 'EMAIL_PROVIDER_UNAVAILABLE' });
+    expect(f.findOneAndUpdate).toHaveBeenCalledOnce();
+    expect(f.transport).not.toHaveBeenCalled();
   });
 
   it('never starts a provider request after a delayed database reservation exceeds the deadline', async () => {
