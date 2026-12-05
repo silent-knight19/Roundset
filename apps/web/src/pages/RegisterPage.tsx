@@ -5,6 +5,7 @@ import { FormField } from '../components/auth/FormField';
 import { AuthAlert, type AuthAlertVariant } from '../components/auth/AuthAlert';
 import { fetchAuthMeta, type AuthMetaData } from '../lib/api';
 import { validateNewPassword } from '../lib/validation';
+import { GoogleAuthButton } from '../components/auth/GoogleAuthButton';
 
 export function RegisterPage() {
   const [searchParams] = useSearchParams();
@@ -290,6 +291,7 @@ export function RegisterPage() {
           Create Account
         </button>
       </form>
+      <GoogleAuthButton />
     </AuthCard>
   );
 }

@@ -1,12 +1,18 @@
-import React, { useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../app/AuthContext';
 import { AuthCard } from '../components/auth/AuthCard';
 import { FormField } from '../components/auth/FormField';
 import { AuthAlert, type AuthAlertVariant } from '../components/auth/AuthAlert';
+import { GoogleAuthButton, identityError } from '../components/auth/GoogleAuthButton';
 
 export function LoginPage() {
-  const { status: authStatus, reloginReason, error: authError } = useAuth();
+  const auth = useAuth();
+  const { status: authStatus, reloginReason, error: authError } = auth;
+  const navigate = useNavigate();
+  const [busy, setBusy] = useState(false);
+  const operation = useRef<AbortController | null>(null);
+  useEffect(() => () => operation.current?.abort(), []);
   const [searchParams] = useSearchParams();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -61,19 +67,30 @@ export function LoginPage() {
     return Object.keys(newErrors).length === 0;
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!validate()) {
+    if (operation.current || !validate()) return;
+    const fence = auth.captureFence();
+    if (!auth.crossTabSupported || !fence || authStatus === 'loading' || authStatus === 'authenticated') {
+      setPassword('');
+      setSubmitStatus({ variant: 'unavailable', title: 'Authentication Service Unavailable',
+        message: 'A secure session transition is unavailable. No user account was signed in.' });
       return;
     }
-
-    // Honest Phase 2 UI Shell notice — no fake authentication, no token storage
-    setSubmitStatus({
-      variant: 'unavailable',
-      title: 'Authentication Service Unavailable',
-      message:
-        'Authentication backend service is not yet deployed (Phase 2 UI Shell). Real credential verification and session tokens will be connected in future tasks. No user account was signed in.',
-    });
+    const controller = new AbortController();
+    operation.current = controller; setBusy(true); setSubmitStatus(null);
+    const input = { email, password };
+    setPassword('');
+    try {
+      const result = await auth.authenticatePassword(fence, input, controller.signal);
+      if (controller.signal.aborted) return;
+      if (result.kind === 'success') { navigate('/dashboard', { replace: true }); return; }
+      setSubmitStatus({ variant: result.kind === 'rejected' && result.status === 429 ? 'rate_limit' :
+        result.kind === 'uncertain' ? 'unavailable' : 'error', message: identityError(result) });
+    } finally {
+      operation.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
   };
 
   return (
@@ -157,11 +174,13 @@ export function LoginPage() {
 
         <button
           type="submit"
+          disabled={busy || authStatus === 'authenticated'}
           className="w-full py-2.5 px-4 bg-[#2563EB] hover:bg-blue-700 text-white text-sm font-semibold rounded-lg shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] focus-visible:ring-offset-2 cursor-pointer"
         >
           Sign In
         </button>
       </form>
+      <GoogleAuthButton />
     </AuthCard>
   );
 }

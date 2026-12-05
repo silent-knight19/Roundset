@@ -2,11 +2,11 @@ import {
   ApiErrorResponseSchema,
   AuthMetaResponseSchema,
   SessionResponseSchema,
-  AuthErrorCodeSchema, AuthProviderSchema, GoogleExchangeRequestSchema,
+  AuthErrorCodeSchema, AuthProviderSchema, GoogleExchangeRequestSchema, LoginRequestSchema, GetMeResponseSchema,
   ReauthRequestSchema, ReauthResponseSchema, LinkGoogleRequestSchema,
   LinkPasswordStartRequestSchema, GenericMessageResponseSchema,
   LinkPasswordRequestSchema, LinkIdentityResponseSchema, UnlinkIdentityRequestSchema,
-  type GoogleExchangeRequest, type ReauthRequest, type LinkGoogleRequest,
+  type GoogleExchangeRequest, type LoginRequest, type GetMeResponse, type ReauthRequest, type LinkGoogleRequest,
   type LinkPasswordStartRequest, type LinkPasswordRequest, type UnlinkIdentityRequest,
   type AuthProvider, type AuthErrorCode, type ReauthResponseData, type LinkIdentityResponseData,
   type GenericMessageResponseData,
@@ -587,4 +587,34 @@ export function unlinkIdentity(
   // all sessions; the eventual UI must clear in-memory state across tabs.
   return identityMutation('/identities/' + parsed.data + '/unlink', input, UnlinkIdentityRequestSchema, 204,
     null, options, { bearer });
+}
+
+export async function loginWithPassword(
+  input: LoginRequest, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<SessionData>> {
+  const result = await identityMutation('/login', input, LoginRequestSchema, 200,
+    SessionResponseSchema, options, null);
+  return result.kind === 'success' && (!result.data.user.emailVerified || result.data.user.accountStatus !== 'ACTIVE')
+    ? { kind: 'uncertain', reason: 'invalid_response' } : result;
+}
+
+/** Read-only existing auth.v1 self projection; no user ID supplied by client. */
+export async function getIdentityProfile(
+  bearer: string, options?: AuthRequestOptions,
+): Promise<IdentityMutationResult<GetMeResponse['data']>> {
+  if (!bearer || bearer.length > 16384 || /\s/.test(bearer)) return { kind: 'invalid_input' };
+  const result = await fetchAuthWithDeadline('/api/v1/me', {
+    method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer ' + bearer },
+    redirect: 'error', cache: 'no-store',
+  }, options);
+  if (result.kind === 'aborted') return { kind: 'aborted' };
+  if (result.kind === 'timeout') return { kind: 'uncertain', reason: 'timeout' };
+  if (result.kind === 'offline') return { kind: 'uncertain', reason: 'network' };
+  const status = result.status ?? 0;
+  if (status !== 200) {
+    const code = AuthErrorCodeSchema.safeParse(parseApiError(result.json).code);
+    return { kind: 'rejected', status, ...(code.success ? { code: code.data } : {}) };
+  }
+  const parsed = GetMeResponseSchema.safeParse(result.json);
+  return parsed.success ? { kind: 'success', data: parsed.data.data } : { kind: 'uncertain', reason: 'invalid_response' };
 }
