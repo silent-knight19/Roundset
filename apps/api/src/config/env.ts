@@ -121,6 +121,9 @@ export const EnvSchema = z
     AUTH_DEV_MOCK_EMAIL: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .default(false).transform(value => value === true || value === 'true' || value === '1'),
     AUTH_CHALLENGE_HMAC_KEY: z.string().regex(/^[a-fA-F0-9]{64}$/, 'Expected a 32-byte hex key').optional(),
+    AUTH_DEV_GOOGLE_ENABLED: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+      .default(false).transform(value => value === true || value === 'true' || value === '1'),
+    FIREBASE_PROJECT_ID: z.string().optional(),
 
     // Cryptographic keys
     JWT_ISSUER: z.string().min(1).default('roundset-auth'),
@@ -142,6 +145,12 @@ export const EnvSchema = z
   .superRefine((data, ctx) => {
     if (data.AUTH_DEV_MOCK_EMAIL && !isIsolatedMockAuthConfig(data)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['AUTH_DEV_MOCK_EMAIL'], message: 'Mock auth requires loopback roundset_test replica set, loopback web origin, and distinct explicit 32-byte hex keys' });
+    }
+    if (data.AUTH_DEV_GOOGLE_ENABLED && (!isIsolatedMockAuthConfig(data) ||
+        !data.FIREBASE_PROJECT_ID || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(data.FIREBASE_PROJECT_ID) ||
+        data.FIREBASE_PROJECT_ID.startsWith('placeholder-'))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['AUTH_DEV_GOOGLE_ENABLED'],
+        message: 'Google auth requires an explicit project ID and isolated local auth configuration' });
     }
     // R2-01: Keyring collision and duplicate key validation (all environments)
     if (data.JWT_RETIRED_KEYS_JSON) {

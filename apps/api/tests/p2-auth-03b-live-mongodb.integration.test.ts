@@ -4,6 +4,9 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import mongoose, { Types, type Connection } from 'mongoose';
 import { createApp } from '../src/app.js';
+import { FirebaseGoogleVerifier } from '../src/modules/auth/google/firebase-verifier.js';
+import { GoogleExchangeService } from '../src/modules/auth/google/exchange.service.js';
+import { getSecurityAuditEventModel, getRegistrationAllowlistModel } from '../src/modules/identity/models/index.js';
 import { loadEnv } from '../src/config/env.js';
 import { createPasswordAuthRuntime, type PasswordAuthRuntime } from '../src/modules/auth/password/runtime.js';
 import { MockEmailSender } from '../src/modules/auth/email/mock-email.sender.js';
@@ -291,5 +294,137 @@ describe.skipIf(!enabled)('P2-AUTH-03b replica-set HTTP lifecycle', () => {
       await model.collection.dropIndex('unsafe_partial_test');
       await model.collection.createIndex({ bucketKey: 1 }, { unique: true, name: original!.name });
     }
+  }, 30000);
+});
+
+describe.skipIf(!enabled)('P2-AUTH-02 Google exchange with real MongoDB and synthetic verified Firebase boundary', () => {
+  let conn: Connection;
+  let keyring: SessionKeyring;
+  const env = loadEnv({ NODE_ENV: 'test', WEB_ORIGIN: origin });
+  const project = 'roundset-test-fixture';
+  const secret = randomBytes(32).toString('hex');
+  const synthetic = () => 'google-' + randomBytes(12).toString('hex');
+  const address = () => synthetic() + '@example.test';
+
+  beforeAll(async () => {
+    if (process.env.MONGODB_TEST_URI !== testUri) throw Error('Only disposable loopback replica set is permitted');
+    conn = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
+    await ensureIdentityIndexes(conn);
+    keyring = new SessionKeyring(env);
+    await keyring.ensureInitialized();
+  }, 30000);
+  afterAll(async () => { await conn?.close(); });
+
+  function fixture(uid: string, email: string, mode: 'PUBLIC' | 'INVITE_ONLY' = 'PUBLIC') {
+    const verifier = new FirebaseGoogleVerifier({ verifyIdToken: async () => {
+      const now = Math.floor(Date.now() / 1000);
+      return { uid, sub: uid, aud: project, iss: 'https://securetoken.google.com/' + project,
+        email, email_verified: true, auth_time: now - 10, iat: now, exp: now + 3600,
+        firebase: { sign_in_provider: 'google.com' }, role: 'ADMIN' };
+    } }, project);
+    const service = new GoogleExchangeService({ connection: conn, config: { ...env, REGISTRATION_MODE: mode },
+      keyring, verifier, rateLimits: new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(conn), hmacSecret: secret }) });
+    const app = createApp({ env, sessionService: new SessionService(env, keyring, conn),
+      googleAuth: { exchange: service.exchange.bind(service), assertReady: async () => {
+        if (!(await verifyIdentityIndexes(conn)).ok) throw Error('Required indexes missing');
+      } } });
+    return (consentVersion?: string) => request(app).post('/api/v1/auth/google/exchange').set('Origin', origin)
+      .send({ firebaseIdToken: 'synthetic.header.signature', ...(consentVersion === undefined ? {} : { consentVersion }) });
+  }
+
+  it('requires consent for new UID, creates one candidate and audit, returning UID never alters canonical email or consent', async () => {
+    const uid = synthetic(), email = address();
+    const post = fixture(uid, email);
+    const users = getUserModel(conn), identities = getAuthIdentityModel(conn), sessions = getSessionModel(conn), audit = getSecurityAuditEventModel(conn);
+    expect((await post()).body.error.code).toBe('CONSENT_REQUIRED');
+    expect((await post('stale')).status).toBe(400);
+    expect(await users.countDocuments({ emailNormalized: email })).toBe(0);
+    const created = await post(env.POLICY_CONSENT_VERSION);
+    expect(created.status).toBe(200);
+    expect(created.body.data.user.role).toBe('CANDIDATE');
+    expect(created.headers['set-cookie']).toHaveLength(2);
+    const user = await users.findOne({ emailNormalized: email }).orFail();
+    expect(await identities.countDocuments({ userId: user._id, provider: 'FIREBASE_GOOGLE', subject: uid })).toBe(1);
+    expect(await identities.countDocuments({ userId: user._id, provider: 'PASSWORD' })).toBe(0);
+    const returned = await fixture(uid, address())('stale');
+    expect(returned.status).toBe(200);
+    expect(returned.body.data.user.id).toBe(String(user._id));
+    expect(returned.body.data.user.email).toBe(email);
+    expect((await users.findById(user._id).orFail()).consentAt).toEqual(user.consentAt);
+    expect(await audit.countDocuments({ targetId: String(user._id), eventType: 'CONSENT_ACCEPTED' })).toBe(1);
+    expect(await sessions.countDocuments({ userId: user._id, status: 'ACTIVE' })).toBe(2);
+    const conflict = await fixture(synthetic(), email)(env.POLICY_CONSENT_VERSION);
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.error.code).toBe('IDENTITY_LINK_REQUIRED');
+    expect(conflict.headers['set-cookie']).toBeUndefined();
+    await users.updateOne({ _id: user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
+    expect((await post()).status).toBe(401);
+    expect(await sessions.countDocuments({ userId: user._id })).toBe(2);
+  });
+
+  it('enforces invite-only admission and atomically redeems a single allowlist entry', async () => {
+    const email = address(), uid = synthetic();
+    const post = fixture(uid, email, 'INVITE_ONLY');
+    expect((await post(env.POLICY_CONSENT_VERSION)).body.error.code).toBe('REGISTRATION_RESTRICTED');
+    expect(await getUserModel(conn).countDocuments({ emailNormalized: email })).toBe(0);
+    const allowlist = getRegistrationAllowlistModel(conn);
+    await allowlist.create({ emailNormalized: email, createdBy: 'test-operator', expiresAt: new Date(Date.now() + 60_000) });
+    expect((await post(env.POLICY_CONSENT_VERSION)).status).toBe(200);
+    const user = await getUserModel(conn).findOne({ emailNormalized: email }).orFail();
+    expect(String((await allowlist.findOne({ emailNormalized: email }).orFail()).redeemedBy)).toBe(String(user._id));
+    expect((await post()).status).toBe(200);
+  });
+
+  it('never duplicates a principal or consent event when two UID provisions race', async () => {
+    const uid = synthetic(), email = address();
+    const post = fixture(uid, email);
+    const results = await Promise.all([post(env.POLICY_CONSENT_VERSION), post(env.POLICY_CONSENT_VERSION)]);
+    expect(results.some(r => r.status === 200)).toBe(true);
+    expect(results.every(r => r.status === 200 || (r.status === 409 && r.body.error.code === 'STATE_CONFLICT'))).toBe(true);
+    const users = getUserModel(conn), identities = getAuthIdentityModel(conn);
+    const user = await users.findOne({ emailNormalized: email }).orFail();
+    expect(await users.countDocuments({ emailNormalized: email })).toBe(1);
+    expect(await identities.countDocuments({ provider: 'FIREBASE_GOOGLE', subject: uid })).toBe(1);
+    expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: String(user._id), eventType: 'CONSENT_ACCEPTED' })).toBe(1);
+    expect(await getSessionModel(conn).countDocuments({ userId: user._id })).toBe(results.filter(r => r.status === 200).length);
+  });
+
+  it('does not activate a pending attacker-selected password or merge an existing password user', async () => {
+    const email = address(), uid = synthetic();
+    const sender = new MockEmailSender({ nodeEnv: 'test', enableTestOtpCapture: true });
+    const local = loadEnv({ NODE_ENV: 'test', WEB_ORIGIN: origin, AUTH_DEV_MOCK_EMAIL: 'true', MONGODB_URI: testUri,
+      AUTH_CHALLENGE_HMAC_KEY: randomBytes(32).toString('hex'), REFRESH_HMAC_KEY: randomBytes(32).toString('hex'),
+      REFRESH_DIGEST_KEY: randomBytes(32).toString('hex'), CSRF_HMAC_KEY: randomBytes(32).toString('hex') });
+    const localKeys = new SessionKeyring(local);
+    const runtime = createPasswordAuthRuntime({ config: local, keyring: localKeys, connection: conn, emailSender: sender });
+    try {
+      await runtime.initialize();
+      const app = createApp({ env: local, passwordAuth: runtime, sessionService: new SessionService(local, localKeys, conn) });
+      const post = (path: string) => request(app).post('/api/v1/auth' + path).set('Origin', origin);
+      const password = 'synthetic-unverified-passphrase!';
+      const pending = await post('/register').send({ email, password, consentVersion: local.POLICY_CONSENT_VERSION });
+      expect(pending.status).toBe(202);
+      const id = pending.body.data.registrationId;
+      const receipt = pending.headers['set-cookie'][0].split(';')[0];
+      expect((await fixture(uid, email)(env.POLICY_CONSENT_VERSION)).status).toBe(200);
+      const activation = await post('/verify-email').set('Cookie', receipt).send({ registrationId: id, code: sender.getTestOtp(id) });
+      expect(activation.status).toBe(409);
+      expect(activation.headers['set-cookie']).toBeUndefined();
+      const user = await getUserModel(conn).findOne({ emailNormalized: email }).orFail();
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: user._id, provider: 'PASSWORD' })).toBe(0);
+      expect((await post('/login').send({ email, password })).status).toBe(401);
+
+      const otherEmail = address();
+      const reg = await post('/register').send({ email: otherEmail, password, consentVersion: local.POLICY_CONSENT_VERSION });
+      expect(reg.status).toBe(202);
+      const otherId = reg.body.data.registrationId;
+      expect((await post('/verify-email').set('Cookie', reg.headers['set-cookie'][0].split(';')[0])
+        .send({ registrationId: otherId, code: sender.getTestOtp(otherId) })).status).toBe(204);
+      const conflict = await fixture(synthetic(), otherEmail)(env.POLICY_CONSENT_VERSION);
+      expect(conflict.status).toBe(409);
+      expect(conflict.body.error.code).toBe('IDENTITY_LINK_REQUIRED');
+      const other = await getUserModel(conn).findOne({ emailNormalized: otherEmail }).orFail();
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: other._id, provider: 'FIREBASE_GOOGLE' })).toBe(0);
+    } finally { runtime.dispose(); }
   }, 30000);
 });
