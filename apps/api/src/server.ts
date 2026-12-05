@@ -133,6 +133,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const onError = (err: Error) => {
       s.removeListener('listening', onListening);
+      sessionService.dispose();
       passwordAuth?.dispose();
       void googleAuth?.dispose().catch(() => undefined);
 
@@ -217,6 +218,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
       });
 
+      sessionService.dispose();
       passwordAuth?.dispose();
       await googleAuth?.dispose().catch(() => undefined);
 

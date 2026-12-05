@@ -9,16 +9,27 @@ const MAX_CACHE_MS = 30_000;
  * This is independent of Firebase, email and the dev-only mock runtime.
  * No index creation, provider activation or credential access occurs here.
  */
-export function createSessionIndexReadiness(connection: Connection): () => Promise<void> {
+export interface SessionIndexReadiness {
+  (): Promise<void>;
+  dispose(): void;
+}
+
+export function createSessionIndexReadiness(connection: Connection): SessionIndexReadiness {
   let cached: { client: ReturnType<Connection['getClient']>; at: number; ok: boolean } | undefined;
   let pending: Promise<boolean> | undefined;
   // Invalidate on reconnection even when the same MongoClient is reused.
   let generation = 0;
   const invalidate = () => { generation += 1; cached = undefined; pending = undefined; };
-  connection.on('disconnected', invalidate);
-  connection.on('connected', invalidate);
+  let attached = false;
+  let disposed = false;
 
-  return async () => {
+  const assertReady = async () => {
+    if (disposed) throw new ServiceUnavailableError('Authentication database is not ready');
+    if (!attached) {
+      connection.on('disconnected', invalidate);
+      connection.on('connected', invalidate);
+      attached = true;
+    }
     if (connection.readyState !== 1) {
       invalidate();
       throw new ServiceUnavailableError('Authentication database is not ready');
@@ -40,8 +51,20 @@ export function createSessionIndexReadiness(connection: Connection): () => Promi
       }).finally(() => { if (pending === check) pending = undefined; });
       pending = check;
     }
-    if (!(await pending) || connection.readyState !== 1 || connection.getClient() !== client || !cached?.ok) {
+    if (!(await pending) || disposed || connection.readyState !== 1 || connection.getClient() !== client || !cached?.ok) {
       throw new ServiceUnavailableError('Authentication database is not ready');
     }
   };
+  return Object.assign(assertReady, {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      invalidate();
+      if (attached) {
+        connection.removeListener('disconnected', invalidate);
+        connection.removeListener('connected', invalidate);
+        attached = false;
+      }
+    },
+  });
 }

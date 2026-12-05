@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Types, type Connection } from 'mongoose';
 import { runAuthTransaction, AuthCommitUnconfirmedError } from '../transaction.js';
-import { createSessionIndexReadiness } from './readiness.js';
+import { createSessionIndexReadiness, type SessionIndexReadiness } from './readiness.js';
 import type { AppConfig } from '../../../config/env.js';
 import { SessionKeyring } from './keyring.js';
 import {
@@ -48,6 +48,7 @@ import type {
 
 export class SessionService {
   private readonly assertReady: () => Promise<void>;
+  private readonly ownedReadiness?: SessionIndexReadiness;
 
   constructor(
     private readonly config: AppConfig,
@@ -57,9 +58,14 @@ export class SessionService {
   ) {
     // Test fixtures may inject a readiness boundary. Every non-test runtime
     // checks the identity indexes, independently of email/Google availability.
-    this.assertReady = assertReady ?? (config.NODE_ENV === 'test'
-      ? async () => undefined
-      : createSessionIndexReadiness(this.conn ?? getSessionModel().db));
+    if (!assertReady && config.NODE_ENV !== 'test') {
+      this.ownedReadiness = createSessionIndexReadiness(this.conn ?? getSessionModel().db);
+    }
+    this.assertReady = assertReady ?? this.ownedReadiness ?? (async () => undefined);
+  }
+
+  public dispose(): void {
+    this.ownedReadiness?.dispose();
   }
 
   private get sessionModel() {
