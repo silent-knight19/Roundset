@@ -18,6 +18,7 @@ import { createAuthRouter, type GoogleAuthRouteServices } from './routes/auth.js
 import { InProcessFloodShedder, createFloodShedderMiddleware } from './modules/auth/rate-limit/flood-shedder.js';
 import { createPasswordAuthRouter, type PasswordAuthRouteServices } from './routes/password-auth.js';
 import { createStepUpRouter, type StepUpRouteServices } from './routes/step-up.js';
+import { createProfileRouter } from './routes/profile.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -88,6 +89,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.use('/api/v1/auth', createStepUpRouter({
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
+    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
+  }));
+
+  app.use('/api/v1', createProfileRouter({
+    allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
+    policy: { id: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION },
     services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
   }));
 

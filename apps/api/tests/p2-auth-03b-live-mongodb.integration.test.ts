@@ -25,6 +25,7 @@ import { runAuthTransaction } from '../src/modules/auth/transaction.js';
 import { OtpInvalidError } from '../src/modules/auth/otp/types.js';
 import { getReauthTicketModel } from '../src/modules/identity/models/index.js';
 import { signAccessToken } from '../src/modules/auth/session/jwt.js';
+import { bootstrapAdmin, purgePendingAccount } from '../src/modules/auth/privacy/operator.js';
 
 // Deliberately restricted to an ephemeral loopback replica-set database.
 // No Atlas credentials or shared production/development database are accepted.
@@ -496,8 +497,181 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(res.body.data.reauthTicket).toMatch(/^[A-Za-z0-9_-]{43}$/);
       return res.body.data.reauthTicket as string;
     }
-    return { user, first, second, proof, sender, runtime, post, issue };
+    return { user, first, second, proof, sender, runtime, post, issue, app, local, verifier };
   }
+
+  it('profile and consent are self-only; export preserves policy history and enforces durable caps', async () => {
+    const f = await fixture(), other = await fixture();
+    const bearer = 'Bearer ' + f.first.token;
+    try {
+      const get = (path: string) => request(f.app).get('/api/v1' + path).set('Authorization', bearer);
+      const patch = (body: object) => request(f.app).patch('/api/v1/me').set('Authorization', bearer).set('Origin', origin).send(body);
+      expect((await request(f.app).get('/api/v1/me')).status).toBe(401);
+      const profile = await get('/me');
+      expect(profile.status).toBe(200);
+      expect(profile.headers['cache-control']).toBe('no-store');
+      expect(profile.body.data.id).toBe(String(f.user._id));
+      expect(profile.body.data.linkedProviders.sort()).toEqual(['FIREBASE_GOOGLE', 'PASSWORD']);
+      for (const body of [{ role: 'ADMIN' }, { plan: 'VIP' }, { emailVerified: true }, { sessionEpoch: 99 }, { consentVersion: 'fake' },
+        { userId: String(other.user._id) }, { preferences: { timezone: 'not-a-zone' } }, { displayName: '   ' }]) {
+        expect((await patch(body)).status).toBe(400);
+      }
+      expect((await request(f.app).patch('/api/v1/me').set('Authorization', bearer).send({ displayName: 'Denied' })).status).toBe(403);
+      const saved = await patch({ displayName: 'Updated', preferences: { timezone: 'Asia/Kolkata', reducedMotion: true } });
+      expect(saved.status).toBe(200);
+      expect(saved.body.data.displayName).toBe('Updated');
+      expect(saved.body.data.preferences.timezone).toBe('Asia/Kolkata');
+      expect((await getUserModel(conn).findById(other.user._id))?.displayName).toBe('Candidate');
+      const consent = (target: ReturnType<typeof createApp>, version: string, token = f.first.token) =>
+        request(target).post('/api/v1/me/consent').set('Authorization', 'Bearer ' + token).set('Origin', origin).send({ consentVersion: version });
+      expect((await consent(f.app, 'obsolete')).status).toBe(400);
+      const first = await consent(f.app, f.local.POLICY_CONSENT_VERSION);
+      expect(first.status).toBe(200);
+      const nextVersion = '2026-12-05';
+      const nextApp = createApp({ env: { ...f.local, POLICY_ID: 'roundset-revised-policy', POLICY_CONSENT_VERSION: nextVersion },
+        stepUp: { service: f.runtime.createStepUp(f.verifier), assertReady: f.runtime.assertReady } });
+      expect((await consent(nextApp, nextVersion)).status).toBe(200);
+      expect((await consent(other.app, other.local.POLICY_CONSENT_VERSION, other.first.token)).status).toBe(200);
+      const exported = await get('/me/data-export');
+      expect(exported.status).toBe(200);
+      expect(exported.headers['cache-control']).toBe('no-store');
+      expect(exported.body.data.identityProfile.id).toBe(String(f.user._id));
+      expect(exported.body.data.consentHistory).toHaveLength(2);
+      const history = exported.body.data.consentHistory as Array<{ userId: string; consentVersion: string; consentAt: string; policyId: string }>;
+      expect(history.every(e => e.userId === String(f.user._id))).toBe(true);
+      expect(history[0]!.consentAt).toBe(first.body.data.consentAt);
+      expect(history.map(e => e.consentVersion)).toEqual([f.local.POLICY_CONSENT_VERSION, nextVersion]);
+      expect(history[1]!.policyId).toBe('roundset-revised-policy');
+      const serialized = JSON.stringify(exported.body);
+      for (const secret of [storedHash, f.proof.uid, other.proof.email, f.first.token, 'passwordHash', 'currentRefreshDigest', 'ticketDigest']) {
+        expect(serialized).not.toContain(secret);
+      }
+      expect((await get('/me/data-export')).status).toBe(200);
+      expect((await get('/me/data-export')).status).toBe(200);
+      expect((await get('/me/data-export')).status).toBe(429);
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('lists only active own sessions and requires an exact single-use ticket for another device', async () => {
+    const f = await fixture(), other = await fixture();
+    try {
+      const get = () => request(f.app).get('/api/v1/auth/sessions').set('Authorization', 'Bearer ' + f.first.token);
+      const list = await get();
+      expect(list.status).toBe(200);
+      expect(list.body.data.sessions).toHaveLength(2);
+      expect(list.body.data.sessions.filter((x: { isCurrent: boolean }) => x.isCurrent)).toHaveLength(1);
+      expect(JSON.stringify(list.body)).not.toContain(other.first.sessionId);
+      const revoke = (target: string, reauthTicket?: string) => f.post('/sessions/' + target + '/revoke', reauthTicket ? { reauthTicket } : {});
+      expect((await revoke(other.first.sessionId)).status).toBe(404);
+      expect((await revoke(crypto.randomUUID())).status).toBe(404);
+      expect((await revoke(f.second.sessionId)).status).toBe(403);
+      const ticket = await f.issue('REVOKE_OTHER_SESSION', 'PASSWORD', f.second.sessionId);
+      expect((await revoke(other.first.sessionId, ticket)).status).toBe(404);
+      expect((await revoke(f.second.sessionId, ticket)).status).toBe(204);
+      expect((await revoke(f.second.sessionId, ticket)).status).toBe(403);
+      expect((await get()).body.data.sessions).toHaveLength(1);
+      expect((await request(f.app).get('/api/v1/me').set('Authorization', 'Bearer ' + f.second.token)).status).toBe(401);
+      const own = await revoke(f.first.sessionId);
+      expect(own.status).toBe(204);
+      expect(own.headers['set-cookie']).toHaveLength(2);
+      expect((await get()).status).toBe(401);
+      expect((await getSessionModel(conn).findOne({ sessionId: other.first.sessionId }))?.status).toBe('ACTIVE');
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('deletion consumes exact proof, retains ownership on cleanup failure and purges only after provider confirmation', async () => {
+    const f = await fixture(), other = await fixture();
+    try {
+      const ticket = await f.issue('DELETE_ACCOUNT');
+      const remove = (token: string, proof: string, confirmation = 'DELETE MY ACCOUNT') =>
+        request(f.app).post('/api/v1/me/account/delete').set('Authorization', 'Bearer ' + token).set('Origin', origin)
+          .send({ reauthTicket: proof, confirmation });
+      expect((await remove(f.first.token, ticket, 'wrong')).status).toBe(400);
+      expect((await remove(f.second.token, ticket)).status).toBe(403);
+      const response = await remove(f.first.token, ticket);
+      expect(response.status).toBe(202);
+      expect(response.body.data.status).toBe('PENDING_DELETION');
+      expect(response.headers['set-cookie']).toHaveLength(2);
+      expect((await remove(f.first.token, ticket)).status).toBe(401);
+      const pending = await getUserModel(conn).findById(f.user._id).orFail();
+      expect(pending.accountStatus).toBe('PENDING_DELETION');
+      expect(pending.sessionEpoch).toBe(f.user.sessionEpoch + 1);
+      expect(pending.identityVersion).toBe(f.user.identityVersion + 1);
+      expect(pending.emailNormalized).toBe(f.proof.email);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(0);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(1);
+      const markerId = crypto.randomUUID();
+      await getSessionModel(conn).create({
+        sessionId: markerId, userId: f.user._id, status: 'REVOKED', generation: 2, epochAtIssue: 1,
+        revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: new Date(),
+        idleExpiresAt: new Date(Date.now() + 60_000), absoluteExpiresAt: new Date(Date.now() + 120_000),
+      });
+      const calls: string[] = [];
+      const cleanup = { revokeRefreshTokens: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('revoke'); },
+        deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); throw new Error('synthetic provider failure'); } };
+      // A surviving replay marker must never be purged before its audit exists.
+      await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+      expect(calls).toEqual([]);
+      expect(await getSessionModel(conn).exists({ sessionId: markerId })).toBeTruthy();
+      await new SessionService(f.local, keyring, conn).reconcileReplayAuditForSession(markerId, crypto.randomUUID());
+      await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+      expect(calls).toEqual(['revoke', 'delete']);
+      expect((await getUserModel(conn).findById(f.user._id))?.emailNormalized).toBe(f.proof.email);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(2);
+      await purgePendingAccount(conn, String(f.user._id), { ...cleanup, deleteUser: async () => { calls.push('confirmed'); } });
+      const deleted = await getUserModel(conn).findById(f.user._id).orFail();
+      expect(deleted.accountStatus).toBe('DELETED');
+      expect(deleted.emailNormalized).toBeUndefined();
+      expect(deleted.displayName).toBe('Deleted account');
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+      expect(await getSessionModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+      expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: other.user._id })).toBe(2);
+      expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(1);
+      expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+      await purgePendingAccount(conn, String(f.user._id), cleanup);
+      expect(calls).toEqual(['revoke', 'delete', 'revoke', 'confirmed']);
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('serializes initial operator bootstrap and revokes pre-elevation sessions', async () => {
+    const f = await fixture(), g = await fixture();
+    try {
+      const results = await Promise.allSettled([f, g].map(x => bootstrapAdmin(conn, String(x.user._id), 'INITIAL_ADMIN_BOOTSTRAP')));
+      expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+      const winner = results[0]!.status === 'fulfilled' ? f : g;
+      const loser = winner === f ? g : f;
+      expect((await getUserModel(conn).findById(winner.user._id))?.role).toBe('ADMIN');
+      expect((await getUserModel(conn).findById(winner.user._id))?.sessionEpoch).toBe(2);
+      expect((await getUserModel(conn).findById(loser.user._id))?.role).toBe('CANDIDATE');
+      expect(await getSessionModel(conn).countDocuments({ userId: winner.user._id, status: 'ACTIVE' })).toBe(0);
+      expect((await request(winner.app).get('/api/v1/me').set('Authorization', 'Bearer ' + winner.first.token)).status).toBe(401);
+      expect(await getSecurityAuditEventModel(conn).countDocuments({ eventType: 'ADMIN_BOOTSTRAPPED' })).toBe(1);
+      await expect(bootstrapAdmin(conn, String(loser.user._id), 'INITIAL_ADMIN_BOOTSTRAP')).rejects.toMatchObject({ statusCode: 409 });
+    } finally {
+      // Test-only fixture reset, never a runtime role mutation path.
+      await getUserModel(conn).updateMany({ _id: { $in: [f.user._id, g.user._id] } }, { $set: { role: 'CANDIDATE' } });
+      f.runtime.dispose(); g.runtime.dispose();
+    }
+  }, 30000);
+
+  it('cannot concurrently delete both remaining administrators', async () => {
+    const f = await fixture(), g = await fixture();
+    try {
+      // Synthetic disposable DB setup; no public role mutation endpoint.
+      await getUserModel(conn).updateMany({ _id: { $in: [f.user._id, g.user._id] } }, { $set: { role: 'ADMIN' } });
+      const tickets = await Promise.all([f.issue('DELETE_ACCOUNT'), g.issue('DELETE_ACCOUNT')]);
+      const results = await Promise.all([f, g].map((x, i) => request(x.app).post('/api/v1/me/account/delete')
+        .set('Authorization', 'Bearer ' + x.first.token).set('Origin', origin)
+        .send({ confirmation: 'DELETE MY ACCOUNT', reauthTicket: tickets[i] })));
+      expect(results.filter(r => r.status === 202)).toHaveLength(1);
+      expect(results.filter(r => r.status === 409)).toHaveLength(1);
+      expect(await getUserModel(conn).countDocuments({ role: 'ADMIN', accountStatus: 'ACTIVE' })).toBe(1);
+    } finally {
+      await getUserModel(conn).updateMany({ _id: { $in: [f.user._id, g.user._id] } }, { $set: { role: 'CANDIDATE' } });
+      f.runtime.dispose(); g.runtime.dispose();
+    }
+  }, 30000);
 
   it('binds password change to action, session, owner and epoch and revokes every session', async () => {
     const f = await fixture(), other = await fixture();

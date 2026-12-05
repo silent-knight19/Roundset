@@ -74,6 +74,8 @@ All Phase 1 foundational engineering tasks (`P1-FND-01` through `P1-FND-08`) hav
 
 ## Phase 2 — Identity
 
+**Independent offline authentication acceptance (2026-12-05):** Owner-supplied separate reviewer accepted merged PR #30 at `7991cb638ebd52266250ade76f0a082225630c3b` (reviewed head `7fdde0701ea03d2382ad62eddc2120c2261cb9ff`), with 667/667 tests and passing current CodeQL. Accepted offline: A01, A02, A03a, A03b, A04a, A05a, A07a, P2-SEC-CLOSE-01, P2-SEC-CLOSE-02. F-01/02/03/05 closed; F-04 (durable replay-audit recovery before TTL) deferred to production release, not closed. Historical alert inventory, full history secret scan, live providers and real multi-node failover remain unverified. Owner previously authorized proceeding to A07b; this PR records that technical prerequisite without marking A07b or Phase 2 accepted. See [acceptance record](TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md).
+
 - [x] **P2-DESIGN-01** — independently challenged `auth.v1` design / ADR-028; accepted **only upon owner-approved merge of this documentation PR**. This is design evidence, not implemented auth or tested deployment.
 - [ ] **P2-SPIKE-01** — prove free Atlas transaction/index behavior, Brevo authorized sender and provider quota reset, proxy/cookie integration and Argon2 free-memory capacity before live release.
 

@@ -4,8 +4,10 @@ import {
   isValidReauthActionRule, type AuthProvider, type ReauthAction, type ReauthMethod,
   type ReauthRequest, type PasswordChangeRequest, type LinkGoogleRequest,
   type LinkPasswordRequest, type LinkPasswordStartRequest, type UnlinkIdentityRequest,
+  type PatchMeRequest, type UserIdentityProfile, type DeleteAccountRequest, ConsentAuditEventMetadataSchema,
+  hasControlCharacters,
 } from '@roundset/contracts';
-import { HttpError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../../core/errors.js';
+import { HttpError, InvalidInputError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../../core/errors.js';
 import {
   getUserModel, getSessionModel, getAuthIdentityModel, getReauthTicketModel,
   getVerificationChallengeModel, getSecurityAuditEventModel,
@@ -232,6 +234,162 @@ export class StepUpService {
       eventId: randomUUID(), eventType, actorId: String(userId), targetId: String(userId),
       requestId, outcome: 'SUCCESS', at: new Date(),
     }], { session });
+  }
+
+  private profile(state: Awaited<ReturnType<StepUpService['authority']>>): UserIdentityProfile {
+    const u = state.user;
+    return {
+      id: String(u._id), email: state.email, emailVerified: Boolean(u.emailVerifiedAt),
+      displayName: u.displayName, role: u.role, accountStatus: u.accountStatus,
+      linkedProviders: state.factors.map(f => f.provider), consentVersion: u.consentVersion,
+      preferences: {
+        language: u.preferences?.language, reducedMotion: u.preferences?.reducedMotion, timezone: u.preferences?.timezone,
+      },
+      ...(u.phoneVerifiedAt ? { phoneVerifiedAt: u.phoneVerifiedAt.toISOString() } : {}),
+      ...(u.createdAt ? { createdAt: u.createdAt.toISOString() } : {}),
+    };
+  }
+
+  async getProfile(claims: AccessTokenPayload) {
+    return runAuthTransaction(this.options.connection, async session => this.profile(await this.authority(claims, session)));
+  }
+
+  async patchProfile(claims: AccessTokenPayload, input: PatchMeRequest) {
+    const displayName = input.displayName?.trim();
+    if (input.displayName !== undefined && (!displayName || hasControlCharacters(input.displayName))) {
+      throw new InvalidInputError('Invalid display name');
+    }
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      await this.fence(claims, state, session);
+      // Build only explicitly allowed dotted paths; never spread client keys into a DB update.
+      const changes: Record<string, string | boolean> = {};
+      if (displayName !== undefined) changes.displayName = displayName;
+      if (input.preferences?.language !== undefined) changes['preferences.language'] = input.preferences.language;
+      if (input.preferences?.reducedMotion !== undefined) changes['preferences.reducedMotion'] = input.preferences.reducedMotion;
+      if (input.preferences?.timezone !== undefined) changes['preferences.timezone'] = input.preferences.timezone;
+      if (Object.keys(changes).length) await this.users.updateOne({ _id: state.user._id }, { $set: changes }, { session, runValidators: true }).exec();
+      return this.profile(await this.authority(claims, session));
+    });
+  }
+
+  async acceptConsent(claims: AccessTokenPayload, consentVersion: string,
+    policy: { id: string; version: string }, requestId: string) {
+    if (consentVersion !== policy.version) throw new HttpError(400, 'CONSENT_REQUIRED', 'Current consent version is required');
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      await this.fence(claims, state, session);
+      const consentAt = new Date();
+      const userId = String(state.user._id);
+      await this.users.updateOne({ _id: state.user._id }, { $set: { consentVersion: policy.version, consentAt } }, { session }).exec();
+      await getSecurityAuditEventModel(this.options.connection).create([{
+        eventId: randomUUID(), eventType: 'CONSENT_ACCEPTED', actorId: userId, targetId: userId,
+        requestId, outcome: 'SUCCESS', at: consentAt,
+        metadata: { userId, policyId: policy.id, consentVersion: policy.version, consentAt },
+      }], { session });
+      return { consentVersion: policy.version, consentAt: consentAt.toISOString() };
+    });
+  }
+
+  async listSessions(claims: AccessTokenPayload) {
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      const now = new Date();
+      const rows = await this.sessions.find({
+        userId: state.user._id, status: 'ACTIVE', epochAtIssue: claims.epoch,
+        idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
+      }, { sessionId: 1, createdAt: 1, lastUsedAt: 1, approxDeviceLabel: 1 }, { session })
+        .sort({ lastUsedAt: -1 }).limit(1001).exec();
+      if (rows.length > 1000) throw new ServiceUnavailableError('Session list capacity exceeded');
+      return { sessions: rows.map(row => ({
+        id: row.sessionId, createdAt: row.createdAt.toISOString(), lastUsedAt: row.lastUsedAt.toISOString(),
+        isCurrent: row.sessionId === claims.sid, ...(row.approxDeviceLabel ? { approxDeviceLabel: row.approxDeviceLabel } : {}),
+      })) };
+    });
+  }
+
+  async revokeDevice(claims: AccessTokenPayload, target: string, raw: string | undefined, requestId: string): Promise<boolean> {
+    if (!UUID.test(target)) throw new NotFoundError();
+    const self = target === claims.sid;
+    await runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      const owned = await this.sessions.exists({ sessionId: target, userId: state.user._id }).session(session).exec();
+      // Ownership before ticket validation, with identical missing/foreign response.
+      if (!owned) throw new NotFoundError();
+      const proof = self ? undefined : await this.ticket(claims, raw ?? '', 'REVOKE_OTHER_SESSION', target, session);
+      await this.fence(claims, state, session);
+      if (proof) await this.consume(proof, session);
+      await this.sessions.updateOne({ sessionId: target, userId: state.user._id, status: 'ACTIVE' }, {
+        $set: { status: 'REVOKED', revokedAt: new Date(), revokedReason: 'DEVICE_REVOKED' },
+        $unset: { currentRefreshDigest: 1 },
+      }, { session }).exec();
+      await getSecurityAuditEventModel(this.options.connection).create([{
+        eventId: randomUUID(), eventType: 'DEVICE_REVOKED', actorId: String(state.user._id), targetId: target,
+        requestId, outcome: 'SUCCESS', at: new Date(),
+      }], { session });
+    });
+    return self;
+  }
+
+  async exportData(claims: AccessTokenPayload, ip: string) {
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_USER', claims.sub);
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      const userId = String(state.user._id);
+      const records = await getSecurityAuditEventModel(this.options.connection).find({
+        eventType: 'CONSENT_ACCEPTED', targetId: userId, 'metadata.userId': userId, outcome: 'SUCCESS',
+      }, { eventId: 1, metadata: 1 }, { session }).sort({ at: 1, eventId: 1 }).limit(1001).exec();
+      // Fail rather than silently truncate privacy history. Operator-assisted
+      // complete export is a release requirement if this bounded path overflows.
+      if (records.length > 1000) throw new ServiceUnavailableError('Complete export requires operator assistance');
+      const consentHistory = records.map(record => {
+        const m = ConsentAuditEventMetadataSchema.safeParse(record.metadata);
+        if (!m.success || m.data.userId !== userId) throw new ServiceUnavailableError('Consent history unavailable');
+        return { eventId: record.eventId, userId, policyId: m.data.policyId, consentVersion: m.data.consentVersion,
+          consentAt: (m.data.consentAt instanceof Date ? m.data.consentAt : new Date(m.data.consentAt)).toISOString() };
+      });
+      return { identityProfile: this.profile(state), linkedProviderTypes: state.factors.map(f => f.provider),
+        consentHistory, accountStatus: state.user.accountStatus, exportedAt: new Date().toISOString() };
+    });
+  }
+
+  async requestDeletion(claims: AccessTokenPayload, input: DeleteAccountRequest, requestId: string) {
+    if (input.confirmation !== 'DELETE MY ACCOUNT') throw new InvalidInputError('Explicit confirmation required');
+    return runAuthTransaction(this.options.connection, async session => {
+      const proof = await this.ticket(claims, input.reauthTicket, 'DELETE_ACCOUNT', null, session);
+      const { state } = proof;
+      if (state.user.role === 'ADMIN') {
+        // All active-admin removals must contend on the same deterministic
+        // first active administrator, not simply count from a snapshot.
+        const admins = await this.users.find({ role: 'ADMIN', accountStatus: 'ACTIVE' },
+          { _id: 1, updatedAt: 1 }, { session }).sort({ _id: 1 }).limit(2).exec();
+        if (admins.length < 2) throw conflict();
+        const anchor = admins[0]!;
+        if (!anchor._id.equals(state.user._id)) {
+          const locked = await this.users.updateOne({ _id: anchor._id, role: 'ADMIN', accountStatus: 'ACTIVE' },
+            { $set: { updatedAt: new Date(Math.max(Date.now(), (anchor.updatedAt?.getTime() ?? 0) + 1)) } },
+            { session, timestamps: false }).exec();
+          if (locked.modifiedCount !== 1) throw conflict();
+        }
+      }
+      await this.fence(claims, state, session, true, true);
+      await this.consume(proof, session);
+      const requestedAt = new Date();
+      const changed = await this.users.updateOne({ _id: state.user._id, accountStatus: 'ACTIVE',
+        sessionEpoch: claims.epoch + 1, identityVersion: state.user.identityVersion + 1 },
+        { $set: { accountStatus: 'PENDING_DELETION' } }, { session }).exec();
+      if (changed.modifiedCount !== 1) throw conflict();
+      await this.revokeAll(state.user._id, 'ACCOUNT_DELETION', session);
+      const userId = String(state.user._id);
+      // Durable operator work marker: never remove UID/email ownership here.
+      await getSecurityAuditEventModel(this.options.connection).create([{
+        eventId: randomUUID(), eventType: 'ACCOUNT_DELETION_REQUESTED', actorId: userId, targetId: userId,
+        requestId, outcome: 'SUCCESS', at: requestedAt,
+        metadata: { firebaseCleanupRequired: state.factors.some(f => f.provider === 'FIREBASE_GOOGLE') },
+      }], { session });
+      return { status: 'PENDING_DELETION' as const, requestedAt: requestedAt.toISOString() };
+    });
   }
 
   async changePassword(claims: AccessTokenPayload, input: PasswordChangeRequest, requestId: string): Promise<void> {
