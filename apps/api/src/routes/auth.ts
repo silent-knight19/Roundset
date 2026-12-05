@@ -3,6 +3,7 @@ import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
 import { createFloodShedderMiddleware } from '../modules/auth/rate-limit/flood-shedder.js';
 import {
   AuthMetaResponseSchema,
+  GoogleExchangeRequestSchema,
   SessionResponseSchema,
 } from '@roundset/contracts';
 import type { SessionService } from '../modules/auth/session/session.service.js';
@@ -14,7 +15,9 @@ import {
 } from '../modules/auth/session/cookies.js';
 import { createOriginAndFetchMetadataMiddleware } from '../modules/auth/session/middleware.js';
 import { getRequestId } from '../core/request-id.js';
-import { InvalidInputError } from '../core/errors.js';
+import { HttpError, InvalidInputError } from '../core/errors.js';
+import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/rate-limit/types.js';
+import type { GoogleExchangeService } from '../modules/auth/google/exchange.service.js';
 
 function validateStrictEmptyObjectBody(body: unknown): void {
   if (
@@ -27,7 +30,13 @@ function validateStrictEmptyObjectBody(body: unknown): void {
   }
 }
 
+export interface GoogleAuthRouteServices {
+  exchange: GoogleExchangeService['exchange'];
+  assertReady(): Promise<void>;
+}
+
 export interface AuthRouteOptions {
+  googleAuth?: GoogleAuthRouteServices;
   sessionService: SessionService;
   allowedOrigin: string;
   isProduction?: boolean;
@@ -56,6 +65,30 @@ export function createAuthRouter(options: AuthRouteOptions): Router {
       const body = AuthMetaResponseSchema.parse(metaResponse);
       res.status(200).json(body);
     } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/v1/auth/google/exchange; shares the existing auth admission budget.
+  // A separate small bound protects DB readiness/quotas and the provider.
+  let activeGoogle = 0;
+  router.post('/google/exchange', noStore, requireOrigin, flood, parseBody, async (req, res, next) => {
+    try {
+      const parsed = GoogleExchangeRequestSchema.safeParse(req.body);
+      if (!parsed.success) throw new InvalidInputError('Invalid Google authentication request');
+      if (isProduction || !options.googleAuth || activeGoogle >= 4) {
+        throw new HttpError(503, 'AUTH_PROVIDER_UNAVAILABLE', 'Google authentication is unavailable');
+      }
+      activeGoogle += 1;
+      try {
+        await options.googleAuth.assertReady();
+        const result = await options.googleAuth.exchange(parsed.data, extractTrustedClientIp(req), getRequestId(res, req), req.secure);
+        const body = SessionResponseSchema.parse(result.sessionResponse);
+        res.setHeader('Set-Cookie', result.setCookieHeaders);
+        res.status(200).json(body);
+      } finally { activeGoogle -= 1; }
+    } catch (err) {
+      if (err instanceof RateLimitExceededError) res.setHeader('Retry-After', String(err.retryAfterSeconds));
       next(err);
     }
   });

@@ -14,7 +14,7 @@ import { MockReadinessProvider, type ReadinessProvider } from './core/readiness.
 import { createIngressMiddleware } from './core/ingress.js';
 import { SessionKeyring, SessionService } from './modules/auth/session/index.js';
 import { createV1Router } from './routes/index.js';
-import { createAuthRouter } from './routes/auth.js';
+import { createAuthRouter, type GoogleAuthRouteServices } from './routes/auth.js';
 import { createFloodShedderMiddleware } from './modules/auth/rate-limit/flood-shedder.js';
 import { createPasswordAuthRouter, type PasswordAuthRouteServices } from './routes/password-auth.js';
 
@@ -25,6 +25,7 @@ export interface CreateAppOptions {
   extraRouter?: Router;
   sessionService?: SessionService;
   passwordAuth?: PasswordAuthRouteServices;
+  googleAuth?: GoogleAuthRouteServices;
 }
 
 /**
@@ -76,6 +77,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   }));
   app.use('/api/v1/auth', createAuthRouter({
     sessionService,
+    googleAuth: config.NODE_ENV === 'test' || config.AUTH_DEV_GOOGLE_ENABLED ? options.googleAuth : undefined,
     allowedOrigin: config.WEB_ORIGIN,
     isProduction: config.NODE_ENV === 'production',
     flood: authFlood,
