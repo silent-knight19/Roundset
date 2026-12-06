@@ -136,7 +136,10 @@ describe('App and Navigation Tests', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Interview Session/i })).toBeTruthy();
     });
-    expect(screen.getByText(/Not Yet Implemented \(Phase 4 & 5\)/i)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /Configure your interview/i })).toBeTruthy();
+    expect(screen.getByText(/Approved interview processing policy is not available/i)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Continue to preflight/i }).hasAttribute('disabled')).toBe(true);
+    await waitFor(() => expect(screen.getByText(/Interview service unavailable/i)).toBeTruthy());
   });
 
   it('gates dashboard route when unauthenticated and renders when authenticated', async () => {
@@ -189,7 +192,9 @@ describe('App and Navigation Tests', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Candidate Dashboard/i })).toBeTruthy();
     });
-    expect(screen.getByText(/Authentication foundation — dashboard features pending/i)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /Interview history/i })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /Monthly Free entitlement/i })).toBeTruthy();
+    await waitFor(() => expect(screen.getAllByText(/Interview service unavailable/i).length).toBeGreaterThan(0));
   });
 
   it('navigates to pricing placeholder with inactive status', () => {

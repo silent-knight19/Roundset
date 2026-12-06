@@ -1,0 +1,98 @@
+import type { CandidateInterviewSnapshot } from '@roundset/contracts';
+import type { TurnSource, TurnRequest } from '../voice/turnSource';
+import { InterviewClientError, type InterviewClient } from './interviewClient';
+import { newerSnapshot, pollNext } from './recovery';
+
+/**
+ * Offline integration boundary only. No runtime dependency on the laboratory,
+ * speech recognition, VAD, or TTS. A future approved consumer owns voice
+ * readiness, playback, terminal-state handling and explicit recovery.
+ */
+export function createInterviewVoiceTurnSource(options: {
+  client: InterviewClient;
+  interviewId: string;
+  processingAllowed: () => boolean;
+  onSnapshot: (snapshot: CandidateInterviewSnapshot) => void;
+}): TurnSource {
+  const { client, interviewId, processingAllowed, onSnapshot } = options;
+  let session: number | null = null;
+  let snapshot: CandidateInterviewSnapshot | null = null;
+  let turnNumber = 0;
+  let inFlight = false;
+  let blocked = false;
+  function check(request: TurnRequest, signal: AbortSignal) {
+    if (signal.aborted || !client.isCurrent() || session !== request.sessionId) throw new InterviewClientError('stale');
+    if (!processingAllowed()) throw new InterviewClientError('rejected', 'AI_PRIVACY_INELIGIBLE');
+  }
+  function publish(request: TurnRequest, value: CandidateInterviewSnapshot, signal: AbortSignal) {
+    check(request, signal);
+    if (value.interviewId !== interviewId || !newerSnapshot(snapshot, value)) throw new InterviewClientError('stale');
+    snapshot = value;
+    onSnapshot(value);
+  }
+  function playable(value: CandidateInterviewSnapshot | null) {
+    if (!value || value.status !== 'ACTIVE' || !value.currentQuestion || !value.effectiveDeadlineAt ||
+      Date.parse(value.serverNow) >= Date.parse(value.effectiveDeadlineAt)) throw new InterviewClientError('rejected');
+    return value.currentQuestion;
+  }
+  return {
+    async request(request, signal) {
+      if (inFlight || blocked || signal.aborted || !client.isCurrent() || !processingAllowed()) throw new InterviewClientError('rejected');
+      if (request.kind === 'initial') {
+        if (session !== null && request.sessionId <= session) throw new InterviewClientError('stale');
+        session = request.sessionId; turnNumber = 0;
+      }
+      check(request, signal);
+      inFlight = true;
+      try {
+        if (request.kind === 'initial') {
+          const current = await client.snapshot(interviewId, signal);
+          publish(request, current, signal);
+          return playable(current).text;
+        }
+        if (request.turnNumber !== turnNumber + 1) throw new InterviewClientError('rejected');
+        const before = snapshot;
+        const question = playable(before);
+        // Read current owner-authorized state before accepting an answer. Do not
+        // submit against a locally remembered question after another tab advanced it.
+        const fresh = await client.snapshot(interviewId, signal);
+        publish(request, fresh, signal);
+        if (!before || fresh.currentQuestion?.questionId !== question.questionId ||
+          fresh.currentQuestion.turnId !== question.turnId || fresh.publicSequence !== before.publicSequence) {
+          blocked = true;
+          throw new InterviewClientError('stale');
+        }
+        playable(fresh);
+        const finalize = client.finalize(interviewId, question.turnId, {
+          questionId: question.questionId, answerText: request.answer, revision: 0, expectedSequence: fresh.publicSequence,
+        });
+        blocked = true; // Until a new committed question is observed, never replay automatically.
+        const finalized = await finalize.run(signal);
+        publish(request, finalized.interview, signal);
+        if (finalized.interview.status !== 'ACTIVE' || finalized.interview.currentQuestion !== null ||
+          finalized.interview.publicSequence !== fresh.publicSequence + 1) throw new InterviewClientError('uncertain');
+        check(request, signal);
+        const advanced = await client.advance(interviewId, question.turnId, { expectedSequence: finalized.interview.publicSequence }).run(signal);
+        publish(request, advanced.interview, signal);
+        const latest = 'generationStatus' in advanced ?
+          (await pollNext(client, interviewId, advanced.pollAfter, signal, value => publish(request, value, signal)))?.interview :
+          advanced.interview;
+        const next = playable(latest ?? null);
+        if (next.questionId === question.questionId || next.turnId === question.turnId) throw new InterviewClientError('uncertain');
+        check(request, signal);
+        turnNumber = request.turnNumber; blocked = false;
+        return next.text;
+      } catch (error) {
+        // Unknown mutations never become an automatic retry. Reconcile only if
+        // still authorized and not cancelled; otherwise the owner must recover.
+        if (blocked && snapshot && client.isCurrent() && !signal.aborted && processingAllowed()) {
+          try {
+            const resolved = await client.reconcile(interviewId, { expectedVersion: snapshot.version }).run(signal);
+            publish(request, resolved.interview, signal);
+          } catch { /* recovery remains required */ }
+        }
+        throw error;
+      } finally { inFlight = false; }
+    },
+  };
+}
