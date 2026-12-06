@@ -55,14 +55,15 @@ export async function bootstrapAdmin(connection: Connection, userId: string, rea
   });
 }
 
+/** Only injected by synthetic tests; no live adapter is authorized by R1. */
 export interface FirebaseCleanupClient {
   revokeRefreshTokens(uid: string): Promise<void>;
   deleteUser(uid: string): Promise<void>;
 }
 
-/** One bounded call per step, no blind automatic retry after timeout.
- * On any unconfirmed outcome, keep all ownership mappings. The next explicit
- * operator invocation retries idempotently. Not-found is confirmed absence. */
+/** Synthetic adapter only: a resolved call must represent settled work, with
+ * no hidden requests/retries. A timeout or rejection is never proof of settlement.
+ * Do not wire a real provider until that guarantee and legacy state are reviewed. */
 async function providerStep(work: () => Promise<void>): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -70,8 +71,9 @@ async function providerStep(work: () => Promise<void>): Promise<void> {
       Promise.resolve().then(work),
       new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new ServiceUnavailableError('Firebase cleanup unconfirmed')), 5000); }),
     ]);
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'auth/user-not-found') return;
+  } catch {
+    // Even a not-found rejection is not proof that an earlier hidden request
+    // has settled. The synthetic adapter may explicitly resolve known absence.
     throw new ServiceUnavailableError('Firebase cleanup unconfirmed');
   } finally { if (timer) clearTimeout(timer); }
 }
@@ -99,20 +101,69 @@ export async function purgePendingAccount(connection: Connection, userId: string
       throw new ServiceUnavailableError('Replay audit reconciliation required');
     }
   }
-  // Confirmed provider removal before local ownership release.
+  // A unique, append-only, majority-committed intent is a one-shot fence.
+  // Never infer settlement from time, process exit, a new lock, or a retry.
+  // A matching confirmation permits local-only retries, not another provider call.
+  const intentId = 'firebase-cleanup-intent-v1:' + userId;
+  const confirmedId = 'firebase-cleanup-confirmed-v1:' + userId;
+  const cleanupFailure = {
+    targetId: userId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', outcome: 'FAILURE' as const,
+  };
+  const intentFilter = {
+    eventId: intentId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', targetId: userId,
+    outcome: 'SUCCESS' as const, reasonCode: 'SYNTHETIC_CLEANUP_INTENT',
+  };
+  const confirmationFilter = {
+    eventId: confirmedId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', targetId: userId,
+    outcome: 'SUCCESS' as const, reasonCode: 'SYNTHETIC_CLEANUP_CONFIRMED',
+  };
+  const quarantined = () => new ServiceUnavailableError('Firebase cleanup quarantined');
   if (provider) {
-    try {
+    // R1 deliberately supports synthetic settlement only. Existing deployed
+    // or pre-R1 provider attempts cannot be certified from local evidence.
+    if (process.env.NODE_ENV !== 'test') throw quarantined();
+    const shouldSubmit = await runAuthTransaction(connection, async session => {
+      const current = await users.findOne({ _id: target, accountStatus: 'PENDING_DELETION',
+        emailNormalized: email, identityVersion: user.identityVersion, sessionEpoch: user.sessionEpoch }, null, { session }).exec();
+      const actual = await identities.findOne({ userId: target, provider: 'FIREBASE_GOOGLE' }, { subject: 1 }, { session }).exec();
+      if (!current || actual?.subject !== provider.subject) throw conflict();
+      if (await audit.exists(cleanupFailure).session(session).exec()) throw quarantined();
+      const intent = await audit.findOne(intentFilter, { requestId: 1 }, { session }).exec();
+      if (intent) {
+        if (await audit.exists({ ...confirmationFilter, requestId: intent.requestId }).session(session).exec()) return false;
+        throw quarantined();
+      }
       if (!firebase) throw new ServiceUnavailableError('Firebase cleanup unavailable');
-      await providerStep(() => firebase.revokeRefreshTokens(provider.subject));
-      await providerStep(() => firebase.deleteUser(provider.subject));
-    } catch {
-      await runAuthTransaction(connection, async session => {
-        await audit.create([{
-          eventId: randomUUID(), eventType: 'ACCOUNT_FIREBASE_CLEANUP', actorId: 'OPERATOR', targetId: userId,
-          requestId, outcome: 'FAILURE', reasonCode: 'EXTERNAL_CLEANUP_UNCONFIRMED', at: new Date(),
-        }], { session });
-      });
-      throw new ServiceUnavailableError('Firebase cleanup unconfirmed');
+      // A duplicate-key conflict or unconfirmed commit cannot reach the provider.
+      await audit.create([{
+        ...intentFilter, actorId: 'OPERATOR', requestId, at: new Date(),
+      }], { session });
+      return true;
+    });
+    if (shouldSubmit) {
+      if (!firebase) throw quarantined();
+      try {
+        await providerStep(() => firebase.revokeRefreshTokens(provider.subject));
+        await providerStep(() => firebase.deleteUser(provider.subject));
+        // Never publish confirmation from a late promise continuation.
+        await runAuthTransaction(connection, async session => {
+          if (!(await audit.exists({ ...intentFilter, requestId }).session(session).exec())) throw quarantined();
+          await audit.create([{
+            ...confirmationFilter, actorId: 'OPERATOR', requestId, at: new Date(),
+          }], { session });
+        });
+      } catch {
+        // The intent remains a durable quarantine even if this diagnostic
+        // audit write fails, or the process dies before reaching this catch.
+        await runAuthTransaction(connection, async session => {
+          await audit.create([{
+            eventId: 'firebase-cleanup-unconfirmed-v1:' + userId,
+            eventType: 'ACCOUNT_FIREBASE_CLEANUP', actorId: 'OPERATOR', targetId: userId,
+            requestId, outcome: 'FAILURE', reasonCode: 'SYNTHETIC_CLEANUP_UNCONFIRMED', at: new Date(),
+          }], { session });
+        });
+        throw quarantined();
+      }
     }
   }
   await runAuthTransaction(connection, async session => {
@@ -121,6 +172,13 @@ export async function purgePendingAccount(connection: Connection, userId: string
     if (!current) throw conflict();
     const actualProvider = await identities.findOne({ userId: target, provider: 'FIREBASE_GOOGLE' }, { subject: 1 }, { session }).exec();
     if (actualProvider?.subject !== provider?.subject) throw conflict();
+    if (actualProvider) {
+      const intent = await audit.findOne(intentFilter, { requestId: 1 }, { session }).exec();
+      if (!intent || !(await audit.exists({ ...confirmationFilter, requestId: intent.requestId }).session(session).exec()) ||
+          await audit.exists({ targetId: userId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', outcome: 'FAILURE' }).session(session).exec()) {
+        throw quarantined();
+      }
+    }
     // Re-check inside transaction. The account is pending; accepted auth
     // routes cannot create new active sessions or change its identities.
     const markers = await sessions.find({ userId: target, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' },

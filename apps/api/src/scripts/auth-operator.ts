@@ -2,8 +2,6 @@ import mongoose from 'mongoose';
 import { open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { applicationDefault, initializeApp, deleteApp, type App } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
 import { loadEnv, isIsolatedMockAuthConfig } from '../config/env.js';
 import { bootstrapAdmin, purgePendingAccount, assertIsolatedOperatorDatabase } from '../modules/auth/privacy/operator.js';
 
@@ -24,22 +22,18 @@ async function main(): Promise<void> {
   const lockPath = join(tmpdir(), 'roundset-isolated-auth-operator.lock');
   const lock = await open(lockPath, 'wx', 0o600);
   let connection: mongoose.Connection | undefined;
-  let firebase: App | undefined;
   try {
     connection = mongoose.createConnection(config.MONGODB_URI, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 });
     await connection.asPromise();
     await assertIsolatedOperatorDatabase(connection);
     if (action === 'bootstrap-admin') await bootstrapAdmin(connection, userId, 'INITIAL_ADMIN_BOOTSTRAP');
-    else {
-      if (config.AUTH_DEV_GOOGLE_ENABLED && config.FIREBASE_PROJECT_ID) {
-        firebase = initializeApp({ projectId: config.FIREBASE_PROJECT_ID, credential: applicationDefault() }, 'roundset-operator');
-      }
-      await purgePendingAccount(connection, userId, firebase ? getAuth(firebase) : undefined);
-    }
+    // Real Firebase destructive calls are deliberately disabled by R1.
+    // Google-linked pending accounts remain quarantined; password-only purge
+    // and bootstrap remain available in the existing isolated runbook.
+    else await purgePendingAccount(connection, userId);
     process.stdout.write('Operator operation confirmed.\n');
   } finally {
     try {
-      if (firebase) await deleteApp(firebase);
       await connection?.close();
     } finally {
       await lock.close();
