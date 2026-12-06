@@ -28,7 +28,7 @@ const config = (overrides: Partial<ProviderBudgetConfig['limits']> = {}): Provid
 });
 const input = (now: number, dataClasses: BudgetAdmission['dataClasses'] = ['SYNTHETIC']): BudgetAdmission => ({
   attemptId: randomUUID(), operationId: randomUUID(), attemptNo: 1, interviewId: 'fixture',
-  generationEpoch: 1, claimNonce: 'fixture-claim', stateVersion: 1, requestIdentity: 'a'.repeat(64),
+  generationEpoch: 1, claimNonce: 'fixture-claim', stateVersion: 1, requestIdentity: 'a'.repeat(32),
   dataClasses, inputTokenUpperBound: 50, maxOutputTokens: 50, deadlineAt: now + 90000,
 });
 
@@ -72,7 +72,7 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     const req = input(now); const permit = await x.reserveMock(req);
     await expect(y.reserveMock(req)).rejects.toThrow();
     await expect(y.reserveMock({ ...req, attemptId: randomUUID() })).rejects.toThrow();
-    await expect(x.claimMockSend({ ...permit, requestIdentity: 'b'.repeat(64) })).rejects.toThrow();
+    await expect(x.claimMockSend({ ...permit, requestIdentity: 'b'.repeat(32) })).rejects.toThrow();
     const claims = await Promise.allSettled([x.claimMockSend(permit), y.claimMockSend(permit)]);
     expect(claims.filter(v => v.status === 'fulfilled')).toHaveLength(1);
     await x.markUnknown(permit);
@@ -89,7 +89,7 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     await x.claimMockSend(p); await x.markUnknown(p);
     now += 6000;
     await expect(x.reserveMock(input(now))).rejects.toThrow();
-    now += 55_000;
+    now += 60_000;
     const q = await x.reserveMock(input(now));
     await x.cancelBeforeSend(q);
     await expect(x.claimMockSend(q)).rejects.toThrow();
@@ -98,6 +98,19 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     const fresh = await x.reserveMock(input(now));
     expect(fresh.attemptId).not.toBe(p.attemptId);
     expect(await a.db!.collection('providerUsage').countDocuments({ _id: p.attemptId })).toBe(1);
+  }, 20000);
+
+  it('charges the latest possible send window even when admission was earlier', async () => {
+    let now = 100_000;
+    const c = config({ rpm: 1, syntheticRpm: 1 });
+    const x = await MockProviderBudgetLedger.create(a, c, () => now);
+    const p = await x.reserveMock(input(now));
+    now += 4_999;
+    await x.claimMockSend(p);
+    now += 55_001;
+    await expect(x.reserveMock(input(now))).rejects.toThrow();
+    now += 5_000;
+    await x.reserveMock(input(now));
   }, 20000);
 
   it('enforces synthetic subcap, expiry and shared daily/concurrency limits', async () => {

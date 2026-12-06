@@ -24,20 +24,20 @@ const AdmissionSchema = z.object({
   attemptId: id, operationId: id, attemptNo: z.number().int().min(1).max(6),
   interviewId: id, generationEpoch: z.number().int().nonnegative(),
   claimNonce: id, stateVersion: z.number().int().nonnegative(),
-  requestIdentity: z.string().regex(/^[a-f0-9]{64}$/),
+  requestIdentity: z.string().regex(/^[a-f0-9]{32}$/),
   dataClasses: z.union([z.tuple([z.literal('SYNTHETIC')]), z.tuple([z.literal('USER_TRANSCRIPT')])]),
   inputTokenUpperBound: positive, maxOutputTokens: positive, deadlineAt: clock,
 }).strict();
 export type BudgetAdmission = z.infer<typeof AdmissionSchema>;
 const BindingSchema = z.object({
-  attemptId: id, permitId: z.string().uuid(), requestIdentity: z.string().regex(/^[a-f0-9]{64}$/),
+  attemptId: id, permitId: z.string().uuid(), requestIdentity: z.string().regex(/^[a-f0-9]{32}$/),
 }).strict();
 export type PermitBinding = z.infer<typeof BindingSchema>;
 export interface BudgetPermit extends PermitBinding {
   accountId: string; permitNotAfter: number; leaseUntil: number;
 }
 interface WindowEntry {
-  attemptId: string; admittedAt: number; tokens: number; synthetic: boolean;
+  attemptId: string; admittedAt: number; chargeThrough: number; tokens: number; synthetic: boolean;
   leaseUntil: number; active: boolean;
 }
 interface Account {
@@ -98,7 +98,8 @@ export class MockProviderBudgetLedger {
   }
   private entries(account: Account, now: number): WindowEntry[] {
     if (now < account.lastNow) throw denied();
-    return account.entries.filter(e => e.admittedAt > now - DAY);
+    // Retain charges through the latest possible send, not only admission time.
+    return account.entries.filter(e => e.chargeThrough > now - DAY);
   }
   private async writeAccount(account: Account, entries: WindowEntry[], now: number, session: ClientSession) {
     const written = await this.accounts.updateOne({ _id: this.accountKey, version: account.version },
@@ -123,7 +124,7 @@ export class MockProviderBudgetLedger {
     const tokens = input.inputTokenUpperBound + input.maxOutputTokens;
     const synthetic = input.dataClasses[0] === 'SYNTHETIC';
     if (input.deadlineAt <= now || tokens > limit.tpm || tokens > limit.tpd) throw denied();
-    const minute = entries.filter(e => e.admittedAt > now - MINUTE);
+    const minute = entries.filter(e => e.chargeThrough > now - MINUTE);
     const sum = (items: WindowEntry[]) => items.reduce((n, e) => n + e.tokens, 0);
     const active = (items: WindowEntry[]) => items.filter(e => e.active && e.leaseUntil > now).length;
     if (minute.length + 1 > limit.rpm || sum(minute) + tokens > limit.tpm ||
@@ -141,7 +142,7 @@ export class MockProviderBudgetLedger {
       accountId: this.config.accountId, permitNotAfter: Math.min(input.deadlineAt, now + limit.maxPermitMs),
       leaseUntil: Math.min(input.deadlineAt, now + limit.maxLeaseMs),
     };
-    await this.writeAccount(account, [...entries, { attemptId: input.attemptId, admittedAt: now,
+    await this.writeAccount(account, [...entries, { attemptId: input.attemptId, admittedAt: now, chargeThrough: permit.permitNotAfter,
       tokens, synthetic, leaseUntil: permit.leaseUntil, active: true }], now, session);
     await this.attempts.insertOne({ ...input, ...permit, _id: input.attemptId, admittedAt: now,
       reservedTokens: tokens, policyVersion: this.config.policyVersion, state: 'ADMITTED' }, { session });
