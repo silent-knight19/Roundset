@@ -53,6 +53,7 @@ export type RefreshSessionResult =
   | { kind: 'aborted' };
 
 export type LogoutResult =
+  | { kind: 'uncertain'; error: string }
   | { kind: 'logged_out' }
   | { kind: 'already_logged_out'; status: number; error: string }
   | { kind: 'mismatch'; status: number; code?: string; error: string }
@@ -60,6 +61,7 @@ export type LogoutResult =
   | { kind: 'aborted' };
 
 export type LogoutAllResult =
+  | { kind: 'uncertain'; error: string }
   | { kind: 'logged_out_all' }
   | { kind: 'unauthenticated'; status: number; code?: string; error: string }
   | { kind: 'error'; status?: number; error: string }
@@ -170,6 +172,19 @@ async function fetchAuthWithDeadline(
       options.signal.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+const definitiveCodes: Readonly<Record<number, readonly AuthErrorCode[]>> = {
+  400: ['CONSENT_REQUIRED', 'INVALID_INPUT', 'OTP_INVALID'],
+  401: ['AUTH_REQUIRED', 'INVALID_CREDENTIALS', 'SESSION_REPLAY_DETECTED'],
+  403: ['EMAIL_UNVERIFIED', 'ACCOUNT_SUSPENDED', 'REAUTH_REQUIRED', 'FORBIDDEN', 'REGISTRATION_RESTRICTED'],
+  409: ['IDENTITY_LINK_REQUIRED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
+  429: ['OTP_RATE_LIMITED', 'AUTH_RATE_LIMITED'],
+};
+
+function definitiveRejection(status: number, json: unknown): AuthErrorCode | undefined {
+  const parsed = AuthErrorCodeSchema.safeParse(parseApiError(json).code);
+  return parsed.success && definitiveCodes[status]?.includes(parsed.data) ? parsed.data : undefined;
 }
 
 function parseApiError(json: unknown): { code?: string; message?: string } {
@@ -379,18 +394,18 @@ export async function logoutSession(
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({}), redirect: 'error', cache: 'no-store',
     },
     options,
   );
 
   if (result.kind === 'aborted') {
-    return { kind: 'aborted' };
+    return result.afterDispatch ? { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' } : { kind: 'aborted' };
   }
   if (result.kind === 'timeout' || result.kind === 'offline') {
     return {
-      kind: 'error',
-      error: result.error ?? 'Failed to reach logout endpoint',
+      kind: 'uncertain',
+      error: 'Sign-out outcome is unknown. Sign in again.',
     };
   }
 
@@ -400,8 +415,9 @@ export async function logoutSession(
   }
 
   const apiErr = parseApiError(result.json);
+  const definitive = definitiveRejection(status, result.json);
 
-  if (status === 403) {
+  if (status === 403 && definitive) {
     return {
       kind: 'mismatch',
       status,
@@ -410,7 +426,7 @@ export async function logoutSession(
     };
   }
 
-  if (status === 401 || status === 404) {
+  if (status === 401 && definitive === 'AUTH_REQUIRED') {
     return {
       kind: 'already_logged_out',
       status,
@@ -418,6 +434,7 @@ export async function logoutSession(
     };
   }
 
+  if (!definitive) return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
   return {
     kind: 'error',
     status,
@@ -442,18 +459,18 @@ export async function logoutAllSessions(
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({}), redirect: 'error', cache: 'no-store',
     },
     options,
   );
 
   if (result.kind === 'aborted') {
-    return { kind: 'aborted' };
+    return result.afterDispatch ? { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' } : { kind: 'aborted' };
   }
   if (result.kind === 'timeout' || result.kind === 'offline') {
     return {
-      kind: 'error',
-      error: result.error ?? 'Failed to reach logout-all endpoint',
+      kind: 'uncertain',
+      error: 'Sign-out outcome is unknown. Sign in again.',
     };
   }
 
@@ -463,8 +480,9 @@ export async function logoutAllSessions(
   }
 
   const apiErr = parseApiError(result.json);
+  const definitive = definitiveRejection(status, result.json);
 
-  if (status === 401 || status === 403) {
+  if ((status === 401 || status === 403) && definitive) {
     return {
       kind: 'unauthenticated',
       status,
@@ -473,6 +491,7 @@ export async function logoutAllSessions(
     };
   }
 
+  if (!definitive) return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
   return {
     kind: 'error',
     status,
@@ -520,8 +539,9 @@ async function identityMutation<I, O>(
   if (status >= 500) return { kind: 'uncertain', reason: 'server_error' };
   if (status !== expectedStatus) {
     if (status < 400 || status >= 500) return { kind: 'uncertain', reason: 'invalid_response' };
-    const known = AuthErrorCodeSchema.safeParse(parseApiError(response.json).code);
-    return { kind: 'rejected', status, ...(known.success ? { code: known.data } : {}),
+    const code = definitiveRejection(status, response.json);
+    if (!code) return { kind: 'uncertain', reason: 'invalid_response' };
+    return { kind: 'rejected', status, code,
       ...(status === 429 && response.retryAfterSeconds !== undefined ? { retryAfterSeconds: response.retryAfterSeconds } : {}) };
   }
   if (!responseSchema) return { kind: 'success', data: undefined as O };
