@@ -6,6 +6,7 @@ import { InterviewPage } from '../pages/InterviewPage';
 import { DashboardPage } from '../pages/DashboardPage';
 import { PricingPage } from '../pages/PricingPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
+import { IdentityManagementPage } from '../pages/IdentityManagementPage';
 import { LoginPage } from '../pages/LoginPage';
 import { RegisterPage } from '../pages/RegisterPage';
 import { VerifyEmailPage } from '../pages/VerifyEmailPage';
@@ -55,6 +56,10 @@ export const routes: RouteObject[] = [
             <DashboardPage />
           </ProtectedRoute>
         ),
+      },
+      {
+        path: 'account/identities',
+        element: <ProtectedRoute routeLabel="Sign-in methods"><IdentityManagementPage /></ProtectedRoute>,
       },
       {
         path: 'pricing',
