@@ -5,6 +5,7 @@ import {
   type VoiceControllerState,
 } from '../../lib/voice/conversationController';
 import { isSpeechRecognitionSupported } from '../../lib/voice/recognition';
+import { createScriptedTurnSource } from '../../lib/voice/turnSource';
 
 export function VoiceLabPage() {
   const controllerRef = useRef<ConversationController | null>(null);
@@ -28,6 +29,8 @@ export function VoiceLabPage() {
 
   useEffect(() => {
     const controller = new ConversationController({
+      turnSource: createScriptedTurnSource(),
+      autoSubmitOnPause: true,
       onStateChange: (nextState) => {
         setControllerState(nextState);
       },
@@ -57,6 +60,7 @@ export function VoiceLabPage() {
   } = controllerState;
 
   const isRunning = stage !== 'idle' && stage !== 'stopped' && stage !== 'error';
+  const canAnswer = stage === 'listening' || stage === 'processing';
 
   const handleStart = () => {
     controllerRef.current?.startSession();
@@ -227,7 +231,7 @@ export function VoiceLabPage() {
                   ? 'bg-blue-100 text-blue-800'
                   : stage === 'listening'
                   ? 'bg-emerald-100 text-emerald-800'
-                  : stage === 'processing'
+                  : stage === 'processing' || stage === 'requesting'
                   ? 'bg-purple-100 text-purple-800'
                   : stage === 'setup' || stage === 'generating'
                   ? 'bg-amber-100 text-amber-800'
@@ -331,7 +335,7 @@ export function VoiceLabPage() {
               rows={3}
               value={draft}
               onChange={handleDraftChange}
-              disabled={!isRunning || stage === 'speaking' || stage === 'generating'}
+              disabled={!canAnswer}
               placeholder={
                 inputMode === 'voice'
                   ? 'Spoken words will appear here in real time. You can also type your response manually.'
@@ -347,7 +351,7 @@ export function VoiceLabPage() {
                 type="button"
                 onClick={handleManualSend}
                 disabled={
-                  !isRunning || !draft.trim() || stage === 'speaking' || stage === 'generating'
+                  !canAnswer || !draft.trim()
                 }
                 className="bg-slate-900 text-white font-medium text-xs px-3 py-1.5 rounded-lg hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition-colors"
               >

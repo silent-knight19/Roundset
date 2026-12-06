@@ -141,6 +141,25 @@ describe('VoiceLabPage Component (Laboratory UI & Unmount Safety - R3, R5)', () 
     );
   });
 
+  it('disables answer and interrupt controls during an asynchronous turn request', () => {
+    mockControllerInstance.getState.mockReturnValue({
+      ...vi.mocked(ConversationController.prototype.getState)(), stage: 'requesting', draft: 'An answer',
+    });
+    render(<VoiceLabPage />);
+    expect(screen.getByRole('button', { name: /Send Answer/i }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /Interrupt AI/i }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /■ Stop/i }).hasAttribute('disabled')).toBe(false);
+  });
+
+  it('allows explicit finalization of a listening-stage draft', () => {
+    mockControllerInstance.getState.mockReturnValue({
+      ...vi.mocked(ConversationController.prototype.getState)(), stage: 'listening', draft: 'Explicit answer',
+    });
+    render(<VoiceLabPage />);
+    fireEvent.click(screen.getByRole('button', { name: /Send Answer/i }));
+    expect(mockControllerInstance.submitAnswer).toHaveBeenCalledExactlyOnceWith('Explicit answer');
+  });
+
   it('cleans up controller on component unmount (Requirement 10)', () => {
     const { unmount } = render(<VoiceLabPage />);
     unmount();

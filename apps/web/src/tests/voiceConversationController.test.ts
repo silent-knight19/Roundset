@@ -4,6 +4,7 @@ import * as recognitionModule from '../lib/voice/recognition';
 import * as vadModule from '../lib/voice/vad';
 import * as ttsModule from '../lib/voice/tts';
 import { INITIAL_QUESTION } from '../lib/voice/scriptedInterviewer';
+import type { TurnSource } from '../lib/voice/turnSource';
 
 describe('ConversationController', () => {
   let mockRecognitionAdapter: {
@@ -571,5 +572,205 @@ describe('ConversationController', () => {
     expect(controller.getState().messages).toHaveLength(0);
     expect(controller.getState().interruptedCount).toBe(0);
     expect(controller.getState().draft).toBe('');
+  });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  function injectedSource() {
+    const request = vi.fn<TurnSource['request']>().mockResolvedValueOnce('Initial server-style question');
+    return { request };
+  }
+
+  async function listeningController(source: TurnSource) {
+    const controller = new ConversationController({ turnSource: source });
+    await controller.startSession();
+    audioCallbacks.onPlaying?.();
+    audioCallbacks.onEnded?.();
+    return controller;
+  }
+
+  it('locks one immutable answer during a delayed request, including stale recognition and interruption', async () => {
+    const delayed = deferred<unknown>();
+    const source = injectedSource();
+    source.request.mockReturnValueOnce(delayed.promise);
+    const controller = await listeningController(source);
+    const oldRecognition = mockRecognitionAdapter.callbacks;
+    const first = controller.submitAnswer('One answer');
+    const duplicate = controller.submitAnswer('Duplicate');
+    controller.manualInterrupt();
+    mockVADAdapter.callbacks?.onSpeechStart?.();
+    mockVADAdapter.callbacks?.onSpeechEnd?.();
+    oldRecognition?.onTranscript?.({ final: 'Late words', interim: '', display: 'Late words' });
+    await duplicate;
+    expect(controller.getState().stage).toBe('requesting');
+    expect(controller.getState().draft).toBe('');
+    expect(source.request).toHaveBeenCalledTimes(2);
+    const [request, signal] = source.request.mock.calls[1]!;
+    expect(request).toMatchObject({ kind: 'answer', turnNumber: 1, answer: 'One answer' });
+    expect(signal.aborted).toBe(false);
+    delayed.resolve('Next question');
+    await first;
+    expect(controller.getState().messages.map(m => m.text)).toEqual(['Initial server-style question', 'One answer', 'Next question']);
+    controller.cleanup();
+  });
+
+  it('manual send wins the automatic pause timer race exactly once', async () => {
+    const source = injectedSource();
+    const delayed = deferred<unknown>();
+    source.request.mockReturnValueOnce(delayed.promise);
+    const controller = new ConversationController({ turnSource: source, autoSubmitOnPause: true });
+    await controller.startSession();
+    audioCallbacks.onPlaying?.();
+    audioCallbacks.onEnded?.();
+    mockRecognitionAdapter.callbacks?.onTranscript?.({ final: 'Synthetic speech', interim: '', display: 'Synthetic speech' });
+    mockVADAdapter.callbacks?.onSpeechEnd?.();
+    expect(controller.getState().stage).toBe('processing');
+    const manual = controller.submitAnswer('Corrected speech');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(source.request).toHaveBeenCalledTimes(2);
+    expect(source.request.mock.calls[1]![0]).toMatchObject({ kind: 'answer', answer: 'Corrected speech' });
+    delayed.resolve('Next question');
+    await manual;
+    expect(controller.getState().messages.filter(m => m.role === 'candidate')).toHaveLength(1);
+    controller.cleanup();
+  });
+
+  it('stop aborts pending source and restart ignores late success and old speech callbacks', async () => {
+    const delayed = deferred<unknown>();
+    const source = injectedSource();
+    source.request.mockReturnValueOnce(delayed.promise).mockResolvedValueOnce('New session question');
+    const controller = await listeningController(source);
+    const oldRecognition = mockRecognitionAdapter.callbacks;
+    const oldVad = mockVADAdapter.callbacks;
+    const first = controller.submitAnswer('First session answer');
+    await Promise.resolve();
+    const signal = source.request.mock.calls[1]![1];
+    controller.stopSession();
+    expect(signal.aborted).toBe(true);
+    await first; // settles even if the source ignores abort
+    await controller.startSession();
+    audioCallbacks.onPlaying?.();
+    audioCallbacks.onEnded?.();
+    oldRecognition?.onTranscript?.({ final: 'Old', interim: '', display: 'Old' });
+    oldVad?.onSpeechStart?.();
+    delayed.resolve('Obsolete response');
+    await Promise.resolve();
+    expect(controller.getState().messages.map(m => m.text)).toEqual(['New session question']);
+    expect(controller.getState().draft).toBe('');
+    expect(controller.getState().vadSpeech).toBe(false);
+    expect(ttsModule.playAudioBlob).toHaveBeenCalledTimes(2);
+    controller.cleanup();
+  });
+
+  it('explicit mode keeps pauses open and ignores stale speech after explicit finalization', async () => {
+    const source = injectedSource();
+    source.request.mockResolvedValueOnce('Second question');
+    const controller = await listeningController(source);
+    mockRecognitionAdapter.callbacks?.onTranscript?.({ final: 'First thought', interim: '', display: 'First thought' });
+    mockVADAdapter.callbacks?.onSpeechEnd?.();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(source.request).toHaveBeenCalledTimes(1);
+    expect(controller.getState().stage).toBe('listening');
+    const oldRecognition = mockRecognitionAdapter.callbacks;
+    await controller.submitAnswer('First thought, continued');
+    audioCallbacks.onPlaying?.();
+    audioCallbacks.onEnded?.();
+    oldRecognition?.onTranscript?.({ final: 'Old turn', interim: '', display: 'Old turn' });
+    expect(controller.getState().draft).toBe('');
+    expect(controller.getState().messages[1]?.text).toBe('First thought, continued');
+    controller.cleanup();
+  });
+
+  it('does not cancel a completed source operation when interrupting pending synthesis', async () => {
+    const source = injectedSource();
+    const pendingAudio = deferred<ttsModule.TTSOutput>();
+    vi.spyOn(ttsModule, 'synthesizeKokoro').mockReturnValueOnce(pendingAudio.promise);
+    const controller = new ConversationController({ turnSource: source });
+    const start = controller.startSession();
+    await vi.waitFor(() => expect(controller.getState().stage).toBe('generating'));
+    const signal = source.request.mock.calls[0]![1];
+    controller.manualInterrupt();
+    expect(signal.aborted).toBe(false);
+    pendingAudio.resolve({ blob: new Blob(['obsolete']), device: 'wasm', modelLoadMs: 1 });
+    await start;
+    expect(ttsModule.playAudioBlob).not.toHaveBeenCalled();
+    expect(controller.getState().stage).toBe('listening');
+    controller.cleanup();
+  });
+
+  it('invalidates late playback callbacks after the active audio has ended', async () => {
+    const controller = await listeningController(injectedSource());
+    const endedAudio = audioCallbacks;
+    endedAudio.onPlaying?.();
+    endedAudio.onError?.(new Error('late playback failure'));
+    expect(controller.getState().stage).toBe('listening');
+    controller.cleanup();
+  });
+
+  it('fails closed and releases resources on asynchronous generation rejection without retry', async () => {
+    const source = injectedSource();
+    source.request.mockRejectedValueOnce(new Error('private provider diagnostic'));
+    const controller = await listeningController(source);
+    await controller.submitAnswer('Synthetic answer');
+    expect(controller.getState().stage).toBe('error');
+    expect(controller.getState().status).not.toContain('private provider diagnostic');
+    expect(controller.getState().microphoneActive).toBe(false);
+    expect(mockRecognitionAdapter.cleanup).toHaveBeenCalled();
+    expect(mockVADAdapter.cleanup).toHaveBeenCalled();
+    await controller.submitAnswer('Retry');
+    expect(source.request).toHaveBeenCalledTimes(2);
+    expect(controller.getState().messages).toHaveLength(2);
+    controller.cleanup();
+  });
+
+  it.each([null, {}, '', '   ', 'x'.repeat(4001)])('rejects malformed initial question %# before playback', async (value) => {
+    const source = { request: vi.fn<TurnSource['request']>().mockResolvedValue(value) };
+    const controller = new ConversationController({ turnSource: source });
+    await controller.startSession();
+    expect(controller.getState().stage).toBe('error');
+    expect(controller.getState().messages).toHaveLength(0);
+    expect(ttsModule.synthesizeKokoro).not.toHaveBeenCalled();
+    controller.cleanup();
+  });
+
+  it('times out a hung turn source, aborts it and ignores late resolution', async () => {
+    const pending = deferred<unknown>();
+    const source = { request: vi.fn<TurnSource['request']>().mockReturnValue(pending.promise) };
+    const controller = new ConversationController({ turnSource: source });
+    const start = controller.startSession();
+    await vi.waitFor(() => expect(source.request).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(30_000);
+    await start;
+    expect(source.request.mock.calls[0]![1].aborted).toBe(true);
+    expect(controller.getState().stage).toBe('error');
+    pending.resolve('Too late');
+    await Promise.resolve();
+    expect(controller.getState().messages).toHaveLength(0);
+    controller.cleanup();
+  });
+
+  it('unmount cleanup aborts a pending initial turn, suppresses callbacks and forbids restart', async () => {
+    const pending = deferred<unknown>();
+    const source = { request: vi.fn<TurnSource['request']>().mockReturnValue(pending.promise) };
+    const onStateChange = vi.fn();
+    const controller = new ConversationController({ turnSource: source, onStateChange });
+    const start = controller.startSession();
+    await vi.waitFor(() => expect(source.request).toHaveBeenCalledTimes(1));
+    onStateChange.mockClear();
+    controller.cleanup();
+    expect(source.request.mock.calls[0]![1].aborted).toBe(true);
+    expect(mockVADAdapter.cleanup).toHaveBeenCalled();
+    expect(mockRecognitionAdapter.cleanup).toHaveBeenCalled();
+    pending.reject(new Error('Late rejected request'));
+    await start;
+    await controller.startSession();
+    expect(onStateChange).not.toHaveBeenCalled();
+    expect(source.request).toHaveBeenCalledTimes(1);
+    expect(controller.getState().stage).toBe('stopped');
   });
 });
