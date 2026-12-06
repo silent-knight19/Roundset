@@ -317,4 +317,43 @@ describe('candidate interview flow using strict synthetic responses', () => {
     expect(fetcher).toHaveBeenCalledTimes(3);
     await expect(source.request({ kind: 'initial', sessionId: 2 }, new AbortController().signal)).rejects.toMatchObject({ kind: 'rejected' });
   });
+
+  it('allows an explicit same-owner resume after a pending generation enters RECOVERING', async () => {
+    const { client, fetcher } = fixture();
+    const recovering: CandidateInterviewSnapshot = { ...finalized, status: 'RECOVERING', version: 4, publicSequence: 3 };
+    const resumed: CandidateInterviewSnapshot = { ...next, version: 5, publicSequence: 4 };
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(receipt(finalized, 'ANSWER_FINALIZED')))
+      .mockResolvedValueOnce(response({ interview: finalized, operationId: 'pending-op', generationStatus: 'PENDING', pollAfter: 1 }, 202))
+      .mockResolvedValueOnce(response({ interview: recovering, generationStatus: 'RECOVERING' }))
+      .mockResolvedValueOnce(response(receipt(resumed, 'ACTIVE')));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    await screen.findByText(active.currentQuestion!.text);
+    fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'Synthetic response' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    const advance = await screen.findByRole('button', { name: 'Next question' });
+    await waitFor(() => expect(advance.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(advance);
+    const resume = await screen.findByRole('button', { name: 'Resume interview' }, { timeout: 3000 });
+    await waitFor(() => expect(resume.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(resume);
+    await screen.findByText(resumed.currentQuestion!.text);
+    expect(fetcher.mock.calls[4]?.[0]).toBe('/api/v1/interviews/synthetic/resume');
+    expect(screen.queryByText(/An operation or question is unconfirmed/i)).toBeNull();
+  });
+
+  it('stops evaluation waiting without generating a new operation on refresh', async () => {
+    const { client, fetcher } = fixture();
+    let resolve!: (value: Response) => void;
+    fetcher.mockResolvedValueOnce(response(completed)).mockResolvedValueOnce(response({ status: 'PENDING', overallScore: null }))
+      .mockReturnValueOnce(new Promise(r => { resolve = r; }))
+      .mockResolvedValueOnce(response(completed)).mockResolvedValueOnce(response({ status: 'AVAILABLE', overallScore: 6.5 }));
+    render(<MemoryRouter><InterviewResult client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Request evaluation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop waiting' }));
+    expect(fetcher.mock.calls[2]?.[1]?.signal?.aborted).toBe(true);
+    await act(async () => resolve(response({ ...receipt(completed, 'AVAILABLE'), result: { status: 'AVAILABLE', overallScore: 9 } })));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh result' }));
+    await screen.findByText('6.5', { exact: false });
+    expect(fetcher.mock.calls.filter(call => call[1]?.method === 'POST')).toHaveLength(1);
+  });
 });

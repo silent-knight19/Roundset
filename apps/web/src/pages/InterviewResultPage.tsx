@@ -41,6 +41,14 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
       if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
     }
   };
+  function stopWaiting() {
+    const controller = operation.current;
+    if (!controller) return;
+    operation.current = null;
+    controller.abort();
+    setBusy(false); setUncertain(true);
+    setError('Stopped waiting locally. Refresh the server result before any further evaluation request.');
+  }
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div className="mx-auto max-w-3xl space-y-5">
     <header><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 className="mt-3 text-3xl font-bold tracking-tight">Interview result</h1><p className="mt-2 text-sm text-slate-600">Free plan · Aggregate evaluation only</p></header>
@@ -59,7 +67,7 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
       </>}
       {error && <Notice error>{error}</Notice>}
       {uncertain && <Notice>Evaluation outcome is unconfirmed. Refresh the existing result rather than submitting another evaluation.</Notice>}
-      {busy && <Notice>Waiting for evaluation…</Notice>}
+      {busy && <Notice>Waiting for evaluation… <button type="button" className="font-semibold underline" onClick={stopWaiting}>Stop waiting</button></Notice>}
       <div className="flex flex-wrap gap-3"><button className={secondary} disabled={busy} onClick={() => { setUpdated(null); setRevision(value => value + 1); }}>Refresh result</button><Link className={secondary} to="/dashboard">Return to dashboard</Link></div>
     </section>
   </div>;

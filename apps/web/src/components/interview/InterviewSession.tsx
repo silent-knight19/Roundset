@@ -181,11 +181,18 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
         return;
       }
       if (kind === 'preflight' && (!processingApproved || uncertain || current.status !== 'PREFLIGHT')) return;
-      if (kind === 'resume' && (uncertain || current.status !== 'RECOVERING')) return;
+      if (kind === 'resume' && (current.status !== 'RECOVERING' ||
+        (uncertain && uncertainAction.current !== 'generation' && uncertainAction.current !== 'finalize'))) return;
       if (kind === 'abort' && (!['PREFLIGHT', 'READY'].includes(current.status) || uncertainAction.current === 'abort')) return;
       if (kind === 'complete' && (!['ACTIVE', 'RECOVERING'].includes(current.status) || uncertainAction.current === 'complete')) return;
       const reply = await client[kind](id, input).run(signal);
       observe(reply.interview, signal);
+      if (kind === 'resume' && reply.interview.currentQuestion &&
+        (uncertainAction.current === 'generation' ||
+         (uncertainAction.current === 'finalize' && pendingFinalize.current &&
+          reply.interview.currentQuestion.questionId !== pendingFinalize.current.questionId))) {
+        clearUncertainty(); setClosedTurn(null);
+      }
       if ((kind === 'abort' || kind === 'complete') && !isTerminalInterviewStatus(reply.interview.status)) throw new InterviewClientError('uncertain');
     }, kind === 'start' ? 'generation' : kind);
   }
@@ -218,7 +225,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
           </> : <div className="space-y-4"><p className="text-sm text-slate-600">{snapshot.status === 'PREFLIGHT' ? 'Verify readiness before starting. No question or timer is committed yet.' : snapshot.status === 'READY' ? 'Ready for the first committed question. The server starts the timer and consumes the credit.' : snapshot.status === 'RECOVERING' ? 'The server requires recovery before continuing.' : closedTurn ? 'Your answer is finalized. Request the next question when ready.' : 'No playable question is currently committed. Check server state.'}</p>
             {snapshot.status === 'PREFLIGHT' && <button className={primary} disabled={busy || uncertain || !processingApproved} onClick={() => transition('preflight')}>Verify preflight</button>}
             {snapshot.status === 'READY' && <button className={primary} disabled={busy || uncertain || !processingApproved} onClick={() => transition('start')}>Start interview</button>}
-            {snapshot.status === 'RECOVERING' && <button className={primary} disabled={busy || uncertain || expired} onClick={() => transition('resume')}>Resume interview</button>}
+            {snapshot.status === 'RECOVERING' && <button className={primary} disabled={busy || expired || (uncertain && uncertainAction.current !== 'generation' && uncertainAction.current !== 'finalize')} onClick={() => transition('resume')}>Resume interview</button>}
             {snapshot.status === 'ACTIVE' && closedTurn && <button className={primary} disabled={busy || uncertain || expired || !processingApproved || closedTurn.sequence !== snapshot.publicSequence} onClick={advance}>Next question</button>}
             {retryEligible && <button className={primary} disabled={busy || expired || !processingApproved} onClick={() => {
               const generation = pendingGeneration.current;

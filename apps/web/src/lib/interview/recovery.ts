@@ -1,4 +1,4 @@
-import type { CandidateInterviewSnapshot, FreeInterviewResultData, GetInterviewNextResponse } from '@roundset/contracts';
+import { isTerminalInterviewStatus, type CandidateInterviewSnapshot, type FreeInterviewResultData, type GetInterviewNextResponse } from '@roundset/contracts';
 import { InterviewClientError, type InterviewClient } from './interviewClient';
 
 export function remainingMs(snapshot: CandidateInterviewSnapshot, observedAt: number, now: number): number | null {
@@ -9,6 +9,7 @@ export function newerSnapshot(previous: CandidateInterviewSnapshot | null, incom
   if (!previous) return true;
   if (incoming.interviewId !== previous.interviewId || incoming.version < previous.version ||
       incoming.publicSequence < previous.publicSequence || Date.parse(incoming.serverNow) < Date.parse(previous.serverNow)) return false;
+  if (isTerminalInterviewStatus(previous.status) && incoming.status !== previous.status) return false;
   // The approved free policy does not permit browser or server pause extensions.
   if (previous.startedAt !== null && (incoming.startedAt !== previous.startedAt ||
       incoming.effectiveDeadlineAt !== previous.effectiveDeadlineAt)) return false;
