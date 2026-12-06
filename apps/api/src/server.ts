@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import { fileURLToPath } from 'node:url';
 import type { Logger } from 'pino';
 import { createApp } from './app.js';
+import { EntitlementService } from './modules/entitlements/service.js';
 import { loadEnv, isIsolatedMockAuthConfig, type AppConfig } from './config/env.js';
 import { createLogger } from './core/logging.js';
 import { MongoManager } from './integrations/mongodb.js';
@@ -114,6 +115,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     } catch (err) { passwordAuth?.dispose(); throw err; }
   }
 
+  const stepUp = passwordAuth?.createStepUp(googleAuth?.verifier);
+  const entitlements = passwordAuth ? new EntitlementService(mongoose.connection) : undefined;
+
   // 4. Create Express application
   const app = createApp({
     env: config,
@@ -122,7 +126,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     sessionService,
     passwordAuth,
     googleAuth,
-    stepUp: passwordAuth ? { service: passwordAuth.createStepUp(googleAuth?.verifier), assertReady: passwordAuth.assertReady } : undefined,
+    stepUp: passwordAuth && stepUp ? { service: stepUp, assertReady: passwordAuth.assertReady } : undefined,
+    entitlements: passwordAuth && stepUp && entitlements ? {
+      assertReady: passwordAuth.assertReady,
+      authenticate: stepUp.authenticate.bind(stepUp),
+      lookup: entitlements.lookup.bind(entitlements),
+    } : undefined,
     phone: passwordAuth ? { service: passwordAuth.createPhone(), assertReady: passwordAuth.assertReady } : undefined,
   });
 
