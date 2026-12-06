@@ -21,6 +21,8 @@ export class InterviewClientError extends Error {
       code === 'QUOTA_EXHAUSTED' ? 'Your monthly interview credit is exhausted.' :
       code === 'ACTIVE_INTERVIEW_EXISTS' ? 'An interview already exists. Recover it before starting another.' :
       code === 'AI_PRIVACY_INELIGIBLE' ? 'Required processing permission is unavailable.' :
+      code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'This interview is unavailable to your current session.' :
+      code === 'AUTH_RATE_LIMITED' || code === 'AI_RATE_LIMITED' ? 'The service is temporarily rate limited. Check server state before trying again.' :
       code === 'INTERVIEW_EXPIRED' || code === 'RESERVATION_EXPIRED' ? 'This interview or reservation has expired.' :
       kind === 'auth' || kind === 'stale' ? 'Your session changed. Sign in again to continue.' :
       kind === 'invalid_input' ? 'Check the interview configuration or answer.' :
@@ -53,7 +55,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
   const uuid = options.uuid ?? (() => crypto.randomUUID());
   // Bind this client to its original authenticated boundary, including before a retry.
   const fence = auth.captureFence();
-  const current = () => fence !== null && auth.isFenceCurrent(fence);
+  const current = () => fence !== null && auth.isFenceCurrent(fence) && auth.getAccessToken() !== null;
   function assertCurrent() {
     if (!current()) throw new InterviewClientError('stale');
   }
@@ -86,6 +88,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
           body: mutation?.body, signal: controller.signal,
         });
         assertCurrent();
+        if (controller.signal.aborted) throw new InterviewClientError(mutation ? 'uncertain' : 'cancelled');
         const raw: unknown = await response.json();
         assertCurrent();
         return { status: response.status, raw };
@@ -125,7 +128,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       if (failure.success && reply.status >= 400 && reply.status <= 499) {
         const { code, details } = failure.data.error;
         if (reply.status === 401 && code === 'AUTH_REQUIRED') throw new InterviewClientError('auth', code);
-        if (reply.status === 403 && code === 'FORBIDDEN') throw new InterviewClientError('rejected', code);
+        if (reply.status === 403 && ['FORBIDDEN', 'AI_PRIVACY_INELIGIBLE'].includes(code)) throw new InterviewClientError('rejected', code);
         if (mutation && ['REQUEST_IN_PROGRESS', 'RECONCILIATION_PENDING', 'REPLAY_CONFLICT', 'INTERVIEW_STATE_CONFLICT'].includes(code)) {
           throw new InterviewClientError('uncertain', code, details);
         }

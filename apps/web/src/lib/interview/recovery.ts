@@ -6,9 +6,20 @@ export function remainingMs(snapshot: CandidateInterviewSnapshot, observedAt: nu
   return Math.max(0, Date.parse(snapshot.effectiveDeadlineAt) - Date.parse(snapshot.serverNow) - Math.max(0, now - observedAt));
 }
 export function newerSnapshot(previous: CandidateInterviewSnapshot | null, incoming: CandidateInterviewSnapshot): boolean {
-  return previous === null || (incoming.interviewId === previous.interviewId &&
-    incoming.version >= previous.version && incoming.publicSequence >= previous.publicSequence &&
-    Date.parse(incoming.serverNow) >= Date.parse(previous.serverNow));
+  if (!previous) return true;
+  if (incoming.interviewId !== previous.interviewId || incoming.version < previous.version ||
+      incoming.publicSequence < previous.publicSequence || Date.parse(incoming.serverNow) < Date.parse(previous.serverNow)) return false;
+  // The approved free policy does not permit browser or server pause extensions.
+  if (previous.startedAt !== null && (incoming.startedAt !== previous.startedAt ||
+      incoming.effectiveDeadlineAt !== previous.effectiveDeadlineAt)) return false;
+  if (incoming.version === previous.version) {
+    if (incoming.status !== previous.status || incoming.publicSequence !== previous.publicSequence) return false;
+    if (previous.currentQuestion && incoming.currentQuestion &&
+      (incoming.currentQuestion.questionId !== previous.currentQuestion.questionId ||
+       incoming.currentQuestion.turnId !== previous.currentQuestion.turnId ||
+       incoming.currentQuestion.text !== previous.currentQuestion.text)) return false;
+  }
+  return true;
 }
 export function waitForPoll(seconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {

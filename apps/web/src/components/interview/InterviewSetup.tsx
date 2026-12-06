@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { InterviewConfigSchema, InterviewRoleSchema, InterviewRoleTracks, InterviewTrackTopics, InterviewDifficultySchema, INTERVIEW_MVP_POLICY, type InterviewConfig } from '@roundset/contracts';
-import { InterviewClientError, type InterviewClient } from '../../lib/interview/interviewClient';
+import { InterviewConfigSchema, InterviewRoleSchema, InterviewRoleTracks, InterviewTrackTopics, InterviewDifficultySchema, INTERVIEW_MVP_POLICY, type InterviewConfig, type CreateInterviewResponse } from '@roundset/contracts';
+import { InterviewClientError, type InterviewClient, type InterviewOperation } from '../../lib/interview/interviewClient';
 import { Notice, field, panel, primary, secondary, readable, recoverable, safeMessage, useCandidateLoad } from './CandidateUi';
 
 export const initialConfig: InterviewConfig = {
@@ -22,9 +22,11 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [uncertain, setUncertain] = useState(false);
+  const [uncertainRevision, setUncertainRevision] = useState(0);
+  const pendingCreate = useRef<InterviewOperation<CreateInterviewResponse['data']> | null>(null);
   const [recoveryId, setRecoveryId] = useState<string | null>(null);
   const operation = useRef<AbortController | null>(null);
-  useEffect(() => () => { operation.current?.abort(); operation.current = null; }, []);
+  useEffect(() => () => { operation.current?.abort(); operation.current = null; pendingCreate.current = null; }, []);
   const load = useCallback(async (signal: AbortSignal) => {
     const [entitlement, history] = await Promise.all([client.entitlements(signal), client.list({ limit: 10 }, signal)]);
     return { entitlement, history };
@@ -35,19 +37,31 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
   const approved = processingApproved && config.mode === 'TEXT';
   const allowed = approved && !busy && !uncertain && !activeId && readiness.kind === 'ready' &&
     readiness.data.entitlement.available > 0 && InterviewConfigSchema.safeParse(config).success;
-  const submit = async () => {
-    if (!allowed || operation.current || !client.isCurrent()) return;
+  const canRetry = approved && uncertain && revision > uncertainRevision && !busy && !activeId &&
+    readiness.kind === 'ready' && readiness.data.entitlement.available > 0 && pendingCreate.current !== null;
+  const submit = async (retry = false) => {
+    if (!(retry ? canRetry : allowed) || operation.current || !client.isCurrent()) return;
     const controller = new AbortController();
     operation.current = controller;
     setBusy(true); setError(null);
     try {
-      const result = await client.create(config).run(controller.signal);
-      if (!controller.signal.aborted && client.isCurrent()) navigate('/interview/' + result.interview.interviewId);
+      const op = retry ? pendingCreate.current : client.create(config);
+      if (!op) return;
+      pendingCreate.current = op;
+      const result = await op.run(controller.signal);
+      if (!controller.signal.aborted && client.isCurrent()) {
+        pendingCreate.current = null;
+        navigate('/interview/' + result.interview.interviewId);
+      }
     } catch (failure) {
       if (controller.signal.aborted || !client.isCurrent()) return;
       setError(safeMessage(failure));
       if (failure instanceof InterviewClientError) {
-        if (failure.kind === 'uncertain') setUncertain(true);
+        if (failure.kind === 'uncertain' || retry) {
+          setUncertain(true); setUncertainRevision(revision);
+        } else {
+          pendingCreate.current = null;
+        }
         if (failure.details && 'activeInterviewId' in failure.details) setRecoveryId(failure.details.activeInterviewId);
       }
     } finally {
@@ -59,20 +73,21 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
       <form className={panel + ' space-y-5'} onSubmit={event => { event.preventDefault(); void submit(); }}>
         <h2 className="text-lg font-semibold">Configure your interview</h2>
-        <fieldset disabled={busy} className="grid gap-4 sm:grid-cols-2">
+        <fieldset disabled={busy || uncertain} className="grid gap-4 sm:grid-cols-2">
           <legend className="sr-only">Interview catalog</legend>
           <label className="space-y-1.5 text-sm font-medium">Role<select className={field} value={config.role} onChange={event => { const parsed = InterviewRoleSchema.safeParse(event.target.value); if (parsed.success) setConfig(previous => changeRole(previous, parsed.data)); }}>{InterviewRoleSchema.options.map(role => <option key={role} value={role}>{readable(role)}</option>)}</select></label>
           <label className="space-y-1.5 text-sm font-medium">Track<select className={field} value={config.track} onChange={event => { const track = InterviewRoleTracks[config.role].find(value => value === event.target.value); if (track) setConfig(previous => changeTrack(previous, track)); }}>{InterviewRoleTracks[config.role].map(track => <option key={track} value={track}>{readable(track)}</option>)}</select></label>
           <label className="space-y-1.5 text-sm font-medium">Topic<select className={field} value={config.topic} onChange={event => { const topic = InterviewTrackTopics[config.track].find(value => value === event.target.value); if (topic) setConfig(previous => ({ ...previous, topic })); }}>{InterviewTrackTopics[config.track].map(topic => <option key={topic} value={topic}>{readable(topic)}</option>)}</select></label>
           <label className="space-y-1.5 text-sm font-medium">Difficulty<select className={field} value={config.difficulty} onChange={event => { const parsed = InterviewDifficultySchema.safeParse(event.target.value); if (parsed.success) setConfig(previous => ({ ...previous, difficulty: parsed.data })); }}>{InterviewDifficultySchema.options.map(difficulty => <option key={difficulty} value={difficulty}>{readable(difficulty)}</option>)}</select></label>
         </fieldset>
-        <fieldset disabled={busy} className="space-y-2"><legend className="mb-2 text-sm font-semibold">Answer mode</legend>
+        <fieldset disabled={busy || uncertain} className="space-y-2"><legend className="mb-2 text-sm font-semibold">Answer mode</legend>
           <div className="grid gap-3 sm:grid-cols-2">{(['TEXT', 'VOICE'] as const).map(mode => <label key={mode} className="flex items-start gap-3 rounded-lg border border-slate-200 p-4"><input type="radio" name="answer-mode" checked={config.mode === mode} onChange={() => setConfig(previous => ({ ...previous, mode }))} className="mt-1" /><span><span className="block text-sm font-semibold">{readable(mode)}</span><span className="text-xs text-slate-600">{mode === 'TEXT' ? 'Type and explicitly submit answers.' : 'Voice integration is not enabled.'}</span></span></label>)}</div>
         </fieldset>
         {error && <Notice error>{error}</Notice>}
-        {uncertain && <Notice error>Creation outcome is unconfirmed. Open your dashboard to locate the server-owned session before any new attempt.</Notice>}
+        {uncertain && <Notice error>Creation outcome is unconfirmed. Refresh readiness to locate any server-owned reservation. If no reservation is visible and a credit remains, only the identical reservation request can be retried.</Notice>}
         {activeId && <Notice>Recoverable interview found. <Link className="font-semibold underline" to={'/interview/' + activeId}>Open interview</Link>.</Notice>}
         <button className={primary} disabled={!allowed} type="submit">{busy ? 'Reserving interview…' : 'Continue to preflight'}</button>
+        {uncertain && <button className={secondary} disabled={!canRetry} type="button" onClick={() => void submit(true)}>Retry identical reservation</button>}
       </form>
       <aside className="space-y-4">
         <section className={panel + ' space-y-3'}><h2 className="font-semibold">Session readiness</h2><p className="text-3xl font-bold tabular-nums">15 <span className="text-base font-medium text-slate-500">minutes</span></p><p className="text-sm text-slate-600">The clock starts only when the server commits the first question.</p>

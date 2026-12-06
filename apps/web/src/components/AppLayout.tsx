@@ -62,7 +62,7 @@ export function AppLayout() {
                 <span>Roundset</span>
               </Link>
               <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                Phase 1 Scaffold
+                Candidate workspace
               </span>
             </div>
 
@@ -294,7 +294,7 @@ export function AppLayout() {
             <span className="font-semibold text-slate-700">Roundset</span> · AI Technical Interviewer (Persona: Ellis)
           </div>
           <div>
-            Phase 1 Foundation · Strict Type Contracts · Express &amp; Vite Architecture
+            Contract-backed candidate workspace · Service availability may vary
           </div>
         </div>
       </footer>

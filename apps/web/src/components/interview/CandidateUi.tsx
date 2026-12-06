@@ -14,17 +14,19 @@ export function Notice({ children, error = false }: { children: ReactNode; error
 }
 export type LoadState<T> = { kind: 'loading' } | { kind: 'ready'; data: T } | { kind: 'error'; message: string };
 export function useCandidateLoad<T>(client: InterviewClient, load: (signal: AbortSignal) => Promise<T>, revision: number): LoadState<T> {
-  const [state, setState] = useState<LoadState<T>>({ kind: 'loading' });
+  const [loaded, setLoaded] = useState<{ client: InterviewClient; load: typeof load; revision: number; state: LoadState<T> } | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    setState({ kind: 'loading' });
-    void load(controller.signal).then(data => {
-      if (!controller.signal.aborted && client.isCurrent()) setState({ kind: 'ready', data });
+    void Promise.resolve().then(() => {
+      if (controller.signal.aborted) throw new InterviewClientError('cancelled');
+      return load(controller.signal);
+    }).then(data => {
+      if (!controller.signal.aborted && client.isCurrent()) setLoaded({ client, load, revision, state: { kind: 'ready', data } });
     }, error => {
-      if (!controller.signal.aborted && client.isCurrent()) setState({ kind: 'error', message: safeMessage(error) });
+      if (!controller.signal.aborted && client.isCurrent()) setLoaded({ client, load, revision, state: { kind: 'error', message: safeMessage(error) } });
     });
     return () => controller.abort();
   }, [client, load, revision]);
   if (!client.isCurrent()) return { kind: 'error', message: 'Session changed. Sign in again.' };
-  return state;
+  return loaded?.client === client && loaded.load === load && loaded.revision === revision ? loaded.state : { kind: 'loading' };
 }

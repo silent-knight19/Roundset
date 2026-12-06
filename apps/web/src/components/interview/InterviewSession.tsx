@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { INTERVIEW_MVP_POLICY, isTerminalInterviewStatus, type CandidateInterviewSnapshot, type StartInterviewResponse, type StartInterviewPendingResponse, type AdvanceInterviewTurnResponse, type AdvanceInterviewTurnPendingResponse } from '@roundset/contracts';
+import { INTERVIEW_MVP_POLICY, isTerminalInterviewStatus, type CandidateInterviewSnapshot, type StartInterviewResponse, type StartInterviewPendingResponse, type AdvanceInterviewTurnResponse, type AdvanceInterviewTurnPendingResponse, type FinalizeInterviewTurnResponse } from '@roundset/contracts';
 import { InterviewClientError, type InterviewClient, type InterviewOperation } from '../../lib/interview/interviewClient';
 import { newerSnapshot, pollNext, remainingMs } from '../../lib/interview/recovery';
 import { Notice, field, panel, primary, secondary, readable, safeMessage } from './CandidateUi';
 
 type Generation = StartInterviewResponse['data'] | StartInterviewPendingResponse['data'] | AdvanceInterviewTurnResponse['data'] | AdvanceInterviewTurnPendingResponse['data'];
 type ClosedTurn = { id: string; sequence: number };
+type Action = 'read' | 'generation' | 'finalize' | 'preflight' | 'resume' | 'reconcile' | 'complete' | 'abort';
+type FinalizeAttempt = { operation: InterviewOperation<FinalizeInterviewTurnResponse['data']>; questionId: string; turnId: string; sequence: number };
 export function InterviewSession({ client, id, processingApproved }: { client: InterviewClient; id: string; processingApproved: boolean }) {
   const [snapshot, setSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
   const authoritative = useRef<CandidateInterviewSnapshot | null>(null);
@@ -19,6 +21,9 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
   const [retryEligible, setRetryEligible] = useState(false);
   const [closedTurn, setClosedTurn] = useState<ClosedTurn | null>(null);
   const pendingGeneration = useRef<InterviewOperation<Generation> | null>(null);
+  const pendingFinalize = useRef<FinalizeAttempt | null>(null);
+  const uncertainAction = useRef<Action | null>(null);
+  const activeAction = useRef<Action>('read');
   const activeOperation = useRef<AbortController | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const clock = snapshot ? remainingMs(snapshot, observedAt, now) : null;
@@ -26,6 +31,14 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
   const question = snapshot?.currentQuestion;
   const terminal = snapshot ? isTerminalInterviewStatus(snapshot.status) : false;
 
+  function markUncertain(kind: Action) {
+    if (kind !== 'read' && (kind !== 'reconcile' || uncertainAction.current === null)) uncertainAction.current = kind;
+    setUncertain(true); setRetryEligible(false);
+  }
+  function clearUncertainty() {
+    uncertainAction.current = null; setUncertain(false); setRetryEligible(false);
+    pendingGeneration.current = null; pendingFinalize.current = null;
+  }
   function publish(incoming: CandidateInterviewSnapshot) {
     if (!client.isCurrent() || incoming.interviewId !== id || !newerSnapshot(authoritative.current, incoming)) throw new InterviewClientError('stale');
     if (authoritative.current?.currentQuestion?.questionId !== incoming.currentQuestion?.questionId) setDraft('');
@@ -33,7 +46,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
     const sample = performance.now();
     setObservedAt(sample); setNow(sample); setSnapshot(incoming);
     if (isTerminalInterviewStatus(incoming.status)) {
-      setUncertain(false); setClosedTurn(null); setRetryEligible(false); pendingGeneration.current = null;
+      clearUncertainty(); setClosedTurn(null);
     }
   }
 
@@ -47,7 +60,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
     }).finally(() => {
       if (activeOperation.current === controller) { activeOperation.current = null; if (!controller.signal.aborted) setBusy(false); }
     });
-    return () => { controller.abort(); activeOperation.current?.abort(); activeOperation.current = null; pendingGeneration.current = null; };
+    return () => { controller.abort(); activeOperation.current?.abort(); activeOperation.current = null; pendingGeneration.current = null; pendingFinalize.current = null; };
     // Each owner and interview ID mounts a new component; publish uses refs scoped to that mount.
   }, [client, id]);
 
@@ -57,65 +70,89 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
   }, []);
   useEffect(() => { heading.current?.focus(); }, [question?.questionId]);
 
-  async function execute(action: (signal: AbortSignal) => Promise<void>) {
+  async function execute(action: (signal: AbortSignal) => Promise<void>, kind: Action = 'read') {
     if (activeOperation.current || !client.isCurrent()) return;
     const controller = new AbortController();
+    activeAction.current = kind;
     activeOperation.current = controller;
     setBusy(true); setError(null);
     try { await action(controller.signal); }
     catch (failure) {
       if (!controller.signal.aborted && client.isCurrent()) {
         setError(safeMessage(failure));
-        if (failure instanceof InterviewClientError && (failure.kind === 'uncertain' || failure.kind === 'stale')) setUncertain(true);
+        if (kind !== 'read' && (!(failure instanceof InterviewClientError) || failure.kind === 'uncertain' || failure.kind === 'stale')) markUncertain(kind);
       }
     } finally {
       if (activeOperation.current === controller) { activeOperation.current = null; if (!controller.signal.aborted) setBusy(false); }
     }
   }
+  function stopWaiting() {
+    const current = activeOperation.current;
+    if (!current) return;
+    activeOperation.current = null;
+    const kind = activeAction.current;
+    current.abort();
+    if (kind !== 'read' && kind !== 'reconcile') markUncertain(kind);
+    setBusy(false);
+    setError('Stopped waiting locally. This does not cancel or reverse a server operation. Refresh or reconcile the server state.');
+  }
   function observe(incoming: CandidateInterviewSnapshot, signal: AbortSignal) {
     if (signal.aborted) throw new InterviewClientError('cancelled');
     publish(incoming);
   }
-  async function runGeneration(operation: InterviewOperation<Generation>, signal: AbortSignal) {
+  function definitive(failure: unknown) {
+    return failure instanceof InterviewClientError && ['invalid_input', 'auth', 'rejected'].includes(failure.kind);
+  }
+  async function runGeneration(operation: InterviewOperation<Generation>, signal: AbortSignal, retry = false) {
     pendingGeneration.current = operation;
-    setRetryEligible(false);
     // Until a committed response is observed, no new answer or generation can be submitted.
-    setUncertain(true);
-    const response = await operation.run(signal);
+    markUncertain('generation');
+    let response: Generation;
+    try { response = await operation.run(signal); }
+    catch (failure) { if (!retry && !signal.aborted && definitive(failure)) clearUncertainty(); throw failure; }
     observe(response.interview, signal);
     if ('generationStatus' in response) {
       const next = await pollNext(client, id, response.pollAfter, signal, value => observe(value, signal));
       if (next?.generationStatus === 'COMMITTED' || next?.generationStatus === 'TERMINAL') {
-        setUncertain(false); setClosedTurn(null); pendingGeneration.current = null;
+        clearUncertainty(); setClosedTurn(null);
       }
     } else {
-      setUncertain(false); setClosedTurn(null); pendingGeneration.current = null;
+      clearUncertainty(); setClosedTurn(null);
     }
+  }
+  async function runFinalize(attempt: FinalizeAttempt, signal: AbortSignal, retry = false) {
+    pendingFinalize.current = attempt;
+    markUncertain('finalize');
+    let reply: FinalizeInterviewTurnResponse['data'];
+    try { reply = await attempt.operation.run(signal); }
+    catch (failure) { if (!retry && !signal.aborted && definitive(failure)) clearUncertainty(); throw failure; }
+    observe(reply.interview, signal);
+    if (reply.interview.status === 'ACTIVE' && reply.interview.currentQuestion === null &&
+        reply.interview.publicSequence === attempt.sequence + 1) {
+      setClosedTurn({ id: attempt.turnId, sequence: reply.interview.publicSequence });
+    } else if (!isTerminalInterviewStatus(reply.interview.status) &&
+      !(reply.interview.currentQuestion && reply.interview.currentQuestion.questionId !== attempt.questionId)) {
+      throw new InterviewClientError('uncertain');
+    }
+    setDraft(''); clearUncertainty();
   }
   function finalize() {
     const current = authoritative.current;
-    if (!current || !current.currentQuestion || !processingApproved || uncertain || expired || current.status !== 'ACTIVE' ||
+    if (!current || !current.currentQuestion || !processingApproved || uncertain || remainingMs(current, observedAt, performance.now()) === 0 || current.status !== 'ACTIVE' ||
       !draft.trim() || draft.length > INTERVIEW_MVP_POLICY.maxAnswerCharacters) return;
     const { questionId, turnId } = current.currentQuestion;
     const text = draft;
     void execute(async signal => {
       // This immutable operation captures exactly the answer visible at explicit finalization.
       const op = client.finalize(id, turnId, { questionId, answerText: text, revision: 0, expectedSequence: current.publicSequence });
-      setUncertain(true);
-      const reply = await op.run(signal);
-      observe(reply.interview, signal);
-      if (reply.interview.status === 'ACTIVE' && reply.interview.currentQuestion === null &&
-        reply.interview.publicSequence === current.publicSequence + 1) {
-        setClosedTurn({ id: turnId, sequence: reply.interview.publicSequence });
-      }
-      setDraft(''); setUncertain(false);
-    });
+      await runFinalize({ operation: op, questionId, turnId, sequence: current.publicSequence }, signal);
+    }, 'finalize');
   }
   function advance() {
     const current = authoritative.current;
-    if (!current || current.status !== 'ACTIVE' || current.currentQuestion || !closedTurn || uncertain || expired ||
+    if (!current || current.status !== 'ACTIVE' || current.currentQuestion || !closedTurn || uncertain || remainingMs(current, observedAt, performance.now()) === 0 ||
       !processingApproved || closedTurn.sequence !== current.publicSequence) return;
-    void execute(signal => runGeneration(client.advance(id, closedTurn.id, { expectedSequence: closedTurn.sequence }), signal));
+    void execute(signal => runGeneration(client.advance(id, closedTurn.id, { expectedSequence: closedTurn.sequence }), signal), 'generation');
   }
   function transition(kind: 'preflight' | 'start' | 'resume' | 'reconcile' | 'complete' | 'abort') {
     const current = authoritative.current;
@@ -129,18 +166,28 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
       if (kind === 'reconcile') {
         const reply = await client.reconcile(id, input).run(signal);
         observe(reply.interview, signal);
-        // Reconciliation can authorize a retry of the existing generation handle,
-        // but cannot identify a lost finalized turn absent an authoritative receipt.
-        setRetryEligible(reply.reconciliationAction === 'RETRY_ELIGIBLE' && pendingGeneration.current !== null);
+        const question = reply.interview.currentQuestion;
+        if (question && (uncertainAction.current === 'generation' ||
+          (uncertainAction.current === 'finalize' && pendingFinalize.current && question.questionId !== pendingFinalize.current.questionId))) {
+          clearUncertainty(); setClosedTurn(null); return;
+        }
+        if (uncertainAction.current === 'preflight' && reply.interview.status === 'READY') clearUncertainty();
+        if (uncertainAction.current === 'resume' && question && reply.interview.status === 'ACTIVE') clearUncertainty();
+        // The server's retry classification permits only an identical in-memory operation.
+        // A lost turn identity after reload cannot be reconstructed from this snapshot.
+        setRetryEligible(reply.reconciliationAction === 'RETRY_ELIGIBLE' &&
+          ((uncertainAction.current === 'generation' && pendingGeneration.current !== null) ||
+           (uncertainAction.current === 'finalize' && pendingFinalize.current !== null)));
         return;
       }
       if (kind === 'preflight' && (!processingApproved || uncertain || current.status !== 'PREFLIGHT')) return;
       if (kind === 'resume' && (uncertain || current.status !== 'RECOVERING')) return;
-      if (kind === 'abort' && !['PREFLIGHT', 'READY'].includes(current.status)) return;
-      if (kind === 'complete' && !['ACTIVE', 'RECOVERING'].includes(current.status)) return;
+      if (kind === 'abort' && (!['PREFLIGHT', 'READY'].includes(current.status) || uncertainAction.current === 'abort')) return;
+      if (kind === 'complete' && (!['ACTIVE', 'RECOVERING'].includes(current.status) || uncertainAction.current === 'complete')) return;
       const reply = await client[kind](id, input).run(signal);
       observe(reply.interview, signal);
-    });
+      if ((kind === 'abort' || kind === 'complete') && !isTerminalInterviewStatus(reply.interview.status)) throw new InterviewClientError('uncertain');
+    }, kind === 'start' ? 'generation' : kind);
   }
   const refresh = () => void execute(async signal => { observe(await client.snapshot(id, signal), signal); });
   const minutes = clock === null ? null : Math.floor(Math.ceil(clock / 1000) / 60);
@@ -157,7 +204,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
     {uncertain && <Notice error>An operation or question is unconfirmed. Reconcile server state before attempting generation again. Your browser cannot decide whether a mutation committed.</Notice>}
     {expired && !terminal && <Notice error>The displayed deadline has elapsed. Answering is disabled; reconcile with the server to determine the final outcome.</Notice>}
     {!processingApproved && !terminal && <Notice error>Approved interview processing policy is unavailable. New private-data processing is disabled. Existing interview state can be recovered or closed.</Notice>}
-    {busy && <Notice>Checking server state or waiting for a committed response…</Notice>}
+    {busy && <Notice>Checking server state or waiting for a committed response… <button type="button" className="font-semibold underline" onClick={stopWaiting}>Stop waiting</button></Notice>}
     {!snapshot && !busy && <button className={secondary} onClick={refresh}>Retry server check</button>}
     {snapshot && <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_280px]">
       <section className={panel + ' space-y-5'} aria-labelledby="session-heading">
@@ -173,13 +220,18 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
             {snapshot.status === 'READY' && <button className={primary} disabled={busy || uncertain || !processingApproved} onClick={() => transition('start')}>Start interview</button>}
             {snapshot.status === 'RECOVERING' && <button className={primary} disabled={busy || uncertain || expired} onClick={() => transition('resume')}>Resume interview</button>}
             {snapshot.status === 'ACTIVE' && closedTurn && <button className={primary} disabled={busy || uncertain || expired || !processingApproved || closedTurn.sequence !== snapshot.publicSequence} onClick={advance}>Next question</button>}
-            {retryEligible && <button className={primary} disabled={busy || expired || !processingApproved} onClick={() => { const op = pendingGeneration.current; if (op) void execute(signal => runGeneration(op, signal)); }}>Retry reconciled generation</button>}
+            {retryEligible && <button className={primary} disabled={busy || expired || !processingApproved} onClick={() => {
+              const generation = pendingGeneration.current;
+              const answer = pendingFinalize.current;
+              if (uncertainAction.current === 'generation' && generation) void execute(signal => runGeneration(generation, signal, true), 'generation');
+              else if (uncertainAction.current === 'finalize' && answer) void execute(signal => runFinalize(answer, signal, true), 'finalize');
+            }}>Retry identical reconciled operation</button>}
           </div>}
       </section>
       <aside className={panel + ' h-fit space-y-3'}><h2 className="font-semibold">Session controls</h2><p className="text-xs text-slate-600">The timer is an estimate based on the server clock. Only the server decides expiry, credits and completion.</p><button className={secondary + ' w-full'} disabled={busy} onClick={refresh}>Refresh server state</button>
         {!terminal && <button className={secondary + ' w-full'} disabled={busy} onClick={() => transition('reconcile')}>Reconcile session</button>}
-        {['PREFLIGHT', 'READY'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy} onClick={() => transition('abort')}>Cancel reservation</button>}
-        {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy} onClick={() => transition('complete')}>End interview</button>}
+        {['PREFLIGHT', 'READY'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'abort'} onClick={() => transition('abort')}>Cancel reservation</button>}
+        {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'complete'} onClick={() => transition('complete')}>End interview</button>}
         <p className="text-xs text-slate-500">Microphone and audio are not enabled in this build. Typed answers are the supported frontend boundary.</p>
       </aside>
     </div>}
