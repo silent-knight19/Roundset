@@ -43,6 +43,8 @@ export interface AuthState {
 
 export interface AuthContextValue extends AuthState {
   getAccessToken: () => string | null;
+  identityChangesAvailable: () => boolean;
+  mutateIdentity: <T>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
   captureFence: () => SessionFence | null;
   isFenceCurrent: (fence: SessionFence) => boolean;
   authenticateGoogle: (fence: SessionFence, input: GoogleExchangeRequest, signal?: AbortSignal) => Promise<IdentityMutationResult<void>>;
@@ -134,11 +136,11 @@ export function AuthProvider({
       },
     });
 
+    setState(prev => ({ ...prev, crossTabSupported: coordinator.crossTabSupported }));
     return () => {
       mountedRef.current = false;
-      if (!externalCoordinator) {
-        coordinator.dispose();
-      }
+      accessTokenRef.current = null;
+      coordinator.dispose();
     };
   }, [clearInMemorySession, externalCoordinator]);
 
@@ -269,6 +271,8 @@ export function AuthProvider({
 
       if (result.kind === 'logged_out' || result.kind === 'already_logged_out') {
         clearInMemorySession('unauthenticated', null, null);
+      } else if (result.kind === 'uncertain') {
+        clearInMemorySession('relogin_required', 'uncertain_refresh', result.error);
       } else if (result.kind === 'mismatch') {
         // Backend rejected logout due to Bearer/cookie session mismatch (403);
         // server did not revoke session or clear cookies. Report honestly.
@@ -295,8 +299,8 @@ export function AuthProvider({
       const coordinator = coordinatorRef.current;
       const currentToken = accessTokenRef.current;
 
-      if (!coordinator || !currentToken) {
-        clearInMemorySession('unauthenticated', null, null);
+      if (!coordinator || !currentToken || !state.user || !state.session) {
+        clearInMemorySession('relogin_required', 'forbidden', 'Global sign-out was not confirmed. Sign in again.');
         return {
           kind: 'unauthenticated',
           status: 401,
@@ -307,10 +311,13 @@ export function AuthProvider({
       const result = await coordinator.logoutAll({
         ...options,
         accessToken: currentToken,
+        expected: { userId: state.user.id, sessionId: state.session.id },
       });
 
-      if (result.kind === 'logged_out_all' || result.kind === 'unauthenticated') {
+      if (result.kind === 'logged_out_all') {
         clearInMemorySession('unauthenticated', null, null);
+      } else if (result.kind === 'uncertain' || result.kind === 'unauthenticated') {
+        clearInMemorySession('relogin_required', 'uncertain_refresh', result.error);
       } else if (result.kind === 'error' && mountedRef.current) {
         setState((prev) => ({
           ...prev,
@@ -320,11 +327,14 @@ export function AuthProvider({
 
       return result;
     },
-    [clearInMemorySession],
+    [clearInMemorySession, state.user, state.session],
   );
 
   const getAccessToken = useCallback(() =>
     coordinatorRef.current?.hasCurrentBoundary() ? accessTokenRef.current : null, []);
+  const identityChangesAvailable = useCallback(() => coordinatorRef.current?.identityChangesAvailable() === true, []);
+  const mutateIdentity = useCallback(<T,>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) =>
+    coordinatorRef.current?.identityMutation(fence, request, signal) ?? Promise.resolve({ kind: 'aborted' } as const), []);
   const captureFence = useCallback(() => coordinatorRef.current?.captureFence() ?? null, []);
   const isFenceCurrent = useCallback((fence: SessionFence) =>
     coordinatorRef.current?.isFenceCurrent(fence) === true, []);
@@ -373,12 +383,12 @@ export function AuthProvider({
   const value = useMemo<AuthContextValue>(
     () => ({
       ...state,
-      getAccessToken, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
+      getAccessToken, identityChangesAvailable, mutateIdentity, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
       refresh,
       logout,
       logoutAll,
     }),
-    [state, getAccessToken, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
+    [state, getAccessToken, identityChangesAvailable, mutateIdentity, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

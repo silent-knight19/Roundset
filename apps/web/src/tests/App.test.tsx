@@ -189,7 +189,7 @@ describe('App and Navigation Tests', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Candidate Dashboard/i })).toBeTruthy();
     });
-    expect(screen.getByText(/Not Yet Implemented \(Phase 2 & 3\)/i)).toBeTruthy();
+    expect(screen.getByText(/Authentication foundation — dashboard features pending/i)).toBeTruthy();
   });
 
   it('navigates to pricing placeholder with inactive status', () => {

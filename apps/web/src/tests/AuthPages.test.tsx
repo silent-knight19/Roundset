@@ -7,6 +7,7 @@ import { routes } from '../app/router';
 
 describe('Auth Pages and Flows (P2-FE-01)', () => {
   const originalFetch = globalThis.fetch;
+  const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
 
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -17,6 +18,8 @@ describe('Auth Pages and Flows (P2-FE-01)', () => {
   afterEach(() => {
     cleanup();
     globalThis.fetch = originalFetch;
+    if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
+    else Reflect.deleteProperty(navigator, 'locks');
     localStorage.clear();
     sessionStorage.clear();
   });
@@ -102,8 +105,9 @@ describe('Auth Pages and Flows (P2-FE-01)', () => {
 
   describe('Client-Side Validation and Error Handling', () => {
     it('validates required email and password on login submit', () => {
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: vi.fn() } });
       const router = createMemoryRouter(routes, { initialEntries: ['/login'] });
-      render(<App router={router} />);
+      render(<App router={router} skipAuthBootstrap />);
 
       const submitBtn = screen.getByRole('button', { name: /Sign In/i });
       fireEvent.click(submitBtn);
@@ -364,9 +368,12 @@ describe('Auth Pages and Flows (P2-FE-01)', () => {
   });
 
   describe('No Fake Authentication or Token Persistence', () => {
-    it('submitting valid login form displays honest unavailable state and does not store tokens', async () => {
+    it('unsupported browser blocks valid login form and does not store tokens', async () => {
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+      const fetch = vi.fn();
+      globalThis.fetch = fetch;
       const router = createMemoryRouter(routes, { initialEntries: ['/login'] });
-      render(<App router={router} />);
+      render(<App router={router} skipAuthBootstrap />);
 
       fireEvent.change(screen.getByLabelText(/Email address/i), {
         target: { value: 'candidate@example.com' },
@@ -374,12 +381,11 @@ describe('Auth Pages and Flows (P2-FE-01)', () => {
       fireEvent.change(screen.getByLabelText(/Password/i), {
         target: { value: 'ValidPassword123!' },
       });
-      fireEvent.click(screen.getByRole('button', { name: /Sign In/i }));
-
-      expect(
-        screen.getByRole('heading', { name: /Authentication Service Unavailable/i }),
-      ).toBeTruthy();
-      expect(screen.getByText(/No user account was signed in/i)).toBeTruthy();
+      const button = screen.getByRole('button', { name: /Sign In/i });
+      expect(button.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(button);
+      expect(screen.getByText(/cannot coordinate secure sign-in/i)).toBeTruthy();
+      expect(fetch).not.toHaveBeenCalled();
 
       // Crucial requirement: No storage pollution
       expect(localStorage.length).toBe(0);

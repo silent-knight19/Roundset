@@ -13,7 +13,7 @@ export function AppLayout() {
     setSigningOut(true);
     try {
       const res = await logout();
-      if (res.kind === 'mismatch' || res.kind === 'error') {
+      if (res.kind === 'mismatch' || res.kind === 'error' || res.kind === 'uncertain') {
         setActionError(res.error);
       }
     } finally {
@@ -27,7 +27,7 @@ export function AppLayout() {
     setSigningOut(true);
     try {
       const res = await logoutAll();
-      if (res.kind === 'error') {
+      if (res.kind === 'error' || res.kind === 'uncertain' || res.kind === 'unauthenticated') {
         setActionError(res.error);
       }
     } finally {

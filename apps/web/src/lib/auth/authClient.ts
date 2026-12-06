@@ -53,6 +53,7 @@ export type RefreshSessionResult =
   | { kind: 'aborted' };
 
 export type LogoutResult =
+  | { kind: 'uncertain'; error: string }
   | { kind: 'logged_out' }
   | { kind: 'already_logged_out'; status: number; error: string }
   | { kind: 'mismatch'; status: number; code?: string; error: string }
@@ -60,6 +61,7 @@ export type LogoutResult =
   | { kind: 'aborted' };
 
 export type LogoutAllResult =
+  | { kind: 'uncertain'; error: string }
   | { kind: 'logged_out_all' }
   | { kind: 'unauthenticated'; status: number; code?: string; error: string }
   | { kind: 'error'; status?: number; error: string }
@@ -172,6 +174,19 @@ async function fetchAuthWithDeadline(
   }
 }
 
+const definitiveCodes: Readonly<Record<number, readonly AuthErrorCode[]>> = {
+  400: ['CONSENT_REQUIRED', 'INVALID_INPUT', 'OTP_INVALID'],
+  401: ['AUTH_REQUIRED', 'INVALID_CREDENTIALS', 'SESSION_REPLAY_DETECTED'],
+  403: ['EMAIL_UNVERIFIED', 'ACCOUNT_SUSPENDED', 'REAUTH_REQUIRED', 'FORBIDDEN', 'REGISTRATION_RESTRICTED'],
+  409: ['IDENTITY_LINK_REQUIRED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
+  429: ['OTP_RATE_LIMITED', 'AUTH_RATE_LIMITED'],
+};
+
+function definitiveRejection(status: number, json: unknown): AuthErrorCode | undefined {
+  const parsed = AuthErrorCodeSchema.safeParse(parseApiError(json).code);
+  return parsed.success && definitiveCodes[status]?.includes(parsed.data) ? parsed.data : undefined;
+}
+
 function parseApiError(json: unknown): { code?: string; message?: string } {
   const parsed = ApiErrorResponseSchema.safeParse(json);
   if (!parsed.success) {
@@ -249,9 +264,20 @@ export async function getAuthMeta(
  * Must be called inside the refresh lock so the latest CSRF cookie is read.
  */
 export async function refreshSession(
-  options?: AuthRequestOptions,
+  options?: AuthRequestOptions & { expectedSessionId?: string },
 ): Promise<RefreshSessionResult> {
   const csrfToken = readCsrfCookie();
+  // Recovery for an explicitly requested global sign-out must not rotate
+  // a different session. The readable c1 cookie carries its session binding.
+  // This is only a preflight constraint; the backend verifies its MAC and
+  // agreement with the HttpOnly refresh cookie.
+  if (options?.expectedSessionId !== undefined) {
+    const parts = csrfToken?.split('.');
+    if (!parts || parts.length !== 5 || parts[0] !== 'c1' ||
+        parts.some(part => !part) || parts[2] !== options.expectedSessionId) {
+      return { kind: 'relogin_required', status: 403, error: 'The original session could not be verified for sign-out.' };
+    }
+  }
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
@@ -265,7 +291,7 @@ export async function refreshSession(
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({}), redirect: 'error', cache: 'no-store',
     },
     options,
   );
@@ -323,7 +349,7 @@ export async function refreshSession(
 
   const apiErr = parseApiError(result.json);
 
-  if (status === 401) {
+  if (status === 401 && (apiErr.code === 'AUTH_REQUIRED' || apiErr.code === 'SESSION_REPLAY_DETECTED')) {
     if (apiErr.code === 'SESSION_REPLAY_DETECTED') {
       return {
         kind: 'replay_detected',
@@ -339,7 +365,7 @@ export async function refreshSession(
     };
   }
 
-  if (status === 403) {
+  if (status === 403 && apiErr.code === 'FORBIDDEN') {
     return {
       kind: 'relogin_required',
       status,
@@ -348,11 +374,7 @@ export async function refreshSession(
     };
   }
 
-  return {
-    kind: 'unavailable',
-    status,
-    error: apiErr.message ?? `Refresh endpoint returned HTTP ${status}`,
-  };
+  return { kind: 'uncertain', reason: 'malformed', error: 'Refresh outcome could not be established. Sign in again.' };
 }
 
 /**
@@ -379,18 +401,18 @@ export async function logoutSession(
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({}), redirect: 'error', cache: 'no-store',
     },
     options,
   );
 
   if (result.kind === 'aborted') {
-    return { kind: 'aborted' };
+    return result.afterDispatch ? { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' } : { kind: 'aborted' };
   }
   if (result.kind === 'timeout' || result.kind === 'offline') {
     return {
-      kind: 'error',
-      error: result.error ?? 'Failed to reach logout endpoint',
+      kind: 'uncertain',
+      error: 'Sign-out outcome is unknown. Sign in again.',
     };
   }
 
@@ -400,8 +422,9 @@ export async function logoutSession(
   }
 
   const apiErr = parseApiError(result.json);
+  const definitive = definitiveRejection(status, result.json);
 
-  if (status === 403) {
+  if (status === 403 && definitive === 'FORBIDDEN') {
     return {
       kind: 'mismatch',
       status,
@@ -410,7 +433,7 @@ export async function logoutSession(
     };
   }
 
-  if (status === 401 || status === 404) {
+  if (status === 401 && definitive === 'AUTH_REQUIRED') {
     return {
       kind: 'already_logged_out',
       status,
@@ -418,6 +441,7 @@ export async function logoutSession(
     };
   }
 
+  if (definitive !== 'INVALID_INPUT' && definitive !== 'AUTH_RATE_LIMITED') return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
   return {
     kind: 'error',
     status,
@@ -442,18 +466,18 @@ export async function logoutAllSessions(
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({}), redirect: 'error', cache: 'no-store',
     },
     options,
   );
 
   if (result.kind === 'aborted') {
-    return { kind: 'aborted' };
+    return result.afterDispatch ? { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' } : { kind: 'aborted' };
   }
   if (result.kind === 'timeout' || result.kind === 'offline') {
     return {
-      kind: 'error',
-      error: result.error ?? 'Failed to reach logout-all endpoint',
+      kind: 'uncertain',
+      error: 'Sign-out outcome is unknown. Sign in again.',
     };
   }
 
@@ -463,8 +487,9 @@ export async function logoutAllSessions(
   }
 
   const apiErr = parseApiError(result.json);
+  const definitive = definitiveRejection(status, result.json);
 
-  if (status === 401 || status === 403) {
+  if ((status === 401 && definitive === 'AUTH_REQUIRED') || (status === 403 && definitive === 'FORBIDDEN')) {
     return {
       kind: 'unauthenticated',
       status,
@@ -473,6 +498,7 @@ export async function logoutAllSessions(
     };
   }
 
+  if (definitive !== 'INVALID_INPUT' && definitive !== 'AUTH_RATE_LIMITED') return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
   return {
     kind: 'error',
     status,
@@ -520,8 +546,19 @@ async function identityMutation<I, O>(
   if (status >= 500) return { kind: 'uncertain', reason: 'server_error' };
   if (status !== expectedStatus) {
     if (status < 400 || status >= 500) return { kind: 'uncertain', reason: 'invalid_response' };
-    const known = AuthErrorCodeSchema.safeParse(parseApiError(response.json).code);
-    return { kind: 'rejected', status, ...(known.success ? { code: known.data } : {}),
+    const code = definitiveRejection(status, response.json);
+    const common: readonly AuthErrorCode[] = ['INVALID_INPUT', 'AUTH_REQUIRED', 'FORBIDDEN', 'AUTH_RATE_LIMITED'];
+    const specific: Readonly<Record<string, readonly AuthErrorCode[]>> = {
+      '/login': ['INVALID_CREDENTIALS', 'ACCOUNT_SUSPENDED', 'EMAIL_UNVERIFIED'],
+      '/google/exchange': ['CONSENT_REQUIRED', 'REGISTRATION_RESTRICTED', 'IDENTITY_LINK_REQUIRED', 'ACCOUNT_SUSPENDED'],
+      '/reauth': ['REAUTH_REQUIRED', 'INVALID_CREDENTIALS'],
+      '/identities/link-google': ['REAUTH_REQUIRED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
+      '/identities/link-password/start': ['REAUTH_REQUIRED', 'OTP_RATE_LIMITED', 'STATE_CONFLICT'],
+      '/identities/link-password': ['REAUTH_REQUIRED', 'OTP_INVALID', 'OTP_RATE_LIMITED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
+    };
+    const allowed = path.endsWith('/unlink') ? ['REAUTH_REQUIRED', 'STATE_CONFLICT'] : specific[path] ?? [];
+    if (!code || (!common.includes(code) && !allowed.includes(code))) return { kind: 'uncertain', reason: 'invalid_response' };
+    return { kind: 'rejected', status, code,
       ...(status === 429 && response.retryAfterSeconds !== undefined ? { retryAfterSeconds: response.retryAfterSeconds } : {}) };
   }
   if (!responseSchema) return { kind: 'success', data: undefined as O };

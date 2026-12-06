@@ -111,6 +111,14 @@ describe('Auth Client & CSRF Cookie Helpers (P2-FE-02)', () => {
       }
     });
 
+    it('does not clear refresh uncertainty for an unknown HTTP 401 response', async () => {
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        status: 401,
+        json: async () => ({ error: { code: 'UNKNOWN', message: 'unknown', requestId: VALID_REQUEST_ID } }),
+      } as unknown as Response);
+      expect((await refreshSession()).kind).toBe('uncertain');
+    });
+
     it('returns unauthenticated on 401 AUTH_REQUIRED', async () => {
       globalThis.fetch = vi.fn().mockResolvedValue({
         status: 401,
