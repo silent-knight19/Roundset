@@ -109,7 +109,18 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       const selected = specs.find(item => item.status === reply.status);
       if (selected) {
         const parsed = selected.schema.safeParse(reply.raw);
-        if (parsed.success) return parsed.data.data;
+        if (parsed.success) {
+          const data = parsed.data.data;
+          const expectedId = path.startsWith('/interviews/') ? path.split('/')[2] : undefined;
+          if (expectedId && typeof data === 'object' && data !== null) {
+            const projection = 'interview' in data ? data.interview : data;
+            if (typeof projection === 'object' && projection !== null &&
+                'interviewId' in projection && projection.interviewId !== expectedId) {
+              throw new InterviewClientError(mutation ? 'uncertain' : 'unavailable');
+            }
+          }
+          return data;
+        }
       }
       if (failure.success && reply.status >= 400 && reply.status <= 499) {
         const { code, details } = failure.data.error;
@@ -160,6 +171,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
   type Advance = c.AdvanceInterviewTurnResponse['data'] | c.AdvanceInterviewTurnPendingResponse['data'];
   type Evaluate = c.EvaluateInterviewResponse['data'] | c.EvaluateInterviewPendingResponse['data'];
   return {
+    isCurrent: current,
     entitlements: (signal?: AbortSignal) => get('/entitlements/me', c.GetEntitlementsMeResponseSchema, signal),
     list: (input: Partial<c.ListInterviewsQuery> = {}, signal?: AbortSignal) => {
       const query = validated(c.ListInterviewsQuerySchema, input);
