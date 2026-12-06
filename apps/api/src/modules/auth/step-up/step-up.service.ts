@@ -16,6 +16,7 @@ import type { SessionKeyring } from '../session/keyring.js';
 import { verifyAccessToken } from '../session/jwt.js';
 import type { AccessTokenPayload } from '../session/types.js';
 import { runAuthTransaction } from '../transaction.js';
+import { fenceAuthorizedMutation } from '../authorizationFence.js';
 import type { PasswordService } from '../password/password.service.js';
 import { PasswordHashPolicyError } from '../password/types.js';
 import type { FirebaseGoogleVerifier, VerifiedGoogleProof } from '../google/firebase-verifier.js';
@@ -110,27 +111,18 @@ export class StepUpService {
 
   private async fence(claims: AccessTokenPayload, state: Awaited<ReturnType<StepUpService['authority']>>,
     session: ClientSession, identityChange = false, revoke = false) {
-    const now = new Date();
-    if (claims.exp <= Math.floor(now.getTime() / 1000)) throw new UnauthorizedError();
-    const u = state.user;
-    // Actual write even if another action used the same millisecond.
-    const userWrite = await this.users.updateOne({
-      _id: u._id, accountStatus: 'ACTIVE', identityVersion: u.identityVersion, sessionEpoch: u.sessionEpoch,
-      emailNormalized: state.email, emailVerifiedAt: { $type: 'date' },
-    }, {
-      $set: { updatedAt: new Date(Math.max(now.getTime(), (u.updatedAt?.getTime() ?? 0) + 1)) },
-      ...(identityChange ? { $inc: { identityVersion: 1, ...(revoke ? { sessionEpoch: 1 } : {}) } } : {}),
-    }, { session, timestamps: false }).exec();
-    if (userWrite.modifiedCount !== 1) throw conflict();
-    // Fence single-session logout, refresh replay and device revoke. Do not
-    // extend idle/absolute expiry or change refresh generation/digest.
-    const sessionNow = new Date();
-    if (claims.exp <= Math.floor(sessionNow.getTime() / 1000)) throw new UnauthorizedError();
-    const sessionWrite = await this.sessions.updateOne({
-      sessionId: claims.sid, userId: u._id, status: 'ACTIVE', epochAtIssue: claims.epoch,
-      idleExpiresAt: { $gt: sessionNow }, absoluteExpiresAt: { $gt: sessionNow },
-    }, { $set: { lastUsedAt: new Date(Math.max(sessionNow.getTime(), state.active.lastUsedAt.getTime() + 1)) } }, { session }).exec();
-    if (sessionWrite.modifiedCount !== 1) throw new UnauthorizedError();
+    await fenceAuthorizedMutation(this.options.connection, claims, session, null, {
+      identityVersion: state.user.identityVersion, email: state.email,
+    });
+    // Stronger action-specific mutation stays owned by StepUpService.
+    if (identityChange) {
+      const changed = await this.users.updateOne({
+        _id: state.user._id, accountStatus: 'ACTIVE', identityVersion: state.user.identityVersion,
+        sessionEpoch: claims.epoch, emailNormalized: state.email, emailVerifiedAt: { $type: 'date' },
+      }, { $inc: { identityVersion: 1, ...(revoke ? { sessionEpoch: 1 } : {}) } },
+      { session, timestamps: false }).exec();
+      if (changed.modifiedCount !== 1) throw conflict();
+    }
   }
 
   private digest(raw: string): string {
