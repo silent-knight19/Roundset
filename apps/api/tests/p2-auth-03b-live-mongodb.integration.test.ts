@@ -740,7 +740,7 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
 
-  it('deletion consumes exact proof, retains ownership on cleanup failure and purges only after provider confirmation', async () => {
+  it('deletion consumes exact proof, retains ownership without a provider and purges only after synthetic confirmation', async () => {
     const f = await fixture(), other = await fixture();
     try {
       const ticket = await f.issue('DELETE_ACCOUNT');
@@ -769,17 +769,17 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       });
       const calls: string[] = [];
       const cleanup = { revokeRefreshTokens: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('revoke'); },
-        deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); throw new Error('synthetic provider failure'); } };
+        deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); } };
       // A surviving replay marker must never be purged before its audit exists.
       await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect(await getSessionModel(conn).exists({ sessionId: markerId })).toBeTruthy();
       await new SessionService(f.local, keyring, conn).reconcileReplayAuditForSession(markerId, crypto.randomUUID());
-      await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
-      expect(calls).toEqual(['revoke', 'delete']);
+      await expect(purgePendingAccount(conn, String(f.user._id))).rejects.toMatchObject({ statusCode: 503 });
+      expect(calls).toEqual([]);
       expect((await getUserModel(conn).findById(f.user._id))?.emailNormalized).toBe(f.proof.email);
       expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(2);
-      await purgePendingAccount(conn, String(f.user._id), { ...cleanup, deleteUser: async () => { calls.push('confirmed'); } });
+      await purgePendingAccount(conn, String(f.user._id), cleanup);
       const deleted = await getUserModel(conn).findById(f.user._id).orFail();
       expect(deleted.accountStatus).toBe('DELETED');
       expect(deleted.emailNormalized).toBeUndefined();
@@ -791,8 +791,193 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(1);
       expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
       await purgePendingAccount(conn, String(f.user._id), cleanup);
-      expect(calls).toEqual(['revoke', 'delete', 'revoke', 'confirmed']);
+      expect(calls).toEqual(['revoke', 'delete']);
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  async function pendingFixture() {
+    const f = await fixture();
+    try {
+      const ticket = await f.issue('DELETE_ACCOUNT');
+      const res = await request(f.app).post('/api/v1/me/account/delete')
+        .set('Authorization', 'Bearer ' + f.first.token).set('Origin', origin)
+        .send({ reauthTicket: ticket, confirmation: 'DELETE MY ACCOUNT' });
+      expect(res.status).toBe(202);
+      return f;
+    } catch (error) { f.runtime.dispose(); throw error; }
+  }
+
+  function deferredCleanup() {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  }
+
+  async function expectQuarantined(f: Awaited<ReturnType<typeof fixture>>, connection: Connection = conn) {
+    const current = await getUserModel(connection).findById(f.user._id).orFail();
+    expect(current.accountStatus).toBe('PENDING_DELETION');
+    expect(current.emailNormalized).toBe(f.proof.email);
+    expect(await getAuthIdentityModel(connection).exists({ userId: f.user._id, provider: 'FIREBASE_GOOGLE', subject: f.proof.uid })).toBeTruthy();
+    expect(await getSecurityAuditEventModel(connection).exists({ eventId: 'firebase-cleanup-confirmed-v1:' + String(f.user._id) })).toBeNull();
+    expect(await getSecurityAuditEventModel(connection).countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(0);
+  }
+
+  it.each([
+    ['revoke', 'success'], ['revoke', 'failure'], ['delete', 'success'], ['delete', 'failure'],
+  ] as const)('R1: %s timeout then late %s preserves ownership and blocks concurrent/restarted cleanup', async (step, outcome) => {
+    const f = await pendingFixture();
+    const entered = deferredCleanup(), operation = deferredCleanup();
+    const delayed = () => { entered.resolve(); return operation.promise; };
+    const cleanup = {
+      revokeRefreshTokens: vi.fn(step === 'revoke' ? delayed : async () => {}),
+      deleteUser: vi.fn(step === 'delete' ? delayed : async () => {}),
+    };
+    const replacement = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    let restarted: Connection | undefined;
+    try {
+      const attempt = purgePendingAccount(conn, String(f.user._id), cleanup);
+      // Attach rejection handler immediately to avoid an unhandled timeout.
+      const failure = expect(attempt).rejects.toMatchObject({ statusCode: 503 });
+      await entered.promise;
+      await expect(purgePendingAccount(conn, String(f.user._id), replacement)).rejects.toMatchObject({ statusCode: 503 });
+      await failure;
+      await expectQuarantined(f);
+      const exchangeBefore = new GoogleExchangeService({ connection: conn, config: f.local, keyring, verifier: f.verifier,
+        rateLimits: new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(conn), hmacSecret: f.local.AUTH_CHALLENGE_HMAC_KEY! }) });
+      await expect(exchangeBefore.exchange({ firebaseIdToken: 'synthetic.header.signature', consentVersion: f.local.POLICY_CONSENT_VERSION },
+        '127.0.0.1', crypto.randomUUID(), false)).rejects.toMatchObject({ statusCode: 401 });
+      if (outcome === 'success') operation.resolve();
+      else operation.reject(new Error('late synthetic rejection'));
+      await operation.promise.catch(() => undefined);
+      // New connection represents a fresh operator without process-local state.
+      restarted = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
+      await expect(purgePendingAccount(restarted, String(f.user._id), replacement)).rejects.toMatchObject({ statusCode: 503 });
+      await expectQuarantined(f, restarted);
+      expect(cleanup.revokeRefreshTokens).toHaveBeenCalledTimes(1);
+      expect(cleanup.deleteUser).toHaveBeenCalledTimes(step === 'delete' ? 1 : 0);
+      expect(replacement.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(replacement.deleteUser).not.toHaveBeenCalled();
+      const audit = getSecurityAuditEventModel(restarted);
+      expect(await audit.countDocuments({ eventId: 'firebase-cleanup-intent-v1:' + String(f.user._id) })).toBe(1);
+      expect(await audit.countDocuments({ eventId: 'firebase-cleanup-unconfirmed-v1:' + String(f.user._id) })).toBe(1);
+      // A valid proof for the still-reserved UID cannot reprovision the principal.
+      const exchange = new GoogleExchangeService({ connection: restarted, config: f.local, keyring, verifier: f.verifier,
+        rateLimits: new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(restarted), hmacSecret: f.local.AUTH_CHALLENGE_HMAC_KEY! }) });
+      await expect(exchange.exchange({ firebaseIdToken: 'synthetic.header.signature', consentVersion: f.local.POLICY_CONSENT_VERSION },
+        '127.0.0.1', crypto.randomUUID(), false)).rejects.toMatchObject({ statusCode: 401 });
+      expect(await getUserModel(restarted).countDocuments({ emailNormalized: f.proof.email })).toBe(1);
+    } finally { operation.resolve(); await restarted?.close(); f.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: persisted intent without confirmation (crash window) and legacy failure both deny another provider invocation', async () => {
+    const a = await pendingFixture(), b = await pendingFixture();
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    try {
+      const audit = getSecurityAuditEventModel(conn);
+      // Simulate process death after durable intent and before diagnostic write.
+      await audit.create({ eventId: 'firebase-cleanup-intent-v1:' + String(a.user._id), eventType: 'ACCOUNT_FIREBASE_CLEANUP',
+        actorId: 'OPERATOR', targetId: String(a.user._id), requestId: crypto.randomUUID(),
+        outcome: 'SUCCESS', reasonCode: 'SYNTHETIC_CLEANUP_INTENT', at: new Date() });
+      await audit.create({ eventId: crypto.randomUUID(), eventType: 'ACCOUNT_FIREBASE_CLEANUP',
+        actorId: 'OPERATOR', targetId: String(b.user._id), requestId: crypto.randomUUID(),
+        outcome: 'FAILURE', reasonCode: 'EXTERNAL_CLEANUP_UNCONFIRMED', at: new Date() });
+      for (const f of [a, b]) {
+        await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+        await expectQuarantined(f);
+      }
+      expect(cleanup.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(cleanup.deleteUser).not.toHaveBeenCalled();
+    } finally { a.runtime.dispose(); b.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: durable confirmation allows local-only retry after final transaction failure; no provider work repeats', async () => {
+    const f = await pendingFixture();
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    const audit = getSecurityAuditEventModel(conn);
+    try {
+      // This write is reached only in the final local purge transaction.
+      const fault = vi.spyOn(getSessionModel(conn), 'deleteMany').mockImplementationOnce(() => {
+        throw new Error('synthetic local purge failure');
+      });
+      try {
+        await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+      } finally { fault.mockRestore(); }
+      const pending = await getUserModel(conn).findById(f.user._id).orFail();
+      expect(pending.accountStatus).toBe('PENDING_DELETION');
+      expect(pending.emailNormalized).toBe(f.proof.email);
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(2);
+      expect(await audit.exists({ eventId: 'firebase-cleanup-confirmed-v1:' + String(f.user._id) })).toBeTruthy();
+      await purgePendingAccount(conn, String(f.user._id));
+      const deleted = await getUserModel(conn).findById(f.user._id).orFail();
+      expect(deleted.accountStatus).toBe('DELETED');
+      expect(deleted.emailNormalized).toBeUndefined();
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
+      expect(await audit.countDocuments({ eventType: 'ACCOUNT_PURGED', targetId: String(f.user._id) })).toBe(1);
+      expect(cleanup.revokeRefreshTokens).toHaveBeenCalledTimes(1);
+      expect(cleanup.deleteUser).toHaveBeenCalledTimes(1);
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: missing durable intent commit prevents any destructive submission', async () => {
+    const f = await pendingFixture();
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    try {
+      const fault = vi.spyOn(getSecurityAuditEventModel(conn), 'create').mockRejectedValueOnce(new Error('synthetic intent write failure'));
+      try {
+        await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+      } finally { fault.mockRestore(); }
+      await expectQuarantined(f);
+      expect(cleanup.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(cleanup.deleteUser).not.toHaveBeenCalled();
+      await purgePendingAccount(conn, String(f.user._id), cleanup);
+      expect((await getUserModel(conn).findById(f.user._id))?.accountStatus).toBe('DELETED');
+    } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: two operators racing for the first durable intent can submit provider work only once', async () => {
+    const f = await pendingFixture();
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    let other: Connection | undefined;
+    try {
+      other = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
+      const results = await Promise.allSettled([
+        purgePendingAccount(conn, String(f.user._id), cleanup),
+        purgePendingAccount(other, String(f.user._id), cleanup),
+      ]);
+      expect(results.some(result => result.status === 'fulfilled')).toBe(true);
+      expect(cleanup.revokeRefreshTokens).toHaveBeenCalledTimes(1);
+      expect(cleanup.deleteUser).toHaveBeenCalledTimes(1);
+      expect((await getUserModel(conn).findById(f.user._id))?.accountStatus).toBe('DELETED');
+      const audit = getSecurityAuditEventModel(conn);
+      expect(await audit.countDocuments({ eventId: 'firebase-cleanup-intent-v1:' + String(f.user._id) })).toBe(1);
+      expect(await audit.countDocuments({ eventId: 'firebase-cleanup-confirmed-v1:' + String(f.user._id) })).toBe(1);
+      expect(await audit.countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(1);
+    } finally { await other?.close(); f.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: linked cleanup is disabled outside tests and password-only purge still anonymizes without a provider', async () => {
+    const linked = await pendingFixture(), local = await fixture(['PASSWORD']);
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    try {
+      const ticket = await local.issue('DELETE_ACCOUNT');
+      expect((await request(local.app).post('/api/v1/me/account/delete')
+        .set('Authorization', 'Bearer ' + local.first.token).set('Origin', origin)
+        .send({ reauthTicket: ticket, confirmation: 'DELETE MY ACCOUNT' })).status).toBe(202);
+      vi.stubEnv('NODE_ENV', 'development');
+      try {
+        await expect(purgePendingAccount(conn, String(linked.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+        await purgePendingAccount(conn, String(local.user._id));
+      } finally { vi.unstubAllEnvs(); }
+      await expectQuarantined(linked);
+      expect(cleanup.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(cleanup.deleteUser).not.toHaveBeenCalled();
+      expect(await getSecurityAuditEventModel(conn).exists({ eventId: 'firebase-cleanup-intent-v1:' + String(linked.user._id) })).toBeNull();
+      const deleted = await getUserModel(conn).findById(local.user._id).orFail();
+      expect(deleted.accountStatus).toBe('DELETED');
+      expect(deleted.emailNormalized).toBeUndefined();
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: local.user._id })).toBe(0);
+    } finally { linked.runtime.dispose(); local.runtime.dispose(); }
   }, 30000);
 
   it('serializes initial operator bootstrap and revokes pre-elevation sessions', async () => {
