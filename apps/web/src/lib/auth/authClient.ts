@@ -264,9 +264,20 @@ export async function getAuthMeta(
  * Must be called inside the refresh lock so the latest CSRF cookie is read.
  */
 export async function refreshSession(
-  options?: AuthRequestOptions,
+  options?: AuthRequestOptions & { expectedSessionId?: string },
 ): Promise<RefreshSessionResult> {
   const csrfToken = readCsrfCookie();
+  // Recovery for an explicitly requested global sign-out must not rotate
+  // a different session. The readable c1 cookie carries its session binding.
+  // This is only a preflight constraint; the backend verifies its MAC and
+  // agreement with the HttpOnly refresh cookie.
+  if (options?.expectedSessionId !== undefined) {
+    const parts = csrfToken?.split('.');
+    if (!parts || parts.length !== 5 || parts[0] !== 'c1' ||
+        parts.some(part => !part) || parts[2] !== options.expectedSessionId) {
+      return { kind: 'relogin_required', status: 403, error: 'The original session could not be verified for sign-out.' };
+    }
+  }
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
@@ -280,7 +291,7 @@ export async function refreshSession(
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({}), redirect: 'error', cache: 'no-store',
     },
     options,
   );
@@ -338,7 +349,7 @@ export async function refreshSession(
 
   const apiErr = parseApiError(result.json);
 
-  if (status === 401) {
+  if (status === 401 && (apiErr.code === 'AUTH_REQUIRED' || apiErr.code === 'SESSION_REPLAY_DETECTED')) {
     if (apiErr.code === 'SESSION_REPLAY_DETECTED') {
       return {
         kind: 'replay_detected',
@@ -354,7 +365,7 @@ export async function refreshSession(
     };
   }
 
-  if (status === 403) {
+  if (status === 403 && apiErr.code === 'FORBIDDEN') {
     return {
       kind: 'relogin_required',
       status,
@@ -363,11 +374,7 @@ export async function refreshSession(
     };
   }
 
-  return {
-    kind: 'unavailable',
-    status,
-    error: apiErr.message ?? `Refresh endpoint returned HTTP ${status}`,
-  };
+  return { kind: 'uncertain', reason: 'malformed', error: 'Refresh outcome could not be established. Sign in again.' };
 }
 
 /**
@@ -417,7 +424,7 @@ export async function logoutSession(
   const apiErr = parseApiError(result.json);
   const definitive = definitiveRejection(status, result.json);
 
-  if (status === 403 && definitive) {
+  if (status === 403 && definitive === 'FORBIDDEN') {
     return {
       kind: 'mismatch',
       status,
@@ -434,7 +441,7 @@ export async function logoutSession(
     };
   }
 
-  if (!definitive) return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
+  if (definitive !== 'INVALID_INPUT' && definitive !== 'AUTH_RATE_LIMITED') return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
   return {
     kind: 'error',
     status,
@@ -482,7 +489,7 @@ export async function logoutAllSessions(
   const apiErr = parseApiError(result.json);
   const definitive = definitiveRejection(status, result.json);
 
-  if ((status === 401 || status === 403) && definitive) {
+  if ((status === 401 && definitive === 'AUTH_REQUIRED') || (status === 403 && definitive === 'FORBIDDEN')) {
     return {
       kind: 'unauthenticated',
       status,
@@ -491,7 +498,7 @@ export async function logoutAllSessions(
     };
   }
 
-  if (!definitive) return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
+  if (definitive !== 'INVALID_INPUT' && definitive !== 'AUTH_RATE_LIMITED') return { kind: 'uncertain', error: 'Sign-out outcome is unknown. Sign in again.' };
   return {
     kind: 'error',
     status,

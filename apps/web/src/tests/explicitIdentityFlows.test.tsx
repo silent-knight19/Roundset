@@ -10,6 +10,7 @@ import {
   SessionCoordinator, AUTH_SESSION_BOUNDARY_KEY, AUTH_SYNC_MARKER_KEY, AUTH_IDENTITY_PENDING_KEY,
 } from '../lib/auth/sessionCoordinator';
 import type { GoogleProof } from '../lib/auth/firebaseProof';
+import { DEV_CSRF_COOKIE_NAME } from '../lib/auth/cookies';
 
 const policyFixture = vi.hoisted(() => ({ text: 'Synthetic policy fixture for tests only' as string | null }));
 vi.mock('../lib/auth/consentPolicy', () => ({ approvedConsentText: () => policyFixture.text }));
@@ -362,6 +363,17 @@ describe('FE-03 identity-linking UI', () => {
 
 describe('R1 session security regressions', () => {
   const expected = { userId: user.id, sessionId: session.session.id };
+  beforeEach(() => { document.cookie = DEV_CSRF_COOKIE_NAME + '=c1.test.' + expected.sessionId + '.synthetic-nonce.synthetic-mac; Path=/'; });
+  afterEach(() => { document.cookie = DEV_CSRF_COOKIE_NAME + '=; Max-Age=0; Path=/'; });
+
+  it('refuses expired-token recovery before rotating a different cookie-bound session', async () => {
+    document.cookie = DEV_CSRF_COOKIE_NAME + '=c1.test.other-session.synthetic-nonce.synthetic-mac; Path=/';
+    const fetch = vi.fn().mockResolvedValueOnce(rejection(401, 'AUTH_REQUIRED'));
+    vi.stubGlobal('fetch', fetch);
+    expect((await coordinator().logoutAll({ accessToken: 'synthetic-expired', expected })).kind).toBe('uncertain');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await coordinator().refresh()).result.kind).toBe('uncertain');
+  });
 
   it('recovers global sign-out after a definitive expired-access response', async () => {
     const fetch = vi.fn()

@@ -220,7 +220,7 @@ export class SessionCoordinator {
   }
 
   private ensureChannel(): void {
-    if (!this.channel && isBroadcastChannelSupported()) {
+    if (!this.channel && !this.channelFailed && isBroadcastChannelSupported()) {
       try { this.channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL_NAME); }
       catch { this.channelFailed = true; return; }
       this.channel.onmessage = (event: MessageEvent<unknown>) => {
@@ -817,7 +817,7 @@ export class SessionCoordinator {
     if (result.kind === 'unauthenticated' && result.status === 401 && result.code === 'AUTH_REQUIRED' &&
         options.expected && !prior && !this.inMemoryUnresolvedState && fence && this.isFenceCurrent(fence) &&
         !options.signal?.aborted) {
-      const recovered = await refreshSession(options);
+      const recovered = await refreshSession({ ...options, expectedSessionId: options.expected.sessionId });
       if (recovered.kind === 'authenticated' && this.isFenceCurrent(fence) &&
           recovered.data.user.emailVerified && recovered.data.user.accountStatus === 'ACTIVE' &&
           recovered.data.user.id === options.expected.userId &&
