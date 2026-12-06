@@ -1,0 +1,181 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import type { CandidateInterviewSnapshot, InterviewConfig } from '@roundset/contracts';
+import { createInterviewClient } from '../lib/interview/interviewClient';
+import { InterviewSetup } from '../components/interview/InterviewSetup';
+import { InterviewSession } from '../components/interview/InterviewSession';
+import { InterviewResult } from '../pages/InterviewResultPage';
+import { CandidateDashboard } from '../pages/DashboardPage';
+import { newerSnapshot, remainingMs, waitForPoll } from '../lib/interview/recovery';
+import { createInterviewVoiceTurnSource } from '../lib/interview/voiceTurnSource';
+
+const serverNow = '2026-12-06T00:00:00.000Z';
+const meta = { requestId: 'synthetic-request' };
+const config: InterviewConfig = { role: 'frontend_engineer', track: 'react_ts', topic: 'testing', difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: 15 };
+const active: CandidateInterviewSnapshot = {
+  interviewId: 'synthetic', status: 'ACTIVE', version: 2, publicSequence: 1,
+  serverNow, startedAt: serverNow, effectiveDeadlineAt: '2026-12-06T00:15:00.000Z',
+  currentQuestion: { questionId: 'q1', turnId: 't1', text: 'Explain synthetic question one.', type: 'CONCEPTUAL' },
+};
+const finalized: CandidateInterviewSnapshot = { ...active, version: 3, publicSequence: 2, currentQuestion: null };
+const next: CandidateInterviewSnapshot = { ...active, version: 4, publicSequence: 3, currentQuestion: { questionId: 'q2', turnId: 't2', text: 'Explain synthetic question two.', type: 'CONCEPTUAL' } };
+const completed: CandidateInterviewSnapshot = { ...finalized, status: 'COMPLETED', version: 5, publicSequence: 4 };
+function response(data: unknown, status = 200) { return { status, json: async () => ({ data, meta }) } as Response; }
+function receipt(interview: CandidateInterviewSnapshot, outcome: string) { return { interview, operationReceipt: { operationId: 'synthetic-op', committedOutcome: outcome, committedAt: serverNow } }; }
+function credits(available: 0 | 1) { return { plan: 'FREE', periodKey: '2026-12', limit: 1, reserved: 0, consumed: 1 - available, available }; }
+function fixture() {
+  let generation = 0;
+  let seq = 0;
+  const fetcher = vi.fn<typeof fetch>();
+  const client = createInterviewClient({ captureFence: () => ({ generation, boundary: 'synthetic' }), isFenceCurrent: fence => fence.generation === generation, getAccessToken: () => 'synthetic-bearer', refresh: vi.fn().mockResolvedValue(undefined) }, {
+    fetcher, uuid: () => '00000000-0000-4000-8000-' + String(++seq).padStart(12, '0'),
+  });
+  return { client, fetcher, invalidate: () => { generation++; } };
+}
+const history = { items: [], nextCursor: null };
+afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+describe('candidate interview flow using strict synthetic responses', () => {
+  it('restricts catalog combinations and disables creation when credits are exhausted', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(credits(0))).mockResolvedValueOnce(response(history));
+    render(<MemoryRouter><InterviewSetup client={client} processingApproved /></MemoryRouter>);
+    await screen.findByText(/0 of 1 monthly credits available/i);
+    fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'frontend_engineer' } });
+    expect((screen.getByLabelText('Track') as HTMLSelectElement).value).toBe('react_ts');
+    expect((screen.getByLabelText('Track') as HTMLSelectElement).options).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /Continue to preflight/i }).hasAttribute('disabled')).toBe(true);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps missing privacy approval and voice activation fail closed', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(credits(1))).mockResolvedValueOnce(response(history));
+    render(<MemoryRouter><InterviewSetup client={client} processingApproved={false} /></MemoryRouter>);
+    await screen.findByText(/1 of 1 monthly credits available/i);
+    fireEvent.click(screen.getByRole('radio', { name: /Voice/i }));
+    expect(screen.getByText(/Microphone permission not requested/i)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Continue to preflight/i }).hasAttribute('disabled')).toBe(true);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders real validated credit and history projections, including aggregate score only', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(credits(0))).mockResolvedValueOnce(response({
+      items: [{ interviewId: completed.interviewId, status: completed.status, version: completed.version, publicSequence: completed.publicSequence, serverNow, startedAt: completed.startedAt, effectiveDeadlineAt: completed.effectiveDeadlineAt, config, createdAt: serverNow, overallScore: 8.2 }],
+      nextCursor: null,
+    }));
+    render(<MemoryRouter><CandidateDashboard client={client} /></MemoryRouter>);
+    expect(await screen.findByText('8.2 / 10')).toBeTruthy();
+    expect(screen.getByRole('link', { name: /View result/i }).getAttribute('href')).toBe('/interview/synthetic/result');
+    expect(screen.getByRole('button', { name: 'Next' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('finalizes once, then separately advances using the committed public sequence', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active));
+    let resolve!: (value: Response) => void;
+    fetcher.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    fetcher.mockResolvedValueOnce(response(receipt(next, 'NEXT_QUESTION_COMMITTED')));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    await screen.findByText(active.currentQuestion!.text);
+    fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'Synthetic answer' } });
+    const button = screen.getByRole('button', { name: 'Done answering' });
+    fireEvent.click(button); fireEvent.click(button);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body))).toEqual({ questionId: 'q1', answerText: 'Synthetic answer', revision: 0, expectedSequence: 1 });
+    await act(async () => { resolve(response(receipt(finalized, 'ANSWER_FINALIZED'))); });
+    fireEvent.click(await screen.findByRole('button', { name: 'Next question' }));
+    await screen.findByText(next.currentQuestion!.text);
+    expect(fetcher.mock.calls[2]?.[0]).toBe('/api/v1/interviews/synthetic/turns/t1/advance');
+    expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toEqual({ expectedSequence: 2 });
+  });
+
+  it('does not send a second answer after an uncertain mutation; reconciles without provider retry', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockRejectedValueOnce(new TypeError('synthetic offline'));
+    fetcher.mockResolvedValueOnce(response({ interview: finalized, reconciliationAction: 'RETRY_ELIGIBLE' }));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    await screen.findByText(active.currentQuestion!.text);
+    fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'Synthetic answer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    await screen.findByText(/Operation outcome could not be confirmed/i);
+    expect(screen.getByRole('button', { name: 'Done answering' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile session' }));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    expect(fetcher.mock.calls[2]?.[0]).toBe('/api/v1/interviews/synthetic/reconcile');
+    expect(screen.queryByRole('button', { name: 'Next question' })).toBeNull();
+  });
+
+  it('disables expired questions using server time rather than local wall clock', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValue(response({ ...finalized, serverNow: '2026-12-06T00:15:00.000Z' }));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    expect(await screen.findByText(/displayed deadline has elapsed/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Done answering' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Reconcile session' })).toBeTruthy();
+  });
+
+  it('rejects malformed result fields and renders only a strict free result', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(completed)).mockResolvedValueOnce(response({ status: 'AVAILABLE', overallScore: 7.5 }));
+    render(<MemoryRouter><InterviewResult client={client} id="synthetic" processingApproved={false} /></MemoryRouter>);
+    expect(await screen.findByText('7.5', { exact: false })).toBeTruthy();
+    expect(screen.getByText(/Aggregate evaluation only/i)).toBeTruthy();
+  });
+
+  it('renders evaluation unavailable without inventing a grade', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(completed)).mockResolvedValueOnce(response({ status: 'UNAVAILABLE', overallScore: null }));
+    render(<MemoryRouter><InterviewResult client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    expect(await screen.findByText(/No score has been assigned/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Request evaluation' })).toBeNull();
+  });
+
+  it('cancels a pending read on unmount and suppresses an invalidated scope', async () => {
+    const { client, fetcher, invalidate } = fixture();
+    let resolve!: (value: Response) => void;
+    fetcher.mockReturnValue(new Promise(r => { resolve = r; }));
+    const { unmount } = render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    invalidate(); unmount();
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    await act(async () => resolve(response(active)));
+  });
+
+  it('uses monotonic snapshot and clock checks; cancels a poll', async () => {
+    expect(newerSnapshot(next, active)).toBe(false);
+    expect(remainingMs(active, 1000, 901_000)).toBe(0);
+    const controller = new AbortController();
+    const pending = expect(waitForPoll(1, controller.signal)).rejects.toMatchObject({ kind: 'cancelled' });
+    controller.abort();
+    await pending;
+  });
+
+  it('voice boundary issues only the separate finalize and advance calls and returns server text', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(active))
+      .mockResolvedValueOnce(response(receipt(finalized, 'ANSWER_FINALIZED')))
+      .mockResolvedValueOnce(response(receipt(next, 'NEXT_QUESTION_COMMITTED')));
+    const onSnapshot = vi.fn();
+    const source = createInterviewVoiceTurnSource({ client, interviewId: 'synthetic', processingAllowed: () => true, onSnapshot });
+    const signal = new AbortController().signal;
+    await expect(source.request({ kind: 'initial', sessionId: 1 }, signal)).resolves.toBe(active.currentQuestion!.text);
+    await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic voice answer' }, signal)).resolves.toBe(next.currentQuestion!.text);
+    expect(fetcher.mock.calls.map(call => call[0])).toEqual(['/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic/turns/t1/finalize', '/api/v1/interviews/synthetic/turns/t1/advance']);
+    expect(onSnapshot).toHaveBeenLastCalledWith(next);
+  });
+
+  it('voice boundary does not advance or replay an uncertain finalize; reconciles once', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(active)).mockRejectedValueOnce(new Error('synthetic failure'))
+      .mockResolvedValueOnce(response({ interview: finalized, reconciliationAction: 'RETRY_ELIGIBLE' }));
+    const source = createInterviewVoiceTurnSource({ client, interviewId: 'synthetic', processingAllowed: () => true, onSnapshot: vi.fn() });
+    const signal = new AbortController().signal;
+    await source.request({ kind: 'initial', sessionId: 1 }, signal);
+    await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic' }, signal)).rejects.toMatchObject({ kind: 'uncertain' });
+    await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic' }, signal)).rejects.toMatchObject({ kind: 'rejected' });
+    expect(fetcher.mock.calls.map(call => call[0])).toEqual(['/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic/turns/t1/finalize', '/api/v1/interviews/synthetic/reconcile']);
+  });
+});
