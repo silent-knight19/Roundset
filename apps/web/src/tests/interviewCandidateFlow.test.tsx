@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { CandidateInterviewSnapshot, InterviewConfig } from '@roundset/contracts';
 import { createInterviewClient } from '../lib/interview/interviewClient';
 import { InterviewSetup } from '../components/interview/InterviewSetup';
 import { InterviewSession } from '../components/interview/InterviewSession';
 import { InterviewResult } from '../pages/InterviewResultPage';
 import { CandidateDashboard } from '../pages/DashboardPage';
-import { newerSnapshot, remainingMs, waitForPoll } from '../lib/interview/recovery';
+import { newerSnapshot, remainingMs, waitForPoll, pollNext, pollResult } from '../lib/interview/recovery';
 import { createInterviewVoiceTurnSource } from '../lib/interview/voiceTurnSource';
 
 const serverNow = '2026-12-06T00:00:00.000Z';
@@ -177,5 +177,144 @@ describe('candidate interview flow using strict synthetic responses', () => {
     await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic' }, signal)).rejects.toMatchObject({ kind: 'uncertain' });
     await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic' }, signal)).rejects.toMatchObject({ kind: 'rejected' });
     expect(fetcher.mock.calls.map(call => call[0])).toEqual(['/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic/turns/t1/finalize', '/api/v1/interviews/synthetic/reconcile']);
+  });
+
+  it('reserves the selected catalog only after approved processing and actual credit readiness', async () => {
+    const { client, fetcher } = fixture();
+    const reserved: CandidateInterviewSnapshot = { ...active, status: 'PREFLIGHT', version: 0, publicSequence: 0, startedAt: null, effectiveDeadlineAt: null, currentQuestion: null };
+    fetcher.mockResolvedValueOnce(response(credits(1))).mockResolvedValueOnce(response(history))
+      .mockResolvedValueOnce(response(receipt(reserved, 'PREFLIGHT'), 201));
+    render(<MemoryRouter><Routes><Route path="/" element={<InterviewSetup client={client} processingApproved />} /><Route path="/interview/:id" element={<h1>Reserved interview</h1>} /></Routes></MemoryRouter>);
+    await screen.findByText(/1 of 1 monthly credits available/i);
+    fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'frontend_engineer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to preflight' }));
+    expect(await screen.findByRole('heading', { name: 'Reserved interview' })).toBeTruthy();
+    expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toMatchObject({ role: 'frontend_engineer', track: 'react_ts', mode: 'TEXT', durationMinutes: 15 });
+  });
+
+  it('allows only identical reservation replay after a fresh recovery check', async () => {
+    const { client, fetcher } = fixture();
+    const reserved: CandidateInterviewSnapshot = { ...active, status: 'PREFLIGHT', version: 0, publicSequence: 0, startedAt: null, effectiveDeadlineAt: null, currentQuestion: null };
+    fetcher.mockResolvedValueOnce(response(credits(1))).mockResolvedValueOnce(response(history)).mockRejectedValueOnce(new Error('lost reply'))
+      .mockResolvedValueOnce(response(credits(1))).mockResolvedValueOnce(response(history)).mockResolvedValueOnce(response(receipt(reserved, 'PREFLIGHT'), 201));
+    render(<MemoryRouter><Routes><Route path="/" element={<InterviewSetup client={client} processingApproved />} /><Route path="/interview/:id" element={<h1>Reserved interview</h1>} /></Routes></MemoryRouter>);
+    await screen.findByText(/1 of 1 monthly credits available/i);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to preflight' }));
+    const retry = await screen.findByRole('button', { name: 'Retry identical reservation' });
+    expect(retry.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh readiness' }));
+    await waitFor(() => expect(retry.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(retry);
+    await screen.findByRole('heading', { name: 'Reserved interview' });
+    expect(fetcher.mock.calls[2]?.[1]?.body).toBe(fetcher.mock.calls[5]?.[1]?.body);
+    expect(fetcher.mock.calls[2]?.[1]?.headers).toEqual(fetcher.mock.calls[5]?.[1]?.headers);
+  });
+
+  it('uses preflight and START receipts, and does not begin the timer while READY', async () => {
+    const { client, fetcher } = fixture();
+    const preflight: CandidateInterviewSnapshot = { ...active, status: 'PREFLIGHT', version: 0, publicSequence: 0, startedAt: null, effectiveDeadlineAt: null, currentQuestion: null };
+    const ready: CandidateInterviewSnapshot = { ...preflight, status: 'READY', version: 1 };
+    fetcher.mockResolvedValueOnce(response(preflight)).mockResolvedValueOnce(response(receipt(ready, 'READY'))).mockResolvedValueOnce(response(receipt(active, 'ACTIVE')));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Verify preflight' }));
+    const start = await screen.findByRole('button', { name: 'Start interview' });
+    expect(screen.queryByLabelText(/Estimated time remaining/i)).toBeNull();
+    fireEvent.click(start);
+    await screen.findByText(active.currentQuestion!.text);
+    expect(screen.getByLabelText(/Estimated time remaining/i)).toBeTruthy();
+    expect(fetcher.mock.calls.map(call => call[0])).toEqual(['/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic/preflight', '/api/v1/interviews/synthetic/start']);
+  });
+
+  it('keeps cancellation available for a pre-start reservation without privacy approval', async () => {
+    const { client, fetcher } = fixture();
+    const ready: CandidateInterviewSnapshot = { ...active, status: 'READY', version: 1, publicSequence: 0, startedAt: null, effectiveDeadlineAt: null, currentQuestion: null };
+    const aborted: CandidateInterviewSnapshot = { ...ready, status: 'ABORTED_PREFLIGHT', version: 2 };
+    fetcher.mockResolvedValueOnce(response(ready)).mockResolvedValueOnce(response(receipt(aborted, 'ABORTED_PREFLIGHT')));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved={false} /></MemoryRouter>);
+    expect((await screen.findByRole('button', { name: 'Start interview' })).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel reservation' }));
+    await screen.findByText(/Server-confirmed outcome: Aborted preflight/i);
+    expect(fetcher.mock.calls[1]?.[0]).toBe('/api/v1/interviews/synthetic/abort');
+  });
+
+  it('replays an uncertain finalized answer only after explicit reconciliation, with identical key and payload', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockRejectedValueOnce(new Error('lost finalize reply'))
+      .mockResolvedValueOnce(response({ interview: finalized, reconciliationAction: 'RETRY_ELIGIBLE' }))
+      .mockResolvedValueOnce(response(receipt(finalized, 'ANSWER_FINALIZED')));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    await screen.findByText(active.currentQuestion!.text);
+    fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'Immutable synthetic answer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    await screen.findByText(/Operation outcome could not be confirmed/i);
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry identical reconciled operation' }));
+    await screen.findByRole('button', { name: 'Next question' });
+    expect(fetcher.mock.calls[1]?.[1]?.body).toBe(fetcher.mock.calls[3]?.[1]?.body);
+    expect(fetcher.mock.calls[1]?.[1]?.headers).toEqual(fetcher.mock.calls[3]?.[1]?.headers);
+    expect(fetcher.mock.calls[1]?.[0]).toBe(fetcher.mock.calls[3]?.[0]);
+  });
+
+  it('stops waiting locally without treating a delayed mutation as rolled back or replaying it', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active));
+    let resolve!: (value: Response) => void;
+    fetcher.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    await screen.findByText(active.currentQuestion!.text);
+    fireEvent.change(screen.getByLabelText('Your answer'), { target: { value: 'Synthetic answer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop waiting' }));
+    expect(fetcher.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+    expect(screen.getByText(/does not cancel or reverse a server operation/i)).toBeTruthy();
+    await act(async () => resolve(response(receipt(finalized, 'ANSWER_FINALIZED'))));
+    expect(screen.getByRole('button', { name: 'Done answering' }).hasAttribute('disabled')).toBe(true);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('polls generation and evaluation using read-only bounded requests', async () => {
+    vi.useFakeTimers();
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response({ generationStatus: 'PENDING', interview: finalized, pollAfter: 1 }))
+      .mockResolvedValueOnce(response({ generationStatus: 'COMMITTED', interview: next }))
+      .mockResolvedValueOnce(response({ status: 'PENDING', overallScore: null }))
+      .mockResolvedValueOnce(response({ status: 'AVAILABLE', overallScore: 8 }));
+    const signal = new AbortController().signal;
+    const observe = vi.fn();
+    const generation = pollNext(client, 'synthetic', 1, signal, observe);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(generation).resolves.toMatchObject({ generationStatus: 'COMMITTED' });
+    expect(observe).toHaveBeenLastCalledWith(next);
+    const evaluation = pollResult(client, 'synthetic', 1, signal);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(evaluation).resolves.toEqual({ status: 'AVAILABLE', overallScore: 8 });
+    expect(fetcher.mock.calls.every(call => call[1]?.method === 'GET')).toBe(true);
+  });
+
+  it('requests an aggregate evaluation only for a completed interview', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(completed)).mockResolvedValueOnce(response({ status: 'PENDING', overallScore: null }))
+      .mockResolvedValueOnce(response({ ...receipt(completed, 'AVAILABLE'), result: { status: 'AVAILABLE', overallScore: 8.1 } }));
+    render(<MemoryRouter><InterviewResult client={client} id="synthetic" processingApproved /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Request evaluation' }));
+    await screen.findByText('8.1', { exact: false });
+    expect(fetcher.mock.calls[2]?.[0]).toBe('/api/v1/interviews/synthetic/evaluate');
+  });
+
+  it('does not advance the voice source after cancellation during finalization', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(active));
+    let resolve!: (value: Response) => void;
+    fetcher.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    const source = createInterviewVoiceTurnSource({ client, interviewId: 'synthetic', processingAllowed: () => true, onSnapshot: vi.fn() });
+    await source.request({ kind: 'initial', sessionId: 1 }, new AbortController().signal);
+    const controller = new AbortController();
+    const pending = expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic' }, controller.signal)).rejects.toBeTruthy();
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    controller.abort();
+    resolve(response(receipt(finalized, 'ANSWER_FINALIZED')));
+    await pending;
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await expect(source.request({ kind: 'initial', sessionId: 2 }, new AbortController().signal)).rejects.toMatchObject({ kind: 'rejected' });
   });
 });

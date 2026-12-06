@@ -189,7 +189,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
       if ((kind === 'abort' || kind === 'complete') && !isTerminalInterviewStatus(reply.interview.status)) throw new InterviewClientError('uncertain');
     }, kind === 'start' ? 'generation' : kind);
   }
-  const refresh = () => void execute(async signal => { observe(await client.snapshot(id, signal), signal); });
+  const refresh = () => { setRetryEligible(false); void execute(async signal => { observe(await client.snapshot(id, signal), signal); }); };
   const minutes = clock === null ? null : Math.floor(Math.ceil(clock / 1000) / 60);
   const seconds = clock === null ? null : Math.ceil(clock / 1000) % 60;
   const canAnswer = !!question && snapshot?.status === 'ACTIVE' && !expired && !busy && !uncertain && processingApproved;
