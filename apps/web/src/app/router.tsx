@@ -3,6 +3,8 @@ import { AppLayout } from '../components/AppLayout';
 import { ProtectedRoute } from '../components/auth/ProtectedRoute';
 import { HomePage } from '../pages/HomePage';
 import { InterviewPage } from '../pages/InterviewPage';
+import { InterviewSessionPage } from '../pages/InterviewSessionPage';
+import { InterviewResultPage } from '../pages/InterviewResultPage';
 import { DashboardPage } from '../pages/DashboardPage';
 import { PricingPage } from '../pages/PricingPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
@@ -48,6 +50,14 @@ export const routes: RouteObject[] = [
             <InterviewPage />
           </ProtectedRoute>
         ),
+      },
+      {
+        path: 'interview/:id',
+        element: <ProtectedRoute routeLabel="Interview Session"><InterviewSessionPage /></ProtectedRoute>,
+      },
+      {
+        path: 'interview/:id/result',
+        element: <ProtectedRoute routeLabel="Interview Result"><InterviewResultPage /></ProtectedRoute>,
       },
       {
         path: 'dashboard',
