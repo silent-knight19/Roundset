@@ -116,7 +116,7 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-02 real replica-set entitlement', () => 
   it('consume is once only; no post-start release; owner isolation', async () => {
     const f = await fixture(), otherUser = await fixture(), id = randomUUID();
     const first = await reserve(f.claims, id);
-    const consume = () => runAuthTransaction(conn, tx => service.consume(f.claims, tx, id, first.periodKey, new Date(), required));
+    const consume = () => runAuthTransaction(conn, tx => service.consume(f.claims, tx, id, first.periodKey, required));
     expect((await consume()).opId).toBe((await consume()).opId);
     await expect(runAuthTransaction(conn, tx => service.release(f.claims, tx, id, first.periodKey))).rejects.toMatchObject({ statusCode: 409 });
     await expect(runAuthTransaction(conn, tx => service.release(otherUser.claims, tx, id, first.periodKey))).rejects.toMatchObject({ statusCode: 409 });
@@ -132,12 +132,35 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-02 real replica-set entitlement', () => 
     await clocked.initialize();
     const receipt = await runAuthTransaction(conn, tx => clocked.reserve(f.claims, tx, id, required));
     at = new Date('2026-12-31T18:30:00Z');
-    await expect(runAuthTransaction(conn, tx => clocked.consume(f.claims, tx, id, receipt.periodKey, at, required)))
+    await expect(runAuthTransaction(conn, tx => clocked.consume(f.claims, tx, id, receipt.periodKey, required)))
       .rejects.toMatchObject({ code: 'RESERVATION_EXPIRED' });
     await runAuthTransaction(conn, tx => clocked.release(f.claims, tx, id, receipt.periodKey));
     expect((await usageModels(conn).periods.findOne({ userId: f.user._id, periodKey: receipt.periodKey }).orFail()).reserved).toBe(0);
+    // Old-key replay remains an original receipt and cannot reserve the new month.
+    expect((await runAuthTransaction(conn, tx => clocked.reserve(f.claims, tx, id, required))).opId).toBe(receipt.opId);
     const next = await runAuthTransaction(conn, tx => clocked.reserve(f.claims, tx, randomUUID(), required));
     expect(next.periodKey).toBe('2027-01@Asia/Kolkata');
+  });
+
+  it('commit uses one late server timestamp and replay preserves it across month rollover', async () => {
+    const f = await fixture(), id = randomUUID();
+    let at = new Date('2026-12-31T18:29:59.998Z');
+    const clocked = new EntitlementService(conn, () => at);
+    await clocked.initialize();
+    const reserved = await runAuthTransaction(conn, tx => clocked.reserve(f.claims, tx, id, required));
+    const original = at;
+    const committed = await runAuthTransaction(conn, async tx => {
+      const receipt = await clocked.consume(f.claims, tx, id, reserved.periodKey, required);
+      // Physical commit occurs after the business-effective decision boundary.
+      at = new Date('2026-12-31T18:30:00.001Z');
+      return receipt;
+    });
+    expect(committed.createdAt).toEqual(original);
+    expect(committed.periodKey).toBe('2026-12@Asia/Kolkata');
+    const replay = await runAuthTransaction(conn, tx => clocked.consume(f.claims, tx, id, reserved.periodKey, required));
+    expect(replay.opId).toBe(committed.opId);
+    expect(replay.createdAt).toEqual(original);
+    expect((await usageModels(conn).periods.findOne({ userId: f.user._id, periodKey: reserved.periodKey }).orFail()).consumed).toBe(1);
   });
 
   it('transaction abort rolls back both counter and ledger', async () => {

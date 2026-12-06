@@ -77,15 +77,18 @@ export class EntitlementService {
     return this.mutate(claims, tx, reservationId, 'RESERVE', undefined, consent);
   }
   async consume(claims: AccessTokenPayload, tx: ClientSession, reservationId: string, periodKey: string,
-    startDecisionAt: Date, consent: RequiredConsent) {
-    return this.mutate(claims, tx, reservationId, 'COMMIT', periodKey, consent, startDecisionAt);
+    consent: RequiredConsent) {
+    // The committed receipt createdAt is the sole business-effective startDecisionAt.
+    // Controller must validate its READY/lease guard and use this exact timestamp
+    // for Q1 and deadlines in the same transaction; it must abort on a failed guard.
+    return this.mutate(claims, tx, reservationId, 'COMMIT', periodKey, consent);
   }
   async release(claims: AccessTokenPayload, tx: ClientSession, reservationId: string, periodKey: string) {
     return this.mutate(claims, tx, reservationId, 'RELEASE', periodKey, null);
   }
 
   private async mutate(claims: AccessTokenPayload, tx: ClientSession, reservationId: string, kind: UsageKind,
-    originalPeriod: string | undefined, consent: RequiredConsent | null, decisionAt?: Date): Promise<UsageReceipt> {
+    originalPeriod: string | undefined, consent: RequiredConsent | null): Promise<UsageReceipt> {
     if (!this.initialized || !tx.inTransaction()) unavailable();
     if (typeof reservationId !== 'string' || !InterviewResourceIdSchema.safeParse(reservationId).success) throw new HttpError(400, 'INVALID_INPUT', 'Invalid reservation');
     if (kind !== 'RELEASE' && !consent) throw new HttpError(403, 'FORBIDDEN', 'Current consent required');
@@ -100,8 +103,7 @@ export class EntitlementService {
       return prior.toObject();
     }
     if (typeof key !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])@Asia\/Kolkata$/.test(key)) conflict();
-    if (kind === 'COMMIT' && (!decisionAt || freePeriod(decisionAt).key !== key ||
-        key !== current.key || decisionAt.getTime() > now.getTime())) {
+    if (kind === 'COMMIT' && key !== current.key) {
       throw new HttpError(409, 'RESERVATION_EXPIRED', 'Reservation period expired');
     }
     if (kind !== 'RESERVE') {
