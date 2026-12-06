@@ -23,8 +23,7 @@ describe('shared authorization fence input guards', () => {
       .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
   });
 
-  it.each([{ policyId: '', version: 'v1' }, { policyId: 'p1', version: '' }])
-    ('rejects malformed consent prerequisite: %j', async required => {
+  it.each([{ policyId: '', version: 'v1' }, { policyId: 'p1', version: '' }])('rejects malformed consent prerequisite: %j', async required => {
       await expect(fenceAuthorizedMutation(conn, claims(), tx, required))
         .rejects.toMatchObject({ code: 'CONSENT_REQUIRED' });
     });
