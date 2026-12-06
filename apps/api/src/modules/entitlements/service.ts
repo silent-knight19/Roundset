@@ -48,7 +48,9 @@ export class EntitlementService {
   async lookup(claims: AccessTokenPayload): Promise<FreeEntitlementData> {
     return runAuthTransaction(this.connection, async tx => {
       const now = this.now();
-      if (!/^[a-f0-9]{24}$/.test(claims.sub) || !Number.isFinite(claims.exp) ||
+      if (typeof claims.sub !== 'string' || !/^[a-f0-9]{24}$/.test(claims.sub) ||
+          typeof claims.sid !== 'string' || !/^[0-9a-f-]{36}$/i.test(claims.sid) ||
+          !Number.isSafeInteger(claims.epoch) || claims.epoch < 1 || !Number.isFinite(claims.exp) ||
           claims.exp <= Math.floor(now.getTime() / 1000)) throw new UnauthorizedError();
       const userId = new Types.ObjectId(claims.sub);
       const user = await getUserModel(this.connection).findOne({ _id: userId, accountStatus: 'ACTIVE',
@@ -85,7 +87,8 @@ export class EntitlementService {
   private async mutate(claims: AccessTokenPayload, tx: ClientSession, reservationId: string, kind: UsageKind,
     originalPeriod: string | undefined, consent: RequiredConsent | null, decisionAt?: Date): Promise<UsageReceipt> {
     if (!this.initialized || !tx.inTransaction()) unavailable();
-    if (!InterviewResourceIdSchema.safeParse(reservationId).success) throw new HttpError(400, 'INVALID_INPUT', 'Invalid reservation');
+    if (typeof reservationId !== 'string' || !InterviewResourceIdSchema.safeParse(reservationId).success) throw new HttpError(400, 'INVALID_INPUT', 'Invalid reservation');
+    if (kind !== 'RELEASE' && !consent) throw new HttpError(403, 'FORBIDDEN', 'Current consent required');
     await fenceAuthorizedMutation(this.connection, claims, tx, consent);
     const now = this.now(), current = freePeriod(now);
     const userId = new Types.ObjectId(claims.sub);
@@ -93,10 +96,10 @@ export class EntitlementService {
     const id = opId(claims.sub, reservationId, kind);
     const prior = await this.models.ledger.findOne({ userId, opId: id }, null, { session: tx }).exec();
     if (prior) {
-      if (prior.periodKey !== key || prior.kind !== kind) throw new HttpError(409, 'REPLAY_CONFLICT', 'Reservation replay conflict');
+      if ((kind !== 'RESERVE' && prior.periodKey !== key) || prior.kind !== kind) throw new HttpError(409, 'REPLAY_CONFLICT', 'Reservation replay conflict');
       return prior.toObject();
     }
-    if (!/^\d{4}-(0[1-9]|1[0-2])@Asia\/Kolkata$/.test(key)) conflict();
+    if (typeof key !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])@Asia\/Kolkata$/.test(key)) conflict();
     if (kind === 'COMMIT' && (!decisionAt || freePeriod(decisionAt).key !== key ||
         key !== current.key || decisionAt.getTime() > now.getTime())) {
       throw new HttpError(409, 'RESERVATION_EXPIRED', 'Reservation period expired');
@@ -108,8 +111,9 @@ export class EntitlementService {
     }
     let row = await this.models.periods.findOne({ userId, periodKey: key }, null, { session: tx }).exec();
     if (!row && kind === 'RESERVE') {
-      [row] = await this.models.periods.create([{ userId, periodKey: key, limit: 1, adjustment: 0,
+      const [created] = await this.models.periods.create([{ userId, periodKey: key, limit: 1, adjustment: 0,
         reserved: 0, consumed: 0, reservations: [] }], { session: tx });
+      row = created ?? null;
     }
     if (!row) conflict();
     validPeriod(row);

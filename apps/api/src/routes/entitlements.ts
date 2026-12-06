@@ -1,4 +1,7 @@
 import { Router } from 'express';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import { isIP } from 'node:net';
+import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/rate-limit/types.js';
 import { GetEntitlementsMeResponseSchema, InterviewEmptyQuerySchema } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
 import { getRequestId } from '../core/request-id.js';
@@ -14,6 +17,11 @@ export interface EntitlementRouteServices {
 export function createEntitlementRouter(options: { allowedOrigin: string; admission: InProcessFloodShedder;
   services?: EntitlementRouteServices }): Router {
   const router = Router();
+  const subnetLimit = rateLimit({
+    windowMs: 60_000, limit: 60, legacyHeaders: false, standardHeaders: false, passOnStoreError: false,
+    keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
+    handler: (_req, res, next) => { res.setHeader('Retry-After', '60'); next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED')); },
+  });
   let active = 0;
   router.get('/entitlements/me', (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -22,7 +30,7 @@ export function createEntitlementRouter(options: { allowedOrigin: string; admiss
       return next(new HttpError(403, 'FORBIDDEN', 'Forbidden origin'));
     }
     next();
-  }, createFloodShedderMiddleware(options.admission), async (req, res, next) => {
+  }, createFloodShedderMiddleware(options.admission), subnetLimit, async (req, res, next) => {
     try {
       if (!InterviewEmptyQuerySchema.safeParse(req.query).success) throw new InvalidInputError('Invalid entitlement request');
       if (!options.services || active >= 4) throw new ServiceUnavailableError('Entitlement unavailable');
