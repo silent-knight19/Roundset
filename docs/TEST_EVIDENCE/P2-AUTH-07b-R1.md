@@ -13,8 +13,8 @@ Base c8c2b068c7b8166c483c6f905d9857009b1f6523; branch task/p2-auth-07b-r1. Scope
 
 ## Required tests
 
-Existing disposable replica-set suite includes timeout then late success/failure, concurrent retry, fresh connection restart, persisted crash marker, legacy failure, same-UID exchange denial, ownership retention, confirmed anonymization, local rollback/local-only retry and failed intent write. Mock-only tests do not prove provider settlement or real process termination. No new workflow or paid service.
+Existing disposable replica-set suite includes revoke and delete timeout each followed by late success/failure, concurrent retry, two independent connections racing for first intent, fresh connection restart, persisted crash window, legacy failure, same-UID exchange denial before and after late completion, ownership retention, confirmed anonymization, local rollback/local-only retry, failed intent write, development linked-cleanup rejection and password-only purge. Mock-only tests do not prove provider settlement or real process termination. No new workflow or paid service.
 
 ## Evidence
 
-Local checkout unavailable in current execution environment (GitHub DNS resolution failed; Docker not available). Exact-head GitHub CI/CodeQL must be inspected; no local test pass claimed. Existing bounded export, replay-marker capacity, F-04 retention/recovery, actual provider settlement and distributed maintenance remain gates. No self-acceptance, no merge, no P2-FE-04 or Phase 3.
+Local checkout unavailable in current execution environment (GitHub DNS resolution failed; Docker not available). Initial candidate 5d633719 failed strict TypeScript (widened Mongoose outcome fields, exit 2); corrected with literal outcome types in 6d7a0595. Exact-head GitHub CI/CodeQL must be inspected; no local test pass claimed. Existing bounded export, replay-marker capacity, F-04 retention/recovery, actual provider settlement and distributed maintenance remain gates. No self-acceptance, no merge, no P2-FE-04 or Phase 3.

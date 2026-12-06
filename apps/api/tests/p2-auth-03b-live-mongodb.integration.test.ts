@@ -823,12 +823,16 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     expect(await getSecurityAuditEventModel(connection).countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(0);
   }
 
-  it.each(['success', 'failure'] as const)('R1: timeout then late %s never clears the one-shot fence; concurrent and restarted operators cannot retry', async outcome => {
+  it.each([
+    ['revoke', 'success'], ['revoke', 'failure'], ['delete', 'success'], ['delete', 'failure'],
+  ] as const)('R1: %s timeout then late %s preserves ownership and blocks concurrent/restarted cleanup', async (step, outcome) => {
     const f = await pendingFixture();
     const entered = deferredCleanup(), operation = deferredCleanup();
-    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(() => {
-      entered.resolve(); return operation.promise;
-    }) };
+    const delayed = () => { entered.resolve(); return operation.promise; };
+    const cleanup = {
+      revokeRefreshTokens: vi.fn(step === 'revoke' ? delayed : async () => {}),
+      deleteUser: vi.fn(step === 'delete' ? delayed : async () => {}),
+    };
     const replacement = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
     let restarted: Connection | undefined;
     try {
@@ -839,6 +843,10 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       await expect(purgePendingAccount(conn, String(f.user._id), replacement)).rejects.toMatchObject({ statusCode: 503 });
       await failure;
       await expectQuarantined(f);
+      const exchangeBefore = new GoogleExchangeService({ connection: conn, config: f.local, keyring, verifier: f.verifier,
+        rateLimits: new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(conn), hmacSecret: f.local.AUTH_CHALLENGE_HMAC_KEY! }) });
+      await expect(exchangeBefore.exchange({ firebaseIdToken: 'synthetic.header.signature', consentVersion: f.local.POLICY_CONSENT_VERSION },
+        '127.0.0.1', crypto.randomUUID(), false)).rejects.toMatchObject({ statusCode: 401 });
       if (outcome === 'success') operation.resolve();
       else operation.reject(new Error('late synthetic rejection'));
       await operation.promise.catch(() => undefined);
@@ -846,7 +854,8 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       restarted = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
       await expect(purgePendingAccount(restarted, String(f.user._id), replacement)).rejects.toMatchObject({ statusCode: 503 });
       await expectQuarantined(f, restarted);
-      expect(cleanup.deleteUser).toHaveBeenCalledTimes(1);
+      expect(cleanup.revokeRefreshTokens).toHaveBeenCalledTimes(1);
+      expect(cleanup.deleteUser).toHaveBeenCalledTimes(step === 'delete' ? 1 : 0);
       expect(replacement.revokeRefreshTokens).not.toHaveBeenCalled();
       expect(replacement.deleteUser).not.toHaveBeenCalled();
       const audit = getSecurityAuditEventModel(restarted);
@@ -924,6 +933,51 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       await purgePendingAccount(conn, String(f.user._id), cleanup);
       expect((await getUserModel(conn).findById(f.user._id))?.accountStatus).toBe('DELETED');
     } finally { f.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: two operators racing for the first durable intent can submit provider work only once', async () => {
+    const f = await pendingFixture();
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    let other: Connection | undefined;
+    try {
+      other = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
+      const results = await Promise.allSettled([
+        purgePendingAccount(conn, String(f.user._id), cleanup),
+        purgePendingAccount(other, String(f.user._id), cleanup),
+      ]);
+      expect(results.some(result => result.status === 'fulfilled')).toBe(true);
+      expect(cleanup.revokeRefreshTokens).toHaveBeenCalledTimes(1);
+      expect(cleanup.deleteUser).toHaveBeenCalledTimes(1);
+      expect((await getUserModel(conn).findById(f.user._id))?.accountStatus).toBe('DELETED');
+      const audit = getSecurityAuditEventModel(conn);
+      expect(await audit.countDocuments({ eventId: 'firebase-cleanup-intent-v1:' + String(f.user._id) })).toBe(1);
+      expect(await audit.countDocuments({ eventId: 'firebase-cleanup-confirmed-v1:' + String(f.user._id) })).toBe(1);
+      expect(await audit.countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(1);
+    } finally { await other?.close(); f.runtime.dispose(); }
+  }, 30000);
+
+  it('R1: linked cleanup is disabled outside tests and password-only purge still anonymizes without a provider', async () => {
+    const linked = await pendingFixture(), local = await fixture(['PASSWORD']);
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    try {
+      const ticket = await local.issue('DELETE_ACCOUNT');
+      expect((await request(local.app).post('/api/v1/me/account/delete')
+        .set('Authorization', 'Bearer ' + local.first.token).set('Origin', origin)
+        .send({ reauthTicket: ticket, confirmation: 'DELETE MY ACCOUNT' })).status).toBe(202);
+      vi.stubEnv('NODE_ENV', 'development');
+      try {
+        await expect(purgePendingAccount(conn, String(linked.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+        await purgePendingAccount(conn, String(local.user._id));
+      } finally { vi.unstubAllEnvs(); }
+      await expectQuarantined(linked);
+      expect(cleanup.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(cleanup.deleteUser).not.toHaveBeenCalled();
+      expect(await getSecurityAuditEventModel(conn).exists({ eventId: 'firebase-cleanup-intent-v1:' + String(linked.user._id) })).toBeNull();
+      const deleted = await getUserModel(conn).findById(local.user._id).orFail();
+      expect(deleted.accountStatus).toBe('DELETED');
+      expect(deleted.emailNormalized).toBeUndefined();
+      expect(await getAuthIdentityModel(conn).countDocuments({ userId: local.user._id })).toBe(0);
+    } finally { linked.runtime.dispose(); local.runtime.dispose(); }
   }, 30000);
 
   it('serializes initial operator bootstrap and revokes pre-elevation sessions', async () => {

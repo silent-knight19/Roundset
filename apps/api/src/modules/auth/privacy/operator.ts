@@ -71,8 +71,9 @@ async function providerStep(work: () => Promise<void>): Promise<void> {
       Promise.resolve().then(work),
       new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new ServiceUnavailableError('Firebase cleanup unconfirmed')), 5000); }),
     ]);
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'auth/user-not-found') return;
+  } catch {
+    // Even a not-found rejection is not proof that an earlier hidden request
+    // has settled. The synthetic adapter may explicitly resolve known absence.
     throw new ServiceUnavailableError('Firebase cleanup unconfirmed');
   } finally { if (timer) clearTimeout(timer); }
 }
