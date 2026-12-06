@@ -11,6 +11,8 @@ import {
 } from '../lib/auth/sessionCoordinator';
 import type { GoogleProof } from '../lib/auth/firebaseProof';
 
+const policyFixture = vi.hoisted(() => ({ text: 'Synthetic policy fixture for tests only' as string | null }));
+vi.mock('../lib/auth/consentPolicy', () => ({ approvedConsentText: () => policyFixture.text }));
 const mockProof = vi.hoisted(() => vi.fn<() => Promise<GoogleProof>>());
 vi.mock('../lib/auth/firebaseProof', () => ({
   googleClientConfigured: () => true,
@@ -93,6 +95,7 @@ beforeEach(() => {
     }),
   } });
   globalThis.BroadcastChannel = FakeChannel as unknown as typeof BroadcastChannel;
+  policyFixture.text = 'Synthetic policy fixture for tests only';
   mockProof.mockReset().mockResolvedValue({ kind: 'success', token: proof, authTime: Date.now() });
 });
 afterEach(() => {
@@ -137,6 +140,7 @@ describe('FE-03 explicit authentication and session boundaries', () => {
     fireEvent.click(google);
     const accept = await screen.findByRole('button', { name: 'Accept policy and continue' });
     expect(accept.hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Synthetic policy fixture for tests only')).toBeTruthy();
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(fetch.mock.calls[1]?.[0]).toBe('/api/v1/auth/meta');
     fireEvent.click(screen.getByRole('checkbox'));
@@ -145,6 +149,23 @@ describe('FE-03 explicit authentication and session boundaries', () => {
     expect(requestBody(fetch.mock.calls[2]!)).toEqual({ firebaseIdToken: proof, consentVersion: 'v2' });
     expect(mockProof).toHaveBeenCalledTimes(1);
     assertNoPersistedSecrets();
+  });
+
+  it('blocks first-time consent when actual policy content is unavailable', async () => {
+    policyFixture.text = null;
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(rejection(400, 'CONSENT_REQUIRED'))
+      .mockResolvedValueOnce(response(200, { activePolicyId: 'terms-v2', activeConsentVersion: 'v2', registrationMode: 'PUBLIC' }));
+    vi.stubGlobal('fetch', fetch);
+    loginView();
+    const google = screen.getByRole('button', { name: 'Continue with Google' });
+    await waitFor(() => expect(google.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(google);
+    const accept = await screen.findByRole('button', { name: 'Accept policy and continue' });
+    expect(accept.hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('checkbox').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(accept);
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('does not auto-merge matching emails or request consent after identity collision', async () => {

@@ -113,12 +113,13 @@ export function IdentityManagementPage() {
   const fail = async (op: NonNullable<ReturnType<typeof startOperation>>, text: string) => {
     if (!live(op)) return;
     resetFlow(); setProfile(null); setMessage(text);
-    // Unknown commits are never replayed. A read-only reconciliation is safe.
+    // This read is informational; persistent mutation gates are never cleared here.
     await readProfile(op.controller.signal);
   };
 
   const prove = async () => {
     if (!flow || !profile || loading || busy || (flow.startsWith('unlink') && !confirmed)) return;
+    if (!auth.identityChangesAvailable()) { resetFlow(); setMessage('An earlier identity operation is unresolved. Changes are blocked pending authoritative recovery.'); return; }
     const googleMethod = flow === 'link-password' || flow === 'unlink-password';
     if (googleMethod ? !client : !password) return;
     const op = startOperation();
@@ -161,8 +162,9 @@ export function IdentityManagementPage() {
       let earliest = deadline;
       if (flow === 'link-password') {
         const issuedBefore = Date.now();
-        const started = await startPasswordLink(op.token, { reauthTicket: ticket.data.reauthTicket }, { signal: op.controller.signal });
+        const started = await auth.mutateIdentity(op.fence, () => startPasswordLink(op.token, { reauthTicket: ticket.data.reauthTicket }, { signal: op.controller.signal }), op.controller.signal);
         if (!live(op)) return;
+        if (started.kind === 'uncertain') { resetFlow(); setProfile(null); setMessage('Verification outcome is unresolved. Identity changes are blocked pending authoritative recovery.'); return; }
         if (started.kind !== 'success') { await fail(op, identityError(started)); return; }
         // Server does not disclose a challenge expiry in the 202 DTO. The
         // pre-request timestamp is a conservative client bound, not authority.
@@ -179,6 +181,7 @@ export function IdentityManagementPage() {
 
   const complete = async () => {
     const saved = pending.current;
+    if (!auth.identityChangesAvailable()) { resetFlow(); setMessage('An earlier identity operation is unresolved. Changes are blocked pending authoritative recovery.'); return; }
     if (!saved || Date.now() >= saved.expiry || !isFenceCurrent(saved.fence)) {
       resetFlow(); setMessage('Verification expired or your session changed. Start again.'); return;
     }
@@ -199,16 +202,18 @@ export function IdentityManagementPage() {
         if (!live(op)) return;
         if (proof.kind !== 'success') { setMessage('Google proof was cancelled, blocked or unavailable.'); return; }
         if (Date.now() >= saved.expiry || pending.current !== saved) { await fail(op, 'Verification expired. Start again.'); return; }
-        result = await linkGoogleIdentity(op.token, {
+        result = await auth.mutateIdentity(op.fence, () => linkGoogleIdentity(op.token, {
           firebaseIdToken: proof.token, reauthTicket: saved.ticket.reauthTicket,
-        }, { signal: op.controller.signal });
+        }, { signal: op.controller.signal }), op.controller.signal);
       } else {
         const input = { newPassword, emailCode: code, reauthTicket: saved.ticket.reauthTicket };
         setNewPassword(''); setConfirmPassword(''); setCode('');
-        result = await completePasswordLink(op.token, input, { signal: op.controller.signal });
+        result = await auth.mutateIdentity(op.fence, () => completePasswordLink(op.token, input, { signal: op.controller.signal }), op.controller.signal);
       }
       if (!live(op)) return;
-      if (result.kind === 'success') {
+      if (result.kind === 'uncertain') {
+        resetFlow(); setProfile(null); setMessage('Identity change outcome is unresolved. Changes are blocked pending authoritative recovery.');
+      } else if (result.kind === 'success') {
         resetFlow(); setProfile(null); setMessage('Identity linked successfully.');
         await readProfile(op.controller.signal);
       } else if (result.kind === 'rejected' && result.code === 'OTP_INVALID' && saved.flow === 'link-password' &&
@@ -218,6 +223,7 @@ export function IdentityManagementPage() {
     } finally { finish(op); }
   };
 
+  const changesAvailable = auth.identityChangesAvailable();
   const linked = profile?.linkedProviders ?? [];
   const hasGoogle = linked.includes('FIREBASE_GOOGLE');
   const hasPassword = linked.includes('PASSWORD');
@@ -230,14 +236,15 @@ export function IdentityManagementPage() {
       <p className="text-sm">Verified account email: {profile.email}</p>
       <ul className="space-y-1 text-sm">{linked.map(provider => <li key={provider}>{providerLabel(provider)} — linked</li>)}</ul>
       {linked.length === 1 && <p className="text-xs text-slate-500">Your only sign-in method cannot be removed.</p>}
+      {!changesAvailable && <p role="status">Identity changes are unavailable while secure coordination or a prior operation remains unresolved.</p>}
       {!auth.crossTabSupported && <p className="text-sm">Secure browser session coordination is required to make changes.</p>}
       {!client && <p className="text-sm text-slate-600">Google authentication is not ready or configured.</p>}
       <div className="flex flex-wrap gap-2">
-        {!hasGoogle && hasPassword && <button className={button} type="button" disabled={busy || !client || !auth.crossTabSupported} onClick={() => selectFlow('link-google')}>Link Google</button>}
-        {hasGoogle && !hasPassword && <button className={button} type="button" disabled={busy || !client || !auth.crossTabSupported} onClick={() => selectFlow('link-password')}>Link password</button>}
+        {!hasGoogle && hasPassword && <button className={button} type="button" disabled={busy || !client || !changesAvailable} onClick={() => selectFlow('link-google')}>Link Google</button>}
+        {hasGoogle && !hasPassword && <button className={button} type="button" disabled={busy || !client || !changesAvailable} onClick={() => selectFlow('link-password')}>Link password</button>}
         {hasGoogle && hasPassword && <>
-          <button className={button} type="button" disabled={busy || !auth.crossTabSupported} onClick={() => selectFlow('unlink-google')}>Remove Google</button>
-          <button className={button} type="button" disabled={busy || !client || !auth.crossTabSupported} onClick={() => selectFlow('unlink-password')}>Remove password</button>
+          <button className={button} type="button" disabled={busy || !changesAvailable} onClick={() => selectFlow('unlink-google')}>Remove Google</button>
+          <button className={button} type="button" disabled={busy || !client || !changesAvailable} onClick={() => selectFlow('unlink-password')}>Remove password</button>
         </>}
       </div>
     </div>}

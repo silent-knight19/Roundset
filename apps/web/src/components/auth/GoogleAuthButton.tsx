@@ -4,6 +4,7 @@ import type { AuthMetaResponseData } from '@roundset/contracts';
 import { useAuth } from '../../app/AuthContext';
 import { getAuthMeta, type IdentityMutationResult } from '../../lib/auth/authClient';
 import { googleClientConfigured, prepareGoogleProofClient, type GoogleProofClient } from '../../lib/auth/firebaseProof';
+import { approvedConsentText } from '../../lib/auth/consentPolicy';
 import type { SessionFence } from '../../lib/auth/sessionCoordinator';
 
 export function identityError(result: IdentityMutationResult<unknown>): string {
@@ -79,7 +80,7 @@ export function GoogleAuthButton() {
         proof = { token: result.token, fence, expires: Date.now() + 300000 };
       }
       if (!proof || !auth.isFenceCurrent(proof.fence) || Date.now() >= proof.expires ||
-        (withConsent && (!policy || !accepted))) {
+        (withConsent && (!policy || !accepted || !approvedConsentText(policy.activePolicyId, policy.activeConsentVersion)))) {
         pending.current = null; setPolicy(null); setAccepted(false);
         setMessage('Your proof or policy selection expired. Start Google sign-in again.'); return;
       }
@@ -94,8 +95,11 @@ export function GoogleAuthButton() {
         const metadata = await getAuthMeta({ signal: controller.signal });
         if (!active.current || controller.signal.aborted) return;
         if (metadata.kind === 'success' && auth.isFenceCurrent(proof.fence)) {
-          pending.current = proof; setPolicy(metadata.data);
-          setMessage('Review the current policy before creating your account.');
+          setPolicy(metadata.data);
+          if (approvedConsentText(metadata.data.activePolicyId, metadata.data.activeConsentVersion)) {
+            pending.current = proof;
+            setMessage('Review the current policy before creating your account.');
+          } else setMessage('The approved policy text is unavailable. Registration is blocked until it is published.');
         } else setMessage('The current policy is unavailable. No account was created by this attempt.');
       } else {
         setPolicy(null); setAccepted(false); setMessage(identityError(result));
@@ -106,6 +110,7 @@ export function GoogleAuthButton() {
     }
   };
 
+  const policyText = policy ? approvedConsentText(policy.activePolicyId, policy.activeConsentVersion) : null;
   const enabled = !!client && auth.crossTabSupported && auth.status !== 'authenticated' && auth.status !== 'loading';
   return <section className="space-y-3 border-t border-slate-200 pt-4" aria-label="Google authentication">
     <button type="button" disabled={!enabled || busy}
@@ -118,11 +123,12 @@ export function GoogleAuthButton() {
     {message && <p role="status" className="text-sm text-slate-700">{message}</p>}
     {policy && <div className="space-y-3 rounded-lg border border-slate-200 p-3">
       {policy.registrationMode === 'INVITE_ONLY' && <p className="text-xs">Registration requires an approved invitation.</p>}
+      {policyText && <div className="max-h-64 overflow-y-auto whitespace-pre-wrap text-sm" tabIndex={0} aria-label="Applicable policy text">{policyText}</div>}
       <label className="flex items-start gap-2 text-sm">
-        <input type="checkbox" checked={accepted} disabled={busy} onChange={e => setAccepted(e.target.checked)} />
+        <input type="checkbox" checked={accepted} disabled={busy || !policyText} onChange={e => setAccepted(e.target.checked)} />
         I accept the current Roundset policy ({policy.activePolicyId}, version {policy.activeConsentVersion}).
       </label>
-      <button type="button" disabled={!enabled || busy || !accepted} className="w-full rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-50"
+      <button type="button" disabled={!enabled || busy || !accepted || !policyText} className="w-full rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-50"
         onClick={() => void submit(true)}>Accept policy and continue</button>
       <button type="button" disabled={busy} className="text-sm underline" onClick={() => {
         pending.current = null; setPolicy(null); setAccepted(false); setMessage('Google registration cancelled.');

@@ -43,6 +43,8 @@ export interface AuthState {
 
 export interface AuthContextValue extends AuthState {
   getAccessToken: () => string | null;
+  identityChangesAvailable: () => boolean;
+  mutateIdentity: <T>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
   captureFence: () => SessionFence | null;
   isFenceCurrent: (fence: SessionFence) => boolean;
   authenticateGoogle: (fence: SessionFence, input: GoogleExchangeRequest, signal?: AbortSignal) => Promise<IdentityMutationResult<void>>;
@@ -330,6 +332,9 @@ export function AuthProvider({
 
   const getAccessToken = useCallback(() =>
     coordinatorRef.current?.hasCurrentBoundary() ? accessTokenRef.current : null, []);
+  const identityChangesAvailable = useCallback(() => coordinatorRef.current?.identityChangesAvailable() === true, []);
+  const mutateIdentity = useCallback(<T,>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) =>
+    coordinatorRef.current?.identityMutation(fence, request, signal) ?? Promise.resolve({ kind: 'aborted' } as const), []);
   const captureFence = useCallback(() => coordinatorRef.current?.captureFence() ?? null, []);
   const isFenceCurrent = useCallback((fence: SessionFence) =>
     coordinatorRef.current?.isFenceCurrent(fence) === true, []);
@@ -378,12 +383,12 @@ export function AuthProvider({
   const value = useMemo<AuthContextValue>(
     () => ({
       ...state,
-      getAccessToken, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
+      getAccessToken, identityChangesAvailable, mutateIdentity, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
       refresh,
       logout,
       logoutAll,
     }),
-    [state, getAccessToken, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
+    [state, getAccessToken, identityChangesAvailable, mutateIdentity, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -86,7 +86,8 @@ export function LoginPage() {
       if (controller.signal.aborted) return;
       if (result.kind === 'success') { navigate('/dashboard', { replace: true }); return; }
       setSubmitStatus({ variant: result.kind === 'rejected' && result.status === 429 ? 'rate_limit' :
-        result.kind === 'uncertain' ? 'unavailable' : 'error', message: identityError(result) });
+        result.kind === 'uncertain' ? 'unavailable' : 'error', message: identityError(result),
+        ...(result.kind === 'rejected' && result.retryAfterSeconds !== undefined ? { retryAfterSeconds: result.retryAfterSeconds } : {}) });
     } finally {
       operation.current = null;
       if (!controller.signal.aborted) setBusy(false);
@@ -131,6 +132,7 @@ export function LoginPage() {
         />
       ) : null}
 
+      {!auth.crossTabSupported && <p role="status" className="text-sm">This browser cannot coordinate secure sign-in. Use a supported browser.</p>}
       <form onSubmit={handleSubmit} noValidate className="space-y-4">
         <FormField
           id="login-email"
@@ -174,7 +176,7 @@ export function LoginPage() {
 
         <button
           type="submit"
-          disabled={busy || authStatus === 'authenticated'}
+          disabled={busy || !auth.crossTabSupported || authStatus === 'loading' || authStatus === 'authenticated'}
           className="w-full py-2.5 px-4 bg-[#2563EB] hover:bg-blue-700 text-white text-sm font-semibold rounded-lg shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] focus-visible:ring-offset-2 cursor-pointer"
         >
           Sign In

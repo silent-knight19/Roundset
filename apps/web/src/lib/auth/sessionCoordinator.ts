@@ -14,6 +14,7 @@ export const AUTH_BROADCAST_CHANNEL_NAME = 'roundset:auth:channel';
 export const AUTH_SYNC_MARKER_KEY = 'roundset:auth:sync_marker';
 // Noncredential random event boundary; never a user ID, session ID or token.
 export const AUTH_SESSION_BOUNDARY_KEY = 'roundset:auth:boundary';
+export const AUTH_IDENTITY_PENDING_KEY = 'roundset:auth:identity_pending';
 export interface SessionFence { generation: number; boundary: string | null }
 export const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 
@@ -347,13 +348,24 @@ export class SessionCoordinator {
     this.explicitInFlight = true;
     try {
       return await this.withCookieLock(async () => {
-        if (signal?.aborted || !this.isFenceCurrent(fence)) return blocked;
+        if (signal?.aborted || !this.isFenceCurrent(fence) || (kind === 'unlink' && !this.identityChangesAvailable())) return blocked;
         const prior = readCrossTabSyncMarker();
         if (!prior.ok || !writeCrossTabSyncMarker({ status: 'in_progress', at: Date.now() })) return blocked;
+        if (kind === 'unlink') {
+          try { localStorage.setItem(AUTH_IDENTITY_PENDING_KEY, 'pending'); }
+          catch {
+            if (prior.marker) writeCrossTabSyncMarker(prior.marker); else clearCrossTabSyncMarker();
+            return blocked;
+          }
+        }
         let result: IdentityMutationResult<T>;
         try { result = await request(); }
         catch { result = { kind: 'uncertain', reason: 'network' }; }
 
+        if (kind === 'unlink' && result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
+          try { localStorage.removeItem(AUTH_IDENTITY_PENDING_KEY); }
+          catch { result = { kind: 'uncertain', reason: 'invalid_response' }; }
+        }
         // A definitive rejection did not change cookies. Restore the previous
         // unresolved marker rather than treating failed proof as fresh login.
         if (result.kind !== 'success' && result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
@@ -381,6 +393,34 @@ export class SessionCoordinator {
     } finally {
       this.explicitInFlight = false;
     }
+  }
+
+  public identityChangesAvailable(): boolean {
+    try { return this.crossTabSupported && localStorage.getItem(AUTH_IDENTITY_PENDING_KEY) === null; }
+    catch { return false; }
+  }
+
+  /** No existing API can settle a possibly outstanding identity write.
+   * Keep a browser-wide, noncredential gate across navigation/reload/sign-in. */
+  public async identityMutation<T>(
+    fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal,
+  ): Promise<IdentityMutationResult<T>> {
+    this.ensureChannel();
+    const blocked = { kind: 'aborted' } as const;
+    if (!this.identityChangesAvailable() || !this.isFenceCurrent(fence)) return blocked;
+    return this.withCookieLock<IdentityMutationResult<T>>(async () => {
+      if (signal?.aborted || !this.isFenceCurrent(fence) || !this.identityChangesAvailable()) return blocked;
+      try { localStorage.setItem(AUTH_IDENTITY_PENDING_KEY, 'pending'); }
+      catch { return blocked; }
+      let result: IdentityMutationResult<T>;
+      try { result = await request(); }
+      catch { result = { kind: 'uncertain', reason: 'network' }; }
+      if (result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
+        try { localStorage.removeItem(AUTH_IDENTITY_PENDING_KEY); return result; }
+        catch { /* Keep fail-closed disposition if storage cannot be updated. */ }
+      }
+      return { kind: 'uncertain', reason: 'invalid_response' };
+    }, blocked, signal);
   }
 
   public getGeneration(): number {
