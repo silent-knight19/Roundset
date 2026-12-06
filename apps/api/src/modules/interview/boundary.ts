@@ -1,3 +1,5 @@
+import { HttpError } from '../../core/errors.js';
+import type { InterviewErrorResponse } from '@roundset/contracts';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import type { CreateInterviewRequest, InterviewExpectedVersionRequest, FinalizeInterviewTurnRequest,
   AdvanceInterviewTurnRequest, ListInterviewsQuery, InterviewMutationResponse, InterviewPendingResponse,
@@ -31,4 +33,12 @@ export interface EvaluationBoundary {
   evaluate(ctx: InterviewCommandContext, id: string, input: InterviewExpectedVersionRequest):
     Promise<EvaluateInterviewResponse['data'] | EvaluateInterviewPendingResponse['data']>;
   result(claims: AccessTokenPayload, id: string): Promise<GetInterviewResultResponse['data']>;
+}
+
+/** Only shared-contract-approved details may reach the route serializer. */
+export class InterviewBoundaryError extends HttpError {
+  constructor(status: number, code: InterviewErrorResponse['error']['code'],
+    readonly details?: InterviewErrorResponse['error']['details']) {
+    super(status, code, 'Interview request could not be completed');
+  }
 }

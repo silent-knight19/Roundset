@@ -1,4 +1,7 @@
-import { Router, json, type Request, type Response } from 'express';
+import { Router, json, type Request, type Response, type ErrorRequestHandler } from 'express';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import { isIP } from 'node:net';
+import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/rate-limit/types.js';
 import { z } from 'zod';
 import * as C from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
@@ -7,7 +10,7 @@ import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
 import { createOriginAndFetchMetadataMiddleware } from '../modules/auth/session/middleware.js';
 import { createFloodShedderMiddleware, type InProcessFloodShedder } from '../modules/auth/rate-limit/flood-shedder.js';
 import type { AccessTokenPayload } from '../modules/auth/session/types.js';
-import type { InterviewBoundary, EvaluationBoundary, InterviewCommandContext } from '../modules/interview/boundary.js';
+import { InterviewBoundaryError, type InterviewBoundary, type EvaluationBoundary, type InterviewCommandContext } from '../modules/interview/boundary.js';
 
 function parse<S extends z.ZodType>(schema: S, value: unknown): z.infer<S> {
   const parsed = schema.safeParse(value);
@@ -30,6 +33,11 @@ export function createInterviewRouter(options: {
   const body = json({ limit: JSON_BODY_LIMIT_BYTES });
   const interview = () => options.interviews ?? unavailable();
   const evaluation = () => options.evaluation ?? unavailable();
+  const subnetLimit = rateLimit({
+    windowMs: 60_000, limit: 60, standardHeaders: false, legacyHeaders: false, passOnStoreError: false,
+    keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
+    handler: (_req, res, next) => { res.setHeader('Retry-After', '60'); next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED')); },
+  });
   let active = 0;
   function route(method: 'get' | 'post', path: string,
     run: (req: Request, res: Response, ctx: InterviewCommandContext) => Promise<void>) {
@@ -40,7 +48,7 @@ export function createInterviewRouter(options: {
         return next(new HttpError(403, 'FORBIDDEN', 'Forbidden origin'));
       }
       next();
-    }, ...(method === 'post' ? [origin, flood, body] : [flood]), async (req, res, next) => {
+    }, ...(method === 'post' ? [origin, flood, subnetLimit, body] : [flood, subnetLimit]), async (req, res, next) => {
       try {
         const key = method === 'post' ? parse(C.InterviewIdempotencyKeySchema, req.headers['idempotency-key']) : '';
         if (method === 'post') parse(C.InterviewEmptyQuerySchema, req.query);
@@ -51,7 +59,7 @@ export function createInterviewRouter(options: {
           const claims = await options.authenticate(req.headers.authorization);
           await run(req, res, { claims, key, requestId: getRequestId(res, req) });
         } finally { active--; }
-      } catch (error) { next(error instanceof HttpError ? error : new ServiceUnavailableError('Interview operations unavailable')); }
+      } catch (error) { next(error); }
     });
   }
   function send(res: Response, schema: z.ZodType, data: unknown, ctx: InterviewCommandContext, status = 200) {
@@ -109,5 +117,36 @@ export function createInterviewRouter(options: {
     const pending = 'generationStatus' in result;
     send(res, pending ? C.EvaluateInterviewPendingResponseSchema : C.EvaluateInterviewResponseSchema, result, ctx, pending ? 202 : 200);
   });
+  // Applied only to this router; never serialize arbitrary service or provider text.
+  const errors: ErrorRequestHandler = (error: unknown, req, res, next) => {
+    if (res.headersSent) return next(error);
+    const requestId = getRequestId(res, req);
+    const isHttp = error instanceof HttpError;
+    const parsed = C.InterviewErrorCodeSchema.safeParse(isHttp ? error.code : undefined);
+    const parser = error as { type?: string; status?: number } | null;
+    let code: C.InterviewErrorResponse['error']['code'] = parsed.success ? parsed.data : 'SERVICE_UNAVAILABLE';
+    let status = isHttp ? error.statusCode : 503;
+    if (parser?.type === 'entity.parse.failed' || parser?.type === 'entity.too.large') {
+      code = 'INVALID_INPUT'; status = parser.type === 'entity.too.large' ? 413 : 400;
+    } else if (isHttp && error.code === 'CONSENT_REQUIRED') {
+      code = 'AI_PRIVACY_INELIGIBLE'; status = 403;
+    } else if (isHttp && error.code === 'STATE_CONFLICT') {
+      code = 'INTERVIEW_STATE_CONFLICT'; status = 409;
+    } else if (!parsed.success) {
+      status = 503;
+    }
+    const details = error instanceof InterviewBoundaryError ? error.details : undefined;
+    const payload = C.InterviewErrorResponseSchema.safeParse({ error: { code,
+      message: code === 'INVALID_INPUT' ? 'Invalid interview request' : code === 'AUTH_REQUIRED' ? 'Authentication required' :
+        code === 'NOT_FOUND' ? 'Not found' : 'Interview request could not be completed', requestId,
+      ...(details ? { details } : {}) } });
+    if (!payload.success) {
+      res.status(503).json(C.InterviewErrorResponseSchema.parse({ error: { code: 'SERVICE_UNAVAILABLE',
+        message: 'Interview operations unavailable', requestId } }));
+      return;
+    }
+    res.status(status).json(payload.data);
+  };
+  router.use(errors);
   return router;
 }
