@@ -201,11 +201,13 @@ export class SessionCoordinator {
     const boundary = readBoundary();
     if (boundary === this.knownBoundary) return;
     this.knownBoundary = boundary;
+    this.observedStorageBoundary = boundary;
     this.inMemoryUnresolvedState = 'relogin_required';
     this.bumpGeneration();
     this.callbacks?.onExternalInvalidation('relogin_required');
   };
 
+  private observedStorageBoundary: string | null | undefined;
   private channelFailed = false;
   public get crossTabSupported(): boolean {
     return isWebLocksSupported() && isBroadcastChannelSupported() && !this.channelFailed;
@@ -251,8 +253,15 @@ export class SessionCoordinator {
             msg.reason === 'relogin_required' ||
             msg.reason === 'uncertain_refresh')
         ) {
-          this.inMemoryUnresolvedState =
-            msg.reason === 'uncertain_refresh' ? 'uncertain' : msg.reason;
+          const status = msg.reason === 'uncertain_refresh' ? 'uncertain' : msg.reason;
+          // Boundary invalidation may have arrived via storage first. For
+          // same-boundary refresh failures, a newer in-progress operation
+          // supersedes a delayed notification about the earlier marker.
+          const marker = readCrossTabSyncMarker();
+          if (alreadyObserved && (this.observedStorageBoundary === msg.boundary ||
+              this.inMemoryUnresolvedState === status ||
+              (marker.ok && marker.marker?.status === 'in_progress'))) return;
+          this.inMemoryUnresolvedState = status;
           this.bumpGeneration();
           this.callbacks?.onExternalInvalidation(msg.reason);
         }
@@ -296,6 +305,7 @@ export class SessionCoordinator {
     try {
       localStorage.setItem(AUTH_SESSION_BOUNDARY_KEY, next);
       this.knownBoundary = next;
+      this.observedStorageBoundary = undefined;
       return next;
     } catch {
       return undefined;
@@ -796,6 +806,10 @@ export class SessionCoordinator {
   ): Promise<LogoutAllResult> {
     const prior = this.beginLogout();
     if (prior === undefined) return { kind: 'error', error: 'Secure sign-out coordination is unavailable.' };
+    if (options.expected && prior) {
+      this.markUncertainLogout();
+      return { kind: 'uncertain', error: 'A prior session mutation is unresolved. Global sign-out was not confirmed.' };
+    }
     let result = await logoutAllSessions(options);
 
     // Only a definitive AUTH_REQUIRED rejection permits one recovery attempt.
@@ -805,6 +819,7 @@ export class SessionCoordinator {
         !options.signal?.aborted) {
       const recovered = await refreshSession(options);
       if (recovered.kind === 'authenticated' && this.isFenceCurrent(fence) &&
+          recovered.data.user.emailVerified && recovered.data.user.accountStatus === 'ACTIVE' &&
           recovered.data.user.id === options.expected.userId &&
           recovered.data.session.id === options.expected.sessionId && !options.signal?.aborted) {
         result = await logoutAllSessions({ ...options, accessToken: recovered.data.accessToken });

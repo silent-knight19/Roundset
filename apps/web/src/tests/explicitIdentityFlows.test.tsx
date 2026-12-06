@@ -418,6 +418,49 @@ describe('R1 session security regressions', () => {
     expect((await next.explicitMutation(fence, 'login', async () => ({ kind: 'success', data: session }))).result.kind).toBe('success');
   });
 
+  it('ignores duplicate logout notifications after a newer boundary is published', async () => {
+    const a = coordinator(); const b = coordinator();
+    const logout = vi.fn(); const invalidate = vi.fn();
+    b.attachCallbacks({ onExternalInvalidation: invalidate, onExternalLogout: logout });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(204)));
+    await a.logout();
+    const previous = messages.at(-1);
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect((await b.explicitMutation(b.captureFence()!, 'login', async () => ({ kind: 'success', data: session }))).result.kind).toBe('success');
+    const currentFence = b.captureFence()!;
+    for (const receiver of channels) receiver.onmessage?.({ data: previous } as MessageEvent);
+    window.dispatchEvent(new StorageEvent('storage', { key: AUTH_SESSION_BOUNDARY_KEY }));
+    expect(b.isFenceCurrent(currentFence)).toBe(true);
+    expect(logout).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a concurrent login from dispatching during global sign-out recovery', async () => {
+    const a = coordinator(); const b = coordinator();
+    let complete!: (r: Response) => void;
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(rejection(401, 'AUTH_REQUIRED'))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { complete = resolve; }))
+      .mockResolvedValueOnce(response(204));
+    vi.stubGlobal('fetch', fetch);
+    const signingOut = a.logoutAll({ accessToken: 'synthetic-expired', expected });
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const loginRequest = vi.fn(async () => ({ kind: 'success', data: session } as const));
+    const loggingIn = b.explicitMutation(b.captureFence()!, 'login', loginRequest);
+    complete(response(200, session));
+    expect((await signingOut).kind).toBe('logged_out_all');
+    expect((await loggingIn).result.kind).toBe('aborted');
+    expect(loginRequest).not.toHaveBeenCalled();
+  });
+
+  it('does not allocate a channel for an unused coordinator and disposes an attached channel', () => {
+    const c = coordinator();
+    expect(channels.size).toBe(0);
+    c.attachCallbacks({ onExternalLogout: vi.fn(), onExternalInvalidation: vi.fn() });
+    expect(channels.size).toBe(1);
+    c.dispose();
+    expect(channels.size).toBe(0);
+  });
+
   it('retains unresolved identity gate after fresh sign-in', async () => {
     const c = coordinator();
     const mutation = vi.fn(async () => ({ kind: 'uncertain', reason: 'network' } as const));
