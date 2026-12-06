@@ -104,6 +104,16 @@ describe('FE-03 contract-validated identity mutation transport', () => {
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
+  it('classifies malformed and unexpected HTTP rejection envelopes as uncertain', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(respond(408, { error: { code: 'AUTH_REQUIRED', message: 'timeout', requestId: meta.requestId } }))
+      .mockResolvedValueOnce(respond(400, { error: { code: 'CONSENT_REQUIRED' } }))
+      .mockResolvedValueOnce(respond(400, { error: { code: 'OTP_INVALID', message: 'wrong route', requestId: meta.requestId } }));
+    vi.stubGlobal('fetch', fetch);
+    for (let i = 0; i < 3; i++) expect((await exchangeGoogleProof({ firebaseIdToken: proof })).kind).toBe('uncertain');
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it('distinguishes cancellation before dispatch from uncertain cancellation and timeout after dispatch', async () => {
     const fetch = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });

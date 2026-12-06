@@ -540,7 +540,17 @@ async function identityMutation<I, O>(
   if (status !== expectedStatus) {
     if (status < 400 || status >= 500) return { kind: 'uncertain', reason: 'invalid_response' };
     const code = definitiveRejection(status, response.json);
-    if (!code) return { kind: 'uncertain', reason: 'invalid_response' };
+    const common: readonly AuthErrorCode[] = ['INVALID_INPUT', 'AUTH_REQUIRED', 'FORBIDDEN', 'AUTH_RATE_LIMITED'];
+    const specific: Readonly<Record<string, readonly AuthErrorCode[]>> = {
+      '/login': ['INVALID_CREDENTIALS', 'ACCOUNT_SUSPENDED', 'EMAIL_UNVERIFIED'],
+      '/google/exchange': ['CONSENT_REQUIRED', 'REGISTRATION_RESTRICTED', 'IDENTITY_LINK_REQUIRED', 'ACCOUNT_SUSPENDED'],
+      '/reauth': ['REAUTH_REQUIRED', 'INVALID_CREDENTIALS'],
+      '/identities/link-google': ['REAUTH_REQUIRED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
+      '/identities/link-password/start': ['REAUTH_REQUIRED', 'OTP_RATE_LIMITED', 'STATE_CONFLICT'],
+      '/identities/link-password': ['REAUTH_REQUIRED', 'OTP_INVALID', 'OTP_RATE_LIMITED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
+    };
+    const allowed = path.endsWith('/unlink') ? ['REAUTH_REQUIRED', 'STATE_CONFLICT'] : specific[path] ?? [];
+    if (!code || (!common.includes(code) && !allowed.includes(code))) return { kind: 'uncertain', reason: 'invalid_response' };
     return { kind: 'rejected', status, code,
       ...(status === 429 && response.retryAfterSeconds !== undefined ? { retryAfterSeconds: response.retryAfterSeconds } : {}) };
   }
