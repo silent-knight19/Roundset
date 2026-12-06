@@ -75,7 +75,7 @@ export class ConversationController {
 
   private isRunning = false;
   private sessionId = 0;
-  private activeToken = 0;
+  private playbackToken = 0;
   private messageSeq = 0;
   private turnCount = 0;
   private answerSentAt: number | null = null;
@@ -201,8 +201,8 @@ export class ConversationController {
     }
   }
 
-  private clearPendingAsync(): void {
-    ++this.activeToken;
+  private cancelPlayback(): void {
+    ++this.playbackToken;
     this.clearActiveAudio();
   }
 
@@ -311,7 +311,7 @@ export class ConversationController {
     const request = this.pendingRequest;
     this.pendingRequest = null;
     request?.abort();
-    this.clearPendingAsync();
+    this.cancelPlayback();
     this.clearTimers();
     this.releaseRecognition();
     const vad = this.vadAdapter;
@@ -335,7 +335,7 @@ export class ConversationController {
     if (this.stage === 'speaking' || this.stage === 'generating') {
       this.interruptedCount++;
       this.logEvent('Manual interruption');
-      this.clearPendingAsync();
+      this.cancelPlayback();
       this.draft = '';
       this.setStage('listening');
       this.setStatus(
@@ -389,7 +389,7 @@ export class ConversationController {
     this.stage = 'requesting';
     this.clearTimers();
     this.releaseRecognition();
-    this.clearPendingAsync();
+    this.cancelPlayback();
     this.vadSpeech = false;
     this.draft = '';
     this.answerSentAt = performance.now();
@@ -427,7 +427,8 @@ export class ConversationController {
         }),
         cancelled,
       ]);
-      if (!this.isCurrent(request.sessionId) || this.pendingRequest !== operation || signal.aborted) return;
+      if (!this.isCurrent(request.sessionId) || this.pendingRequest !== operation) return;
+      if (signal.aborted) throw new Error('Turn request cancelled');
       if (typeof response !== 'string' || !response.trim() || response.length > 4000) {
         throw new Error('Invalid turn response');
       }
@@ -437,7 +438,9 @@ export class ConversationController {
         // Never automatically retry a possibly committed answer, or invent a question.
         this.releaseSession();
         this.setStage('error');
-        this.setStatus('Interviewer question unavailable. Session stopped; answer outcome is unconfirmed. Reset or start a new conversation.');
+        this.setStatus(request.kind === 'answer'
+          ? 'Interviewer question unavailable. Session stopped; answer outcome is unconfirmed. Reset or start a new conversation.'
+          : 'Initial interviewer question unavailable. Session stopped. Reset or start a new conversation.');
       }
       return;
     } finally {
@@ -447,13 +450,14 @@ export class ConversationController {
     }
     if (!this.isCurrent(request.sessionId)) return;
     this.appendMessage('interviewer', question);
+    if (!this.isCurrent(request.sessionId)) return;
     this.logEvent('Interviewer question received');
     await this.speak(question, request.sessionId);
   }
 
   private async speak(text: string, sessionGen: number): Promise<void> {
     if (!this.isRunning || this.sessionId !== sessionGen) return;
-    const currentToken = ++this.activeToken;
+    const currentToken = ++this.playbackToken;
 
     this.setStage('generating');
     if (this.inputMode === 'voice') {
@@ -461,13 +465,14 @@ export class ConversationController {
     }
     this.setStatus('Synthesizing interviewer speech locally with Kokoro (ONNX)…');
 
+    if (!this.isCurrent(sessionGen) || this.playbackToken !== currentToken) return;
     const startMs = performance.now();
     try {
       const output = await synthesizeKokoro(text, this.voice);
 
       if (
         !this.isRunning ||
-        this.activeToken !== currentToken ||
+        this.playbackToken !== currentToken ||
         this.sessionId !== sessionGen
       ) {
         return;
@@ -475,7 +480,7 @@ export class ConversationController {
 
       const audio = playAudioBlob(output.blob, {
         onPlaying: () => {
-          if (this.activeToken !== currentToken || this.sessionId !== sessionGen) return;
+          if (this.playbackToken !== currentToken || this.sessionId !== sessionGen) return;
           this.setStage('speaking');
           this.setStatus(
             this.inputMode === 'voice'
@@ -491,10 +496,10 @@ export class ConversationController {
           );
         },
         onEnded: () => {
-          if (this.activeToken !== currentToken || this.sessionId !== sessionGen || !this.isRunning) {
+          if (this.playbackToken !== currentToken || this.sessionId !== sessionGen || !this.isRunning) {
             return;
           }
-          this.clearPendingAsync();
+          this.cancelPlayback();
           this.setStage('listening');
           this.setStatus(
             this.inputMode === 'voice'
@@ -509,8 +514,8 @@ export class ConversationController {
           }
         },
         onError: () => {
-          if (this.activeToken !== currentToken || this.sessionId !== sessionGen) return;
-          this.clearPendingAsync();
+          if (this.playbackToken !== currentToken || this.sessionId !== sessionGen) return;
+          this.cancelPlayback();
           this.setStage('listening');
           this.setStatus(
             'Kokoro audio playback failed. You can still answer by typing below.',
@@ -520,14 +525,14 @@ export class ConversationController {
           }
         },
       });
-      if (this.activeToken === currentToken && this.isCurrent(sessionGen)) {
+      if (this.playbackToken === currentToken && this.isCurrent(sessionGen)) {
         this.currentAudio = audio;
       } else {
         cancelAudio(audio);
       }
     } catch {
       if (
-        this.activeToken !== currentToken ||
+        this.playbackToken !== currentToken ||
         this.sessionId !== sessionGen ||
         !this.isRunning
       ) {
@@ -558,7 +563,7 @@ export class ConversationController {
     if (this.stage === 'speaking' || this.stage === 'generating') {
       this.logEvent('Barge-in detected: AI voice interrupted');
       this.interruptedCount++;
-      this.clearPendingAsync();
+      this.cancelPlayback();
       this.recognitionAdapter?.stop(false);
       this.draft = '';
       this.setStage('listening');
@@ -571,7 +576,7 @@ export class ConversationController {
   }
 
   private handleVoiceEnd(): void {
-    if (!this.isRunning || this.inputMode !== 'voice') return;
+    if (!this.isRunning || this.inputMode !== 'voice' || this.stage === 'requesting' || this.stage === 'setup') return;
     this.vadSpeech = false;
     this.emitState();
 

@@ -619,6 +619,27 @@ describe('ConversationController', () => {
     controller.cleanup();
   });
 
+  it('manual send wins the automatic pause timer race exactly once', async () => {
+    const source = injectedSource();
+    const delayed = deferred<unknown>();
+    source.request.mockReturnValueOnce(delayed.promise);
+    const controller = new ConversationController({ turnSource: source, autoSubmitOnPause: true });
+    await controller.startSession();
+    audioCallbacks.onPlaying?.();
+    audioCallbacks.onEnded?.();
+    mockRecognitionAdapter.callbacks?.onTranscript?.({ final: 'Synthetic speech', interim: '', display: 'Synthetic speech' });
+    mockVADAdapter.callbacks?.onSpeechEnd?.();
+    expect(controller.getState().stage).toBe('processing');
+    const manual = controller.submitAnswer('Corrected speech');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(source.request).toHaveBeenCalledTimes(2);
+    expect(source.request.mock.calls[1]![0]).toMatchObject({ kind: 'answer', answer: 'Corrected speech' });
+    delayed.resolve('Next question');
+    await manual;
+    expect(controller.getState().messages.filter(m => m.role === 'candidate')).toHaveLength(1);
+    controller.cleanup();
+  });
+
   it('stop aborts pending source and restart ignores late success and old speech callbacks', async () => {
     const delayed = deferred<unknown>();
     const source = injectedSource();
