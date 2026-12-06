@@ -106,15 +106,15 @@ export async function purgePendingAccount(connection: Connection, userId: string
   const intentId = 'firebase-cleanup-intent-v1:' + userId;
   const confirmedId = 'firebase-cleanup-confirmed-v1:' + userId;
   const cleanupFailure = {
-    targetId: userId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', outcome: 'FAILURE',
+    targetId: userId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', outcome: 'FAILURE' as const,
   };
   const intentFilter = {
     eventId: intentId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', targetId: userId,
-    outcome: 'SUCCESS', reasonCode: 'SYNTHETIC_CLEANUP_INTENT',
+    outcome: 'SUCCESS' as const, reasonCode: 'SYNTHETIC_CLEANUP_INTENT',
   };
   const confirmationFilter = {
     eventId: confirmedId, eventType: 'ACCOUNT_FIREBASE_CLEANUP', targetId: userId,
-    outcome: 'SUCCESS', reasonCode: 'SYNTHETIC_CLEANUP_CONFIRMED',
+    outcome: 'SUCCESS' as const, reasonCode: 'SYNTHETIC_CLEANUP_CONFIRMED',
   };
   const quarantined = () => new ServiceUnavailableError('Firebase cleanup quarantined');
   if (provider) {
