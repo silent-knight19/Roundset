@@ -8,6 +8,7 @@ import {
 } from './domain.js';
 import {
   NextGenerationStatusSchema, ReconciliationActionSchema, InterviewRecoveryActionSchema, EvaluationStatusSchema,
+  type InterviewCommittedOutcome,
 } from './enums.js';
 
 // Existing success envelope, strict at every object boundary for this contract only.
@@ -44,14 +45,25 @@ export const InterviewMutationResponseDataSchema = z.object(committedMutationFie
   .refine(data => Date.parse(data.operationReceipt.committedAt) <= Date.parse(data.interview.serverNow),
     { path: ['operationReceipt', 'committedAt'], message: 'Receipt cannot be newer than snapshot' });
 export const InterviewMutationResponseSchema = envelope(InterviewMutationResponseDataSchema);
-export const CreateInterviewResponseSchema = InterviewMutationResponseSchema;
-export const PreflightInterviewResponseSchema = InterviewMutationResponseSchema;
-export const StartInterviewResponseSchema = InterviewMutationResponseSchema;
-export const FinalizeInterviewTurnResponseSchema = InterviewMutationResponseSchema;
-export const AdvanceInterviewTurnResponseSchema = InterviewMutationResponseSchema;
-export const ResumeInterviewResponseSchema = InterviewMutationResponseSchema;
-export const CompleteInterviewResponseSchema = InterviewMutationResponseSchema;
-export const AbortInterviewResponseSchema = InterviewMutationResponseSchema;
+// Restrict receipts to the operation that produced them, not the current status.
+function committedResponse(outcomes: readonly InterviewCommittedOutcome[]) {
+  return envelope(InterviewMutationResponseDataSchema.refine(
+    data => outcomes.includes(data.operationReceipt.committedOutcome),
+    { path: ['operationReceipt', 'committedOutcome'], message: 'Receipt belongs to a different operation' },
+  ));
+}
+export const CreateInterviewResponseSchema = committedResponse(['PREFLIGHT']);
+export const PreflightInterviewResponseSchema = committedResponse(['READY', 'ABORTED_PREFLIGHT']);
+export const StartInterviewResponseSchema = committedResponse(['ACTIVE', 'ABORTED_PREFLIGHT']);
+export const FinalizeInterviewTurnResponseSchema = committedResponse(['ANSWER_FINALIZED']);
+export const AdvanceInterviewTurnResponseSchema = committedResponse([
+  'NEXT_QUESTION_COMMITTED', 'RECOVERING', 'COMPLETED', 'EXPIRED', 'ABORTED_SYSTEM',
+]);
+export const ResumeInterviewResponseSchema = committedResponse([
+  'ACTIVE', 'RECOVERING', 'COMPLETED', 'EXPIRED', 'ABORTED_PREFLIGHT', 'ABORTED_SYSTEM',
+]);
+export const CompleteInterviewResponseSchema = committedResponse(['COMPLETED', 'EXPIRED', 'ABORTED_SYSTEM']);
+export const AbortInterviewResponseSchema = committedResponse(['ABORTED_PREFLIGHT']);
 
 // A 202 is nonterminal transport guidance, not a completed receipt.
 export const InterviewPendingResponseDataSchema = z.object({
@@ -62,8 +74,12 @@ export const InterviewPendingResponseDataSchema = z.object({
 }).strict().refine(data => ['READY', 'ACTIVE', 'RECOVERING'].includes(data.interview.status) &&
   data.interview.currentQuestion === null, { path: ['interview'], message: 'Invalid pending generation snapshot' });
 export const InterviewPendingResponseSchema = envelope(InterviewPendingResponseDataSchema);
-export const StartInterviewPendingResponseSchema = InterviewPendingResponseSchema;
-export const AdvanceInterviewTurnPendingResponseSchema = InterviewPendingResponseSchema;
+export const StartInterviewPendingResponseSchema = envelope(InterviewPendingResponseDataSchema.refine(
+  data => data.interview.status === 'READY', { path: ['interview', 'status'], message: 'START pending requires READY' },
+));
+export const AdvanceInterviewTurnPendingResponseSchema = envelope(InterviewPendingResponseDataSchema.refine(
+  data => data.interview.status === 'ACTIVE', { path: ['interview', 'status'], message: 'Advance pending requires ACTIVE' },
+));
 
 export const GetInterviewNextResponseDataSchema = z.object({
   generationStatus: NextGenerationStatusSchema,
@@ -94,7 +110,8 @@ export const ReconcileInterviewResponseDataSchema = z.object({
   const terminal = isTerminalInterviewStatus(snapshot.status);
   const valid = action === 'TERMINAL' ? terminal :
     action === 'RECOVERING' ? snapshot.status === 'RECOVERING' :
-    !terminal && ['READY', 'ACTIVE', 'RECOVERING'].includes(snapshot.status);
+    !terminal && (action === 'PENDING' ? ['PREFLIGHT', 'READY', 'ACTIVE', 'RECOVERING'].includes(snapshot.status) :
+      ['READY', 'ACTIVE', 'RECOVERING'].includes(snapshot.status) && snapshot.currentQuestion === null);
   if (!valid || (action === 'PENDING' && data.pollAfter === undefined) ||
       (data.operationReceipt && Date.parse(data.operationReceipt.committedAt) > Date.parse(snapshot.serverNow))) {
     ctx.addIssue({ code: 'custom', path: ['reconciliationAction'], message: 'Inconsistent reconciliation projection' });
@@ -175,6 +192,8 @@ export type ResumeInterviewResponse = z.infer<typeof ResumeInterviewResponseSche
 export type CompleteInterviewResponse = z.infer<typeof CompleteInterviewResponseSchema>;
 export type AbortInterviewResponse = z.infer<typeof AbortInterviewResponseSchema>;
 export type InterviewPendingResponse = z.infer<typeof InterviewPendingResponseSchema>;
+export type StartInterviewPendingResponse = z.infer<typeof StartInterviewPendingResponseSchema>;
+export type AdvanceInterviewTurnPendingResponse = z.infer<typeof AdvanceInterviewTurnPendingResponseSchema>;
 export type GetInterviewNextResponse = z.infer<typeof GetInterviewNextResponseSchema>;
 export type ReconcileInterviewResponse = z.infer<typeof ReconcileInterviewResponseSchema>;
 export type FreeInterviewResultData = z.infer<typeof FreeInterviewResultDataSchema>;
