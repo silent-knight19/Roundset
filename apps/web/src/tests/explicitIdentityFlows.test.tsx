@@ -7,7 +7,7 @@ import { ProtectedRoute } from '../components/auth/ProtectedRoute';
 import { LoginPage } from '../pages/LoginPage';
 import { IdentityManagementPage } from '../pages/IdentityManagementPage';
 import {
-  SessionCoordinator, AUTH_SESSION_BOUNDARY_KEY, AUTH_SYNC_MARKER_KEY,
+  SessionCoordinator, AUTH_SESSION_BOUNDARY_KEY, AUTH_SYNC_MARKER_KEY, AUTH_IDENTITY_PENDING_KEY,
 } from '../lib/auth/sessionCoordinator';
 import type { GoogleProof } from '../lib/auth/firebaseProof';
 
@@ -357,5 +357,85 @@ describe('FE-03 identity-linking UI', () => {
     expect(fetch.mock.calls[3]?.[0]).toBe('/api/v1/auth/identities/FIREBASE_GOOGLE/unlink');
     expect(messages).toContainEqual(expect.objectContaining({ type: 'LOGOUT_ALL' }));
     assertNoPersistedSecrets();
+  });
+});
+
+describe('R1 session security regressions', () => {
+  const expected = { userId: user.id, sessionId: session.session.id };
+
+  it('recovers global sign-out after a definitive expired-access response', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(rejection(401, 'AUTH_REQUIRED'))
+      .mockResolvedValueOnce(response(200, { ...session, accessToken: 'synthetic-renewed' }))
+      .mockResolvedValueOnce(response(204));
+    vi.stubGlobal('fetch', fetch);
+    expect((await coordinator().logoutAll({ accessToken: 'synthetic-expired', expected })).kind).toBe('logged_out_all');
+    expect(fetch.mock.calls.map(call => call[0])).toEqual(['/api/v1/auth/logout-all', '/api/v1/auth/refresh', '/api/v1/auth/logout-all']);
+    expect(fetch.mock.calls[2]?.[1].headers.Authorization).toBe('Bearer synthetic-renewed');
+    expect(localStorage.getItem(AUTH_SYNC_MARKER_KEY)).toBeNull();
+  });
+
+  it.each(['session', 'principal', 'revoked', 'network'] as const)('fences unsuccessful global sign-out recovery: %s', async failure => {
+    const fetch = vi.fn().mockResolvedValueOnce(rejection(401, 'AUTH_REQUIRED'));
+    if (failure === 'network') fetch.mockRejectedValueOnce(new Error('network'));
+    else if (failure === 'revoked') fetch.mockResolvedValueOnce(rejection(401, 'AUTH_REQUIRED'));
+    else fetch.mockResolvedValueOnce(response(200, {
+      ...session, user: failure === 'principal' ? { ...user, id: 'another-user' } : user,
+      session: failure === 'session' ? { ...session.session, id: 'another-session' } : session.session,
+    }));
+    vi.stubGlobal('fetch', fetch);
+    expect((await coordinator().logoutAll({ accessToken: 'synthetic-expired', expected })).kind).toBe('uncertain');
+    expect((await coordinator().refresh()).result.kind).toBe('uncertain');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['logout', 'logoutAll'] as const)('fences a lost %s response across tabs', async method => {
+    const fetch = vi.fn().mockRejectedValueOnce(new Error('response lost'));
+    vi.stubGlobal('fetch', fetch);
+    const c = coordinator();
+    const result = method === 'logout' ? await c.logout({ accessToken: session.accessToken }) :
+      await c.logoutAll({ accessToken: session.accessToken, expected });
+    expect(result.kind).toBe('uncertain');
+    expect(JSON.parse(localStorage.getItem(AUTH_SYNC_MARKER_KEY)!).status).toBe('uncertain');
+    expect((await coordinator().refresh()).result.kind).toBe('uncertain');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    assertNoPersistedSecrets();
+  });
+
+  it.each(['logout', 'logoutAll'] as const)('deduplicates storage-first delayed %s notifications', async method => {
+    const first = coordinator(); const next = coordinator();
+    const invalidation = vi.fn();
+    next.attachCallbacks({ onExternalInvalidation: invalidation, onExternalLogout: vi.fn() });
+    delayMessages = true;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(204)));
+    if (method === 'logout') await first.logout();
+    else await first.logoutAll({ accessToken: session.accessToken, expected });
+    window.dispatchEvent(new StorageEvent('storage', { key: AUTH_SESSION_BOUNDARY_KEY }));
+    const fence = next.captureFence()!;
+    flushMessages();
+    expect(next.isFenceCurrent(fence)).toBe(true);
+    expect(invalidation).toHaveBeenCalledTimes(1);
+    expect((await next.explicitMutation(fence, 'login', async () => ({ kind: 'success', data: session }))).result.kind).toBe('success');
+  });
+
+  it('retains unresolved identity gate after fresh sign-in', async () => {
+    const c = coordinator();
+    const mutation = vi.fn(async () => ({ kind: 'uncertain', reason: 'network' } as const));
+    expect((await c.identityMutation(c.captureFence()!, mutation)).kind).toBe('uncertain');
+    expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBe('pending');
+    const other = coordinator();
+    expect((await other.explicitMutation(other.captureFence()!, 'login', async () => ({ kind: 'success', data: session }))).result.kind).toBe('success');
+    expect((await other.identityMutation(other.captureFence()!, mutation)).kind).toBe('aborted');
+    expect(mutation).toHaveBeenCalledTimes(1);
+    assertNoPersistedSecrets();
+  });
+
+  it('fails closed when BroadcastChannel construction throws', async () => {
+    globalThis.BroadcastChannel = class { constructor() { throw new Error('unavailable'); } } as unknown as typeof BroadcastChannel;
+    const c = coordinator();
+    const mutation = vi.fn(async () => ({ kind: 'success', data: session } as const));
+    expect((await c.explicitMutation(c.captureFence()!, 'login', mutation)).result.kind).toBe('aborted');
+    expect(c.crossTabSupported).toBe(false);
+    expect(mutation).not.toHaveBeenCalled();
   });
 });
