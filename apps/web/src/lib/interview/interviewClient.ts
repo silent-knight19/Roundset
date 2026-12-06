@@ -1,0 +1,185 @@
+import * as c from '@roundset/contracts';
+import type { SessionFence } from '../auth/sessionCoordinator';
+
+type Parser<T> = { safeParse(value: unknown): { success: true; data: T } | { success: false } };
+type Envelope<T> = { data: T; meta: { requestId: string } };
+type Auth = {
+  getAccessToken(): string | null;
+  captureFence(): SessionFence | null;
+  isFenceCurrent(fence: SessionFence): boolean;
+  refresh(options?: { signal?: AbortSignal }): Promise<void>;
+};
+export type InterviewErrorKind = 'invalid_input' | 'auth' | 'cancelled' | 'stale' | 'unavailable' | 'uncertain' | 'rejected';
+type SafeError = c.InterviewErrorResponse['error'];
+export class InterviewClientError extends Error {
+  constructor(
+    readonly kind: InterviewErrorKind,
+    readonly code?: SafeError['code'],
+    readonly details?: SafeError['details'],
+  ) {
+    super(kind === 'uncertain' ? 'Operation outcome could not be confirmed. Check the server state before retrying.' :
+      code === 'QUOTA_EXHAUSTED' ? 'Your monthly interview credit is exhausted.' :
+      code === 'ACTIVE_INTERVIEW_EXISTS' ? 'An interview already exists. Recover it before starting another.' :
+      code === 'AI_PRIVACY_INELIGIBLE' ? 'Required processing permission is unavailable.' :
+      code === 'INTERVIEW_EXPIRED' || code === 'RESERVATION_EXPIRED' ? 'This interview or reservation has expired.' :
+      kind === 'auth' || kind === 'stale' ? 'Your session changed. Sign in again to continue.' :
+      kind === 'invalid_input' ? 'Check the interview configuration or answer.' :
+      kind === 'cancelled' ? 'Request cancelled.' :
+      kind === 'rejected' ? 'The server rejected this operation. Check the current interview state.' :
+      'Interview service unavailable. Try again when the service is available.');
+    this.name = 'InterviewClientError';
+  }
+}
+
+function validated<T>(schema: Parser<T>, input: unknown): T {
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) throw new InterviewClientError('invalid_input');
+  return parsed.data;
+}
+function resource(id: string) {
+  return validated(c.InterviewResourceIdSchema, id);
+}
+export interface InterviewOperation<T> {
+  readonly key: string;
+  /** Repeated explicit execution retains the exact key and body. Reconcile unknown outcomes first. */
+  run(signal?: AbortSignal): Promise<T>;
+}
+type ResponseSpec<T> = { status: number; schema: Parser<Envelope<T>> };
+function spec<T>(status: number, schema: Parser<Envelope<T>>): ResponseSpec<T> { return { status, schema }; }
+
+export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fetch; timeoutMs?: number; uuid?: () => string } = {}) {
+  const fetcher = options.fetcher ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const uuid = options.uuid ?? (() => crypto.randomUUID());
+  // Bind this client to its original authenticated boundary, including before a retry.
+  const fence = auth.captureFence();
+  const current = () => fence !== null && auth.isFenceCurrent(fence);
+  function assertCurrent() {
+    if (!current()) throw new InterviewClientError('stale');
+  }
+
+  async function exchange<T>(path: string, specs: readonly ResponseSpec<T>[], signal?: AbortSignal, mutation?: { key: string; body: string }): Promise<T> {
+    assertCurrent();
+    if (signal?.aborted) throw new InterviewClientError('cancelled');
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, timeoutMs);
+    let dispatched = false;
+    let rejectAbort: (() => void) | undefined;
+    try {
+      const aborted = new Promise<never>((_, reject) => {
+        rejectAbort = () => reject(new InterviewClientError(mutation && dispatched ? 'uncertain' : signal?.aborted ? 'cancelled' : 'unavailable'));
+        controller.signal.addEventListener('abort', rejectAbort, { once: true });
+      });
+      const send = async (token: string) => {
+        assertCurrent();
+        if (controller.signal.aborted) throw new InterviewClientError(dispatched && mutation ? 'uncertain' : 'cancelled');
+        dispatched = true;
+        const response = await fetcher('/api/v1' + path, {
+          method: mutation ? 'POST' : 'GET',
+          cache: 'no-store', credentials: 'omit', redirect: 'error',
+          headers: {
+            Accept: 'application/json', Authorization: 'Bearer ' + token,
+            ...(mutation ? { 'Content-Type': 'application/json', 'Idempotency-Key': mutation.key } : {}),
+          },
+          body: mutation?.body, signal: controller.signal,
+        });
+        assertCurrent();
+        const raw: unknown = await response.json();
+        assertCurrent();
+        return { status: response.status, raw };
+      };
+      const token = auth.getAccessToken();
+      if (!token) throw new InterviewClientError('auth');
+      let reply = await Promise.race([send(token), aborted]);
+      let failure = c.InterviewErrorResponseSchema.safeParse(reply.raw);
+      if (reply.status === 401 && failure.success && failure.data.error.code === 'AUTH_REQUIRED') {
+        // Only a validated authentication rejection permits a single retry.
+        dispatched = false;
+        await Promise.race([auth.refresh({ signal: controller.signal }), aborted]);
+        assertCurrent();
+        const renewed = auth.getAccessToken();
+        if (!renewed) throw new InterviewClientError('auth');
+        reply = await Promise.race([send(renewed), aborted]);
+        failure = c.InterviewErrorResponseSchema.safeParse(reply.raw);
+      }
+      assertCurrent();
+      if (controller.signal.aborted) throw new InterviewClientError(mutation && dispatched ? 'uncertain' : 'cancelled');
+      const selected = specs.find(item => item.status === reply.status);
+      if (selected) {
+        const parsed = selected.schema.safeParse(reply.raw);
+        if (parsed.success) return parsed.data.data;
+      }
+      if (failure.success && reply.status >= 400 && reply.status <= 499) {
+        const { code, details } = failure.data.error;
+        if (reply.status === 401 && code === 'AUTH_REQUIRED') throw new InterviewClientError('auth', code);
+        if (reply.status === 403 && code === 'FORBIDDEN') throw new InterviewClientError('rejected', code);
+        if (mutation && ['REQUEST_IN_PROGRESS', 'RECONCILIATION_PENDING', 'REPLAY_CONFLICT', 'INTERVIEW_STATE_CONFLICT'].includes(code)) {
+          throw new InterviewClientError('uncertain', code, details);
+        }
+        // Only recognized definitive rejections are surfaced as such.
+        if ((reply.status === 400 && code === 'INVALID_INPUT') ||
+            (reply.status === 404 && code === 'NOT_FOUND') ||
+            (reply.status === 409 && ['ACTIVE_INTERVIEW_EXISTS', 'INTERVIEW_EXPIRED', 'RESERVATION_EXPIRED', 'INTERVIEW_ALREADY_STARTED', 'QUOTA_EXHAUSTED'].includes(code)) ||
+            (reply.status === 429 && ['QUOTA_EXHAUSTED', 'AUTH_RATE_LIMITED', 'AI_RATE_LIMITED'].includes(code))) {
+          throw new InterviewClientError('rejected', code, details);
+        }
+      }
+      throw new InterviewClientError(mutation ? 'uncertain' : 'unavailable',
+        failure.success ? failure.data.error.code : undefined);
+    } catch (error) {
+      if (!current()) throw new InterviewClientError('stale');
+      if (error instanceof InterviewClientError) throw error;
+      throw new InterviewClientError(mutation && dispatched ? 'uncertain' : signal?.aborted ? 'cancelled' : 'unavailable');
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (rejectAbort) controller.signal.removeEventListener('abort', rejectAbort);
+      controller.abort();
+    }
+  }
+
+  function get<T>(path: string, schema: Parser<Envelope<T>>, signal?: AbortSignal) {
+    return exchange(path, [spec(200, schema)], signal);
+  }
+  function command<I, T>(path: string, input: unknown, request: Parser<I>, specs: readonly ResponseSpec<T>[]): InterviewOperation<T> {
+    assertCurrent();
+    const body = JSON.stringify(validated(request, input));
+    const key = validated(c.InterviewIdempotencyKeySchema, uuid());
+    let inFlight: Promise<T> | null = null;
+    return Object.freeze({ key, run(signal?: AbortSignal) {
+      if (inFlight) return inFlight;
+      inFlight = exchange(path, specs, signal, { key, body }).finally(() => { inFlight = null; });
+      return inFlight;
+    } });
+  }
+  const interview = (id: string) => '/interviews/' + resource(id);
+  const turn = (id: string, turnId: string) => interview(id) + '/turns/' + resource(turnId);
+  type Start = c.StartInterviewResponse['data'] | c.StartInterviewPendingResponse['data'];
+  type Advance = c.AdvanceInterviewTurnResponse['data'] | c.AdvanceInterviewTurnPendingResponse['data'];
+  type Evaluate = c.EvaluateInterviewResponse['data'] | c.EvaluateInterviewPendingResponse['data'];
+  return {
+    entitlements: (signal?: AbortSignal) => get('/entitlements/me', c.GetEntitlementsMeResponseSchema, signal),
+    list: (input: Partial<c.ListInterviewsQuery> = {}, signal?: AbortSignal) => {
+      const query = validated(c.ListInterviewsQuerySchema, input);
+      const params = new URLSearchParams({ limit: String(query.limit) });
+      if (query.cursor) params.set('cursor', query.cursor);
+      return get('/interviews?' + params.toString(), c.ListInterviewsResponseSchema, signal);
+    },
+    snapshot: (id: string, signal?: AbortSignal) => get(interview(id), c.GetInterviewResponseSchema, signal),
+    next: (id: string, signal?: AbortSignal) => get(interview(id) + '/next', c.GetInterviewNextResponseSchema, signal),
+    result: (id: string, signal?: AbortSignal) => get(interview(id) + '/result', c.GetInterviewResultResponseSchema, signal),
+    create: (input: c.CreateInterviewRequest) => command('/interviews', input, c.CreateInterviewRequestSchema, [spec(201, c.CreateInterviewResponseSchema)]),
+    preflight: (id: string, input: c.PreflightInterviewRequest) => command(interview(id) + '/preflight', input, c.PreflightInterviewRequestSchema, [spec(200, c.PreflightInterviewResponseSchema)]),
+    start: (id: string, input: c.StartInterviewRequest) => command<c.StartInterviewRequest, Start>(interview(id) + '/start', input, c.StartInterviewRequestSchema, [spec(200, c.StartInterviewResponseSchema), spec(202, c.StartInterviewPendingResponseSchema)]),
+    finalize: (id: string, turnId: string, input: c.FinalizeInterviewTurnRequest) => command(turn(id, turnId) + '/finalize', input, c.FinalizeInterviewTurnRequestSchema, [spec(200, c.FinalizeInterviewTurnResponseSchema)]),
+    advance: (id: string, turnId: string, input: c.AdvanceInterviewTurnRequest) => command<c.AdvanceInterviewTurnRequest, Advance>(turn(id, turnId) + '/advance', input, c.AdvanceInterviewTurnRequestSchema, [spec(200, c.AdvanceInterviewTurnResponseSchema), spec(202, c.AdvanceInterviewTurnPendingResponseSchema)]),
+    resume: (id: string, input: c.ResumeInterviewRequest) => command(interview(id) + '/resume', input, c.ResumeInterviewRequestSchema, [spec(200, c.ResumeInterviewResponseSchema)]),
+    reconcile: (id: string, input: c.ReconcileInterviewRequest) => command(interview(id) + '/reconcile', input, c.ReconcileInterviewRequestSchema, [spec(200, c.ReconcileInterviewResponseSchema)]),
+    complete: (id: string, input: c.CompleteInterviewRequest) => command(interview(id) + '/complete', input, c.CompleteInterviewRequestSchema, [spec(200, c.CompleteInterviewResponseSchema)]),
+    abort: (id: string, input: c.AbortInterviewRequest) => command(interview(id) + '/abort', input, c.AbortInterviewRequestSchema, [spec(200, c.AbortInterviewResponseSchema)]),
+    evaluate: (id: string, input: c.EvaluateInterviewRequest) => command<c.EvaluateInterviewRequest, Evaluate>(interview(id) + '/evaluate', input, c.EvaluateInterviewRequestSchema, [spec(200, c.EvaluateInterviewResponseSchema), spec(202, c.EvaluateInterviewPendingResponseSchema)]),
+  };
+}
+export type InterviewClient = ReturnType<typeof createInterviewClient>;
