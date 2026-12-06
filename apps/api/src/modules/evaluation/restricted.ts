@@ -79,8 +79,9 @@ export function validateRestrictedEvaluation(rawInput: unknown, rawProposal: unk
 /** Offline service boundary: validate before/after an injected evaluation operation.
  * No transport implementation, no private activation, no automatic retry. */
 export async function evaluateRestrictedOffline(input: unknown, deadlineAt: number,
-  now: () => number, generateFixture: (input: RestrictedEvaluationInput) => Promise<unknown>,
+  now: () => number, generateFixture: (input: RestrictedEvaluationInput, signal: AbortSignal) => Promise<unknown>,
 ): Promise<FreeInterviewResultData> {
+  if (process.env.NODE_ENV !== 'test') throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Evaluation fixture disabled');
   const snapshot = trustedInput(input);
   if (snapshot.questions.length === 0 || snapshot.questions.some(q => !q.answerText?.trim()))
     return failure('INSUFFICIENT_EVIDENCE');
@@ -89,12 +90,13 @@ export async function evaluateRestrictedOffline(input: unknown, deadlineAt: numb
       started < snapshot.completedAt || started >= deadlineAt ||
       deadlineAt - snapshot.completedAt > 90_000) return failure('UNAVAILABLE');
   // Restricted mock-only budget for the local fixture; not an approved live policy.
+  const cancellation = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const raw = await Promise.race([
-      generateFixture(structuredClone(snapshot)),
+      generateFixture(structuredClone(snapshot), cancellation.signal),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(invalid()), deadlineAt - started);
+        timer = setTimeout(() => { cancellation.abort(); reject(invalid()); }, deadlineAt - started);
       }),
     ]);
     const ended = now();
@@ -104,6 +106,7 @@ export async function evaluateRestrictedOffline(input: unknown, deadlineAt: numb
     return failure('UNAVAILABLE');
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    cancellation.abort();
   }
 }
 
@@ -125,4 +128,43 @@ export interface EvaluationPersistenceBoundary {
     >;
   publishIfCurrent(input: { userId: string; interviewId: string; operationId: string;
     claimNonce: string; generationEpoch: number; result: FreeInterviewResultData }): Promise<boolean>;
+}
+
+export type EvaluationFixtureOutcome =
+  | { kind: 'COMMITTED'; result: FreeInterviewResultData }
+  | { kind: 'PENDING' }
+  | { kind: 'STALE' };
+
+/** Exercises replay/claim/publication sequencing against injected offline ports.
+ * No live authority, durable storage, provider credentials or real admission.
+ * A production port must atomically implement the claim and budget admission
+ * before any provider invocation and re-fence current authority at publication. */
+export async function runEvaluationFixture(
+  request: { userId: string; interviewId: string; operationId: string; expectedVersion: number },
+  ports: EvaluationPersistenceBoundary & {
+    admitAndGenerateFixture(input: { userId: string; interviewId: string; operationId: string;
+      claimNonce: string; generationEpoch: number; deadlineAt: number;
+      snapshot: RestrictedEvaluationInput; signal: AbortSignal }): Promise<unknown>;
+  },
+  now: () => number,
+): Promise<EvaluationFixtureOutcome> {
+  if (process.env.NODE_ENV !== 'test') throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Evaluation fixture disabled');
+  const claim = await ports.claimCompleted(request);
+  if (claim.kind === 'PENDING') return { kind: 'PENDING' };
+  if (claim.kind === 'REPLAY') {
+    const result = projectFreeEvaluation(claim.result);
+    if (result.status === 'PENDING') throw invalid();
+    return { kind: 'COMMITTED', result };
+  }
+  if (claim.snapshot.interviewId !== request.interviewId || !claim.claimNonce ||
+      !Number.isSafeInteger(claim.generationEpoch) || claim.generationEpoch < 0) throw invalid();
+  const result = await evaluateRestrictedOffline(claim.snapshot, claim.deadlineAt, now,
+    (snapshot, signal) => ports.admitAndGenerateFixture({ userId: request.userId,
+      interviewId: request.interviewId, operationId: request.operationId,
+      claimNonce: claim.claimNonce, generationEpoch: claim.generationEpoch, deadlineAt: claim.deadlineAt,
+      snapshot, signal }));
+  const committed = await ports.publishIfCurrent({ userId: request.userId,
+    interviewId: request.interviewId, operationId: request.operationId,
+    claimNonce: claim.claimNonce, generationEpoch: claim.generationEpoch, result });
+  return committed ? { kind: 'COMMITTED', result: projectFreeEvaluation(result) } : { kind: 'STALE' };
 }
