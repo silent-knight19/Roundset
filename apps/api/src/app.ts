@@ -21,6 +21,8 @@ import { createStepUpRouter, type StepUpRouteServices } from './routes/step-up.j
 import { createProfileRouter } from './routes/profile.js';
 import { createPhoneRouter, type PhoneRouteServices } from './routes/phone.js';
 
+import { createEntitlementRouter, type EntitlementRouteServices } from './routes/entitlements.js';
+
 export interface CreateAppOptions {
   env?: AppConfig;
   readinessProvider?: ReadinessProvider;
@@ -31,6 +33,7 @@ export interface CreateAppOptions {
   googleAuth?: GoogleAuthRouteServices;
   stepUp?: StepUpRouteServices;
   phone?: PhoneRouteServices;
+  entitlements?: EntitlementRouteServices;
 }
 
 /**
@@ -103,6 +106,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use('/api/v1/auth', createPhoneRouter({
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
     enabled: isIsolatedMockAuthConfig(config), services: options.phone,
+  }));
+
+  app.use('/api/v1', createEntitlementRouter({
+    allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.entitlements : undefined,
   }));
 
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes
