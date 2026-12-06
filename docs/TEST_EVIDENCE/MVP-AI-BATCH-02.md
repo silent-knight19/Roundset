@@ -2,11 +2,12 @@
 
 Scope: independent A/D offline validation foundation, based on main 4d08ef00a052b810d5e3a632393c8e3201f9ed3f.
 The merged shared config is authoritative for role/track/topic compatibility.
-Three fixed slots on the selected topic (34/33/33), unique concepts, canonical
+Three fixed slots on the selected topic (34/33/33), shared PlanProposal.v1 shape and existing plan validator, unique concepts, canonical
 question and criterion text, strict existing proposal parsers, deadline and
 history validation. Follow-up is a fixed CLARIFY fixture for its parent,
-not an independent scored main slot. Existing synthetic policy and prompt
-builders remain unchanged. No network, database, route or provider activation.
+not an independent scored main slot. Existing synthetic policy remains unchanged. The fixture composition reuses the existing
+main and lower-trust prompt builders with immutable fixture templates and authoritative
+config/slot/answer descriptors; raw answer text is limited to the follow-up user message. No network, database, route or provider activation.
 
 These new exact-text competency/rubric fixtures require independent content
 and scoring-policy acceptance before any live use. They are intentionally
