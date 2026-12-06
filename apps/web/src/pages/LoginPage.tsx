@@ -176,7 +176,7 @@ export function LoginPage() {
 
         <button
           type="submit"
-          disabled={busy || !auth.crossTabSupported || authStatus === 'loading' || authStatus === 'authenticated'}
+          disabled={busy || authStatus === 'authenticated'}
           className="w-full py-2.5 px-4 bg-[#2563EB] hover:bg-blue-700 text-white text-sm font-semibold rounded-lg shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] focus-visible:ring-offset-2 cursor-pointer"
         >
           Sign In

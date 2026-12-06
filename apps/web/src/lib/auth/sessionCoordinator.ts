@@ -517,6 +517,7 @@ export class SessionCoordinator {
       return Promise.resolve({ kind: 'aborted' });
     }
 
+    if (readBoundary() === undefined) return Promise.resolve({ kind: 'uncertain', reason: 'coordination_storage_unavailable', error: 'Session coordination storage is unavailable.' });
     if (!this.hasCurrentBoundary()) {
       return Promise.resolve({ kind: 'relogin_required', status: 403, error: 'Session changed in another tab. Sign in again.' });
     }
@@ -743,8 +744,8 @@ export class SessionCoordinator {
     if (result.kind === 'logged_out') {
       // Only confirmed 204 server-side revocation clears unresolved uncertainty.
       this.inMemoryUnresolvedState = null;
-      if (!clearCrossTabSyncMarker()) { this.markUncertainLogout(); return { kind: 'uncertain', error: 'Sign-out coordination is unresolved.' }; }
       const boundary = this.publishBoundary();
+      if (boundary === undefined || !clearCrossTabSyncMarker()) { this.markUncertainLogout(); return { kind: 'uncertain', error: 'Sign-out coordination is unresolved.' }; }
       this.broadcast({
         type: 'LOGOUT',
         senderId: this.tabId,
@@ -821,20 +822,21 @@ export class SessionCoordinator {
     if (result.kind === 'logged_out_all') {
       this.bumpGeneration();
       this.inMemoryUnresolvedState = null;
-      if (!clearCrossTabSyncMarker()) {
+      const boundary = this.publishBoundary();
+      if (boundary === undefined || !clearCrossTabSyncMarker()) {
         this.markUncertainLogout();
         return { kind: 'uncertain', error: 'Global sign-out coordination is unresolved.' };
       }
-      const boundary = this.publishBoundary();
       this.broadcast({ type: 'LOGOUT_ALL', senderId: this.tabId,
         ...(boundary !== undefined ? { boundary } : {}) });
-    } else if (result.kind === 'uncertain' || (result.kind === 'unauthenticated' && options.expected)) {
+    } else if (result.kind === 'uncertain' || (result.kind === 'unauthenticated' && options.expected && result.status === 401)) {
       this.markUncertainLogout();
       return { kind: 'uncertain', error: 'Global sign-out was not confirmed. Sign in again before requesting it.' };
     } else if (!this.restoreLogoutMarker(prior)) {
       this.markUncertainLogout();
       return { kind: 'uncertain', error: 'Global sign-out coordination is unresolved.' };
     }
+    if (options.expected && result.kind === 'unauthenticated') return { kind: 'error', status: result.status, error: 'Global sign-out was rejected; no global revocation was confirmed.' };
     return result;
   }
 }
