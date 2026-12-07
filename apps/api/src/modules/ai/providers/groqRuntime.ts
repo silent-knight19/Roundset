@@ -62,11 +62,11 @@ export interface SyntheticBenchmarkResult extends BenchmarkObservation {
 class BenchmarkResolver implements AuthoritativeSourceResolver {
   resolveUserInterviewSource() { return null; }
   resolveServerTemplate(query: { templateId: string; templateVersion: string }): AuthoritativeServerTemplateRecord | null {
-    if (query.templateVersion !== 'v1' || !Object.hasOwn(fixtures, query.templateId)) return null;
+    if (query.templateVersion !== 'v2' || !Object.hasOwn(fixtures, query.templateId)) return null;
     return { ...query, content: fixtures[query.templateId as SyntheticGroqCase].system };
   }
   resolveSyntheticFixture(query: { fixtureId: string; fixtureVersion: string }): AuthoritativeSyntheticFixtureRecord | null {
-    if (query.fixtureVersion !== 'v1' || !Object.hasOwn(fixtures, query.fixtureId)) return null;
+    if (query.fixtureVersion !== 'v2' || !Object.hasOwn(fixtures, query.fixtureId)) return null;
     return { ...query, content: fixtures[query.fixtureId as SyntheticGroqCase].user };
   }
 }
@@ -159,12 +159,12 @@ export class SyntheticGroqRuntime {
       operationId: randomUUID(), generationEpoch: 1, attemptId, attemptNo, interviewId,
       purpose: purposeFor(kind), outputSchemaVersion: kind === 'FOLLOW_UP' ? 'FollowUpProposal.v1' :
         evaluationCase(kind) ? 'GroupedEvaluation.v1' : 'QuestionProposal.v1',
-      promptVersion: 'synthetic-benchmark-v1', dataClasses: ['SYNTHETIC'],
+      promptVersion: 'synthetic-benchmark-v2', dataClasses: ['SYNTHETIC'],
       sourceManifest: [
         { ref: 'template', kind: 'TRUSTED_TEMPLATE', inheritedClasses: [], ancestorRefs: [],
-          scope: { type: 'SERVER_TEMPLATE', templateId: kind, templateVersion: 'v1' } },
+          scope: { type: 'SERVER_TEMPLATE', templateId: kind, templateVersion: 'v2' } },
         { ref: 'fixture', kind: 'SYNTHETIC_FIXTURE', inheritedClasses: ['SYNTHETIC'], ancestorRefs: [],
-          scope: { type: 'SYNTHETIC_FIXTURE', fixtureId: kind, fixtureVersion: 'v1' } },
+          scope: { type: 'SYNTHETIC_FIXTURE', fixtureId: kind, fixtureVersion: 'v2' } },
       ],
       messages: [{ role: 'system', parts: [{ sourceRef: 'template', text: fixture.system }] },
         { role: 'user', parts: [{ sourceRef: 'fixture', text: fixture.user }] }],
@@ -190,7 +190,7 @@ export class SyntheticGroqRuntime {
     }, new BenchmarkResolver());
     if (proof.canonicalDataClasses.join(',') !== 'SYNTHETIC') throw denied();
     const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: proof.flattenedMessages,
-      max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+      max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
     if (body !== wire) throw denied();
     const permit = await this.#ledger.admit(async () => ({
       attemptId, operationId: intent.operationId, attemptNo, interviewId,
