@@ -3,6 +3,8 @@ import { InterviewRoleTracks, InterviewTrackTopics } from '@roundset/contracts';
 import type { SourceDescriptor } from '../src/modules/ai/contracts.js';
 import { DeterministicFakeSourceResolver } from '../src/modules/ai/provenance.js';
 import { serializeCanonicalCandidateConfig, serializeCanonicalPromptContext } from '../src/modules/ai/prompts/builders.js';
+import { prepareMainQuestion, prepareFollowUp, planInterview } from '../src/modules/ai/generation.js';
+import { resolveAndAuthorizeSourceManifest } from '../src/modules/ai/provenance.js';
 import { allocateRestrictedPlan, restrictedQuestion, validateRestrictedQuestion,
   validateRestrictedFollowUp, buildRestrictedMainFixturePrompt, buildRestrictedFollowUpFixturePrompt,
   restrictedMainTemplate, restrictedFollowUpTemplate } from '../src/modules/ai/rubrics/restricted.js';
@@ -90,6 +92,20 @@ describe('restricted offline rubric fixtures', () => {
     const main = { config, ordinal: 0, prior: [], now: 99, metadata, templateDescriptor,
       candidateConfigDescriptor, slotContextDescriptor };
     const prompt = buildRestrictedMainFixturePrompt(main, resolver);
+    const history = { config, mainQuestions: [], followUps: [], finalizedAnswers: 0, attemptsUsedTotal: 0 };
+    const prepared = prepareMainQuestion(history, main, resolver);
+    expect(planInterview(config)).toEqual(plan);
+    expect(prepared.intent.purpose).toBe('QUESTION');
+    expect(prepared.requestIdentity).not.toBe(prompt.requestIdentity);
+    const { messages, sourceManifest, dataClasses, interviewId, ...binding } = prepared.intent;
+    expect(resolveAndAuthorizeSourceManifest({ authenticatedUserId: metadata.authenticatedUserId,
+      interviewId, messages, descriptors: sourceManifest, declaredDataClasses: dataClasses,
+      requestBinding: { ...binding, provider: 'GROQ' } }, resolver).requestIdentity).toBe(prepared.requestIdentity);
+    expect(prepared.validateProposal(restrictedQuestion(config, 0), 100)).toEqual(restrictedQuestion(config, 0));
+    expect(() => prepared.validateProposal(restrictedQuestion(config, 0), 1000)).toThrow();
+    expect(() => prepareMainQuestion({ ...history, attemptsUsedTotal: 5 }, main, resolver)).toThrow();
+    expect(() => prepareMainQuestion({ ...history, attemptsUsedTotal: 1, finalizedAnswers: 1 }, main, resolver)).toThrow();
+    expect(() => prepareMainQuestion(history, { ...main, metadata: { ...metadata, attemptNo: 6 } }, resolver)).toThrow();
     expect(prompt.flattenedMessages.every(m => !m.content.includes(canary))).toBe(true);
     expect(() => buildRestrictedMainFixturePrompt({ ...main, candidateConfigDescriptor: answerDescriptor }, resolver)).toThrow();
     resolver.registerServerTemplate({ templateId: 'template', templateVersion: 'v1',
@@ -98,6 +114,17 @@ describe('restricted offline rubric fixtures', () => {
     const follow = { config, ordinal: 0, parentQuestionId: 'q1', parent: restrictedQuestion(config, 0),
       usedFollowUps: [], now: 99, metadata, templateDescriptor, parentContextDescriptor, answerDescriptor, finalizedAnswer: canary };
     const followPrompt = buildRestrictedFollowUpFixturePrompt(follow, resolver);
+    const completedParent = { ...history, mainQuestions: [{ questionId: 'q1', proposal: restrictedQuestion(config, 0) }],
+      finalizedAnswers: 1, attemptsUsedTotal: 1, lastFinalizedAnswer: { questionId: 'q1', turnId: 'turn1',
+        recordId: 'answer', recordVersion: 'v1', answerText: canary } };
+    const preparedFollow = prepareFollowUp(completedParent, follow, resolver);
+    expect(preparedFollow.intent.messages.find(m => m.role === 'system')?.parts.some(p => p.text.includes(canary))).toBe(false);
+    expect(preparedFollow.intent.messages.find(m => m.role === 'user')?.parts.some(p => p.text.includes(canary))).toBe(true);
+    expect(() => prepareFollowUp({ ...completedParent, attemptsUsedTotal: 5 }, follow, resolver)).toThrow();
+    expect(() => prepareFollowUp(completedParent, { ...follow, parentQuestionId: 'foreign' }, resolver)).toThrow();
+    expect(() => prepareFollowUp(completedParent, { ...follow, finalizedAnswer: 'tampered' }, resolver)).toThrow();
+    expect(() => prepareFollowUp({ ...completedParent, lastFinalizedAnswer: { ...completedParent.lastFinalizedAnswer, questionId: 'other' } }, follow, resolver)).toThrow();
+    expect(() => prepareFollowUp({ ...completedParent, lastFinalizedAnswer: { ...completedParent.lastFinalizedAnswer, recordVersion: 'v2' } }, follow, resolver)).toThrow();
     expect(followPrompt.flattenedMessages.find(m => m.role === 'system')?.content).not.toContain(canary);
     expect(followPrompt.flattenedMessages.find(m => m.role === 'user')?.content).toContain(canary);
     expect(() => buildRestrictedFollowUpFixturePrompt({ ...follow, finalizedAnswer: 'tampered' }, resolver)).toThrow();
