@@ -9,7 +9,8 @@ import { Notice, field, panel, primary, secondary, readable } from './CandidateU
 
 type Controller = Pick<ConversationController, 'startSession' | 'submitAnswer' | 'updateDraft' | 'manualInterrupt' | 'useTypedFallback' | 'cleanup'>;
 export interface VoiceRuntime {
-  warmup(): Promise<void>;
+  warmup(options?: { signal: AbortSignal; onProgress: (message: string) => void }): Promise<void>;
+  dispose?(): void;
   create(options: { turnSource: TurnSource; canContinue: () => boolean; onStateChange: (state: VoiceControllerState) => void }): Controller;
 }
 const stageText: Record<VoiceControllerState['stage'], string> = {
@@ -41,6 +42,8 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   const submittedQuestion = useRef<string | undefined>(undefined);
   const submittedSequence = useRef<number | undefined>(undefined);
   const warmingRef = useRef(false);
+  const warmupAbort = useRef<AbortController | null>(null);
+  const [progress, setProgress] = useState('');
   const [state, setState] = useState<VoiceControllerState | null>(null);
   const [snapshot, setSnapshot] = useState(initial);
   const [clock, setClock] = useState(deadline.current);
@@ -56,7 +59,9 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   const currentTime = () => remainingMs(authoritative.current, observedAt.current, performance.now());
   function dispose() {
     ++lifecycle.current;
+    warmupAbort.current?.abort(); warmupAbort.current = null;
     controller.current?.cleanup();
+    runtime.dispose?.();
     controller.current = null;
     submitted.current = false;
     warmingRef.current = false;
@@ -86,11 +91,16 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
     started.current = true;
     const generation = ++lifecycle.current;
     warmingRef.current = true;
-    setWarming(true); setReason('');
+    setWarming(true); setReason(''); setProgress('Preparing local voice model…');
     const valid = () => lifecycle.current === generation && permitted() &&
       (isTerminalInterviewStatus(authoritative.current.status) || currentTime() !== 0);
     try {
-      await live.current.runtime.warmup();
+      const abort = new AbortController(); warmupAbort.current = abort;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([live.current.runtime.warmup({ signal: abort.signal, onProgress: message => { if (valid() && !abort.signal.aborted) setProgress(message); } }),
+          new Promise<never>((_, reject) => { timeout = setTimeout(() => { abort.abort(); reject(new Error('Voice initialization timed out')); }, 90_000); })]);
+      } finally { clearTimeout(timeout); if (warmupAbort.current === abort) warmupAbort.current = null; }
       if (!valid()) {
         if (lifecycle.current === generation) halt('Voice setup is no longer authorized or the deadline has passed.');
         return;
@@ -142,7 +152,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
     {!activationAllowed || !processingAllowed() ? <Notice>Voice activation or approved processing permission is unavailable. No microphone or model is initialized.</Notice> : null}
     <div role="status" className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
       <span aria-hidden="true" className={'h-3 w-3 rounded-full ' + (state?.stage === 'speaking' ? 'bg-blue-600 motion-safe:animate-pulse' : state?.stage === 'listening' ? 'bg-emerald-600' : 'bg-slate-400')} />
-      <div><p className="text-sm font-semibold">{terminal ? 'Interview ended' : warming ? 'Preparing local voice model…' : stopped ? 'Voice stopped' : state ? stageText[state.stage] : 'Voice not started'}</p>
+      <div><p className="text-sm font-semibold">{terminal ? 'Interview ended' : warming ? progress : stopped ? 'Voice stopped' : state ? stageText[state.stage] : 'Voice not started'}</p>
         <p className="text-xs text-slate-600">{state?.microphoneActive ? 'Microphone active' : 'Microphone inactive'} · {state?.inputMode === 'typed_only' ? 'Typed input' : 'Voice input'}</p></div>
     </div>
     {visibleQuestion && !terminal && <div className="rounded-lg border border-blue-100 bg-blue-50/50 p-4"><h3 ref={questionHeading} tabIndex={-1} className="text-xs font-semibold uppercase tracking-wider text-blue-700 focus:outline-none">Ellis · {readable(visibleQuestion.type)}</h3><p className="mt-2 whitespace-pre-wrap break-words">{visibleQuestion.text}</p></div>}

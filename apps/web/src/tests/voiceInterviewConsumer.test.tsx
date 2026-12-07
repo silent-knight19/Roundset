@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { InterviewSession } from '../components/interview/InterviewSession';
 import type { CandidateInterviewSnapshot } from '@roundset/contracts';
 import { VoiceInterviewConsumer } from '../components/interview/VoiceInterviewConsumer';
 import { candidateVoiceRuntime } from '../lib/interview/candidateVoiceRuntime';
@@ -166,5 +168,65 @@ describe('candidate voice consumer with real controller and injected media/trans
     expect(screen.getByLabelText('Answer transcript').hasAttribute('disabled')).toBe(false);
     expect(releaseRecognition).toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps typed writer fenced after voice FINALIZE loses acknowledgement until durable reconciliation', async () => {
+    const { client, fetcher } = fixture();
+    const durable: CandidateInterviewSnapshot = { ...closed, recovery: { version: 1, kind: 'ADVANCE', operationId: 'advance-op', closedTurnId: 't1', revision: 0 } };
+    const { currentQuestion: _q, ...fields } = active;
+    const item = { ...fields, config: { role: 'backend_engineer', track: 'node_ts', topic: 'api_design', difficulty: 'MEDIUM', mode: 'VOICE', durationMinutes: 15 }, createdAt: now, overallScore: null };
+    let finalized = false;
+    let advanceCount = 0;
+    let reconcileCount = 0;
+    fetcher.mockImplementation(async (url, init) => {
+      const path = String(url);
+      if (path.includes('?')) return response({ items: [item], nextCursor: null });
+      if (path.endsWith('/finalize')) { finalized = true; throw new Error('lost synthetic acknowledgement'); }
+      if (path.endsWith('/reconcile')) {
+        ++reconcileCount;
+        return response({ interview: reconcileCount === 1 ? active : durable, reconciliationAction: reconcileCount === 1 ? 'PENDING' : 'RETRY_ELIGIBLE' });
+      }
+      if (path.endsWith('/advance')) { ++advanceCount; return response({ ...receipt(next, 'NEXT_QUESTION_COMMITTED'), operationReceipt: { operationId: 'advance-op', committedOutcome: 'NEXT_QUESTION_COMMITTED', committedAt: now } }); }
+      if (path.endsWith('/next')) return response({ interview: durable, generationStatus: 'LEASE_EXPIRED' });
+      if (init?.method === 'GET') return response(advanceCount ? next : finalized ? durable : active);
+      throw new Error('unexpected fixture request');
+    });
+    const load = async () => candidateVoiceRuntime;
+    render(<MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved loadVoiceRuntime={load} /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open voice workspace' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable voice' }));
+    await waitFor(() => expect(tts.playAudioBlob).toHaveBeenCalled());
+    act(() => audioCallbacks?.onEnded?.());
+    fireEvent.change(screen.getByLabelText('Answer transcript'), { target: { value: 'Synthetic answer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    await screen.findByText('Voice requires recovery');
+    fireEvent.click(screen.getByRole('button', { name: 'Return to session recovery' }));
+    const advance = await screen.findByRole('button', { name: 'Next question' });
+    expect(advance.hasAttribute('disabled')).toBe(true);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Reconcile session' }).hasAttribute('disabled')).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile session' }));
+    await waitFor(() => expect(advance.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(advance);
+    await screen.findByText(next.currentQuestion!.text);
+    expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/finalize'))).toHaveLength(1);
+    expect(advanceCount).toBe(1);
+    expect(releaseVad).toHaveBeenCalled();
+  });
+
+  it('aborts warmup on consent withdrawal and does not create a controller from a late result', async () => {
+    const { client, fetcher } = fixture();
+    let resolve!: () => void;
+    let signal: AbortSignal | undefined;
+    let allowed = true;
+    const runtime = { warmup: (options?: {signal: AbortSignal}) => { signal = options?.signal; return new Promise<void>(r => { resolve = r; }); }, create: vi.fn(candidateVoiceRuntime.create), dispose: vi.fn() };
+    const permitted = () => allowed;
+    render(<VoiceInterviewConsumer client={client} initial={active} runtime={runtime} activationAllowed processingAllowed={permitted} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    allowed = false;
+    await waitFor(() => expect(signal?.aborted).toBe(true));
+    await act(async () => resolve());
+    expect(runtime.create).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(runtime.dispose).toHaveBeenCalled();
   });
 });

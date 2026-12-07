@@ -20,6 +20,8 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
   const [voiceAllowed, setVoiceAllowed] = useState(false);
   const voiceOwnsTurn = useRef(false);
   const voiceLoad = useRef<AbortController | null>(null);
+  const liveVoiceAccess = useRef({ processingApproved, loadVoiceRuntime });
+  liveVoiceAccess.current = { processingApproved, loadVoiceRuntime };
   const microphoneBusy = useRef(false);
   const [microphoneCheckBusy, setMicrophoneCheckBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
@@ -328,7 +330,10 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     setVoiceLoading(true); setError(null); setDraft('');
     try {
       const runtime = await loadVoiceRuntime();
-      if (controller.signal.aborted || !client.isCurrent() || !processingApproved) return;
+      if (controller.signal.aborted || !client.isCurrent()) return;
+      if (!liveVoiceAccess.current.processingApproved || liveVoiceAccess.current.loadVoiceRuntime !== loadVoiceRuntime || !authoritative.current || remainingMs(authoritative.current, observedAt, performance.now()) === 0) {
+        voiceOwnsTurn.current = false; setError('Voice access or deadline changed during setup. Check server state.'); return;
+      }
       setVoiceRuntime(runtime);
     } catch {
       if (!controller.signal.aborted && client.isCurrent()) setError('Local voice runtime unavailable. Continue with typed answers.');
@@ -337,6 +342,13 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
       if (voiceLoad.current === controller) { voiceLoad.current = null; if (!controller.signal.aborted) setVoiceLoading(false); }
     }
   }
+  useEffect(() => {
+    if (voiceLoading && (!processingApproved || !loadVoiceRuntime || expired)) {
+      voiceLoad.current?.abort(); voiceLoad.current = null;
+      voiceOwnsTurn.current = false; setVoiceLoading(false);
+      setError('Voice access or deadline changed during setup. Check server state.');
+    }
+  }, [processingApproved, loadVoiceRuntime, expired, voiceLoading]);
   function leaveVoice(unknownOutcome = false, submittedQuestionId?: string, submittedSequence?: number) {
     voiceLoad.current?.abort(); voiceLoad.current = null;
     voiceOwnsTurn.current = false; setVoiceRuntime(null); setVoiceLoading(false);
@@ -373,7 +385,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
       <section className={panel + ' space-y-5'} aria-labelledby="session-heading">
         <h2 ref={heading} tabIndex={-1} id="session-heading" className="text-xl font-semibold focus:outline-none">{terminal ? 'Interview finished' : question ? 'Current question' : 'Session readiness'}</h2>
         {terminal ? <div className="space-y-4"><p className="text-sm text-slate-600">Server-confirmed outcome: {readable(snapshot.status)}.</p>{snapshot.status === 'COMPLETED' && <Link to={'/interview/' + id + '/result'} className={primary}>Open evaluation</Link>}<Link to="/dashboard" className={secondary}>Return to dashboard</Link></div> :
-          voiceRuntime ? <VoiceInterviewConsumer client={client} initial={snapshot} runtime={voiceRuntime} activationAllowed={!!loadVoiceRuntime && voiceAllowed} processingAllowed={() => processingApproved && client.isCurrent()} onSnapshot={publish} onRecovery={leaveVoice} /> : voiceLoading ? <Notice>Loading local voice runtime… <button type="button" className="underline" onClick={() => leaveVoice()}>Cancel voice setup</button></Notice> : question ? <>
+          voiceRuntime ? <VoiceInterviewConsumer client={client} initial={snapshot} runtime={voiceRuntime} activationAllowed={!!loadVoiceRuntime && voiceAllowed} processingAllowed={() => liveVoiceAccess.current.processingApproved && !!liveVoiceAccess.current.loadVoiceRuntime && client.isCurrent()} onSnapshot={publish} onRecovery={leaveVoice} /> : voiceLoading ? <Notice>Loading local voice runtime… <button type="button" className="underline" onClick={() => leaveVoice()}>Cancel voice setup</button></Notice> : question ? <>
             <div className="rounded-xl border border-blue-100 bg-blue-50/50 p-4 sm:p-5"><p className="text-xs font-semibold uppercase tracking-widest text-blue-700">Ellis · {readable(question.type)}</p><p className="mt-3 whitespace-pre-wrap break-words text-lg leading-relaxed">{question.text}</p></div>
             <label className="block space-y-2 text-sm font-semibold">Your answer<textarea className={field + ' min-h-44 resize-y font-normal leading-relaxed'} value={draft} maxLength={INTERVIEW_MVP_POLICY.maxAnswerCharacters} onChange={event => setDraft(event.target.value)} disabled={!canAnswer} placeholder="Explain your reasoning clearly." /></label>
             <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-slate-500">{draft.length} / {INTERVIEW_MVP_POLICY.maxAnswerCharacters} characters</span><button className={primary} disabled={!canAnswer || !draft.trim()} onClick={finalize}>Done answering</button></div>
