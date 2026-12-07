@@ -24,8 +24,8 @@ type Route = IdempotencyRecord['route'];
 type Mutation = C.InterviewMutationResponse['data'];
 type Pending = C.InterviewPendingResponse['data'];
 type Evaluation = Awaited<ReturnType<EvaluationBoundary['evaluate']>>;
-const conflict = (): never => { throw new HttpError(409, 'INTERVIEW_STATE_CONFLICT', 'Interview state conflict'); };
-const unavailable = (): never => { throw new ServiceUnavailableError('Interview operations unavailable'); };
+function conflict(): never { throw new HttpError(409, 'INTERVIEW_STATE_CONFLICT', 'Interview state conflict'); }
+function unavailable(): never { throw new ServiceUnavailableError('Interview operations unavailable'); }
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const owner = (ctx: Ctx) => ctx.claims.sub;
 
