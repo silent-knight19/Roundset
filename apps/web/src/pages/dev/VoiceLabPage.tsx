@@ -5,7 +5,7 @@ import {
   type VoiceControllerState,
 } from '../../lib/voice/conversationController';
 import { isSpeechRecognitionSupported } from '../../lib/voice/recognition';
-import { createScriptedTurnSource } from '../../lib/voice/turnSource';
+import { createScriptedTurnSource } from '../../lib/voice/scriptedTurnSource';
 
 export function VoiceLabPage() {
   const controllerRef = useRef<ConversationController | null>(null);

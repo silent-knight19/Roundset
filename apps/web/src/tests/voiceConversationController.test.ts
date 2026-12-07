@@ -5,6 +5,7 @@ import * as vadModule from '../lib/voice/vad';
 import * as ttsModule from '../lib/voice/tts';
 import { INITIAL_QUESTION } from '../lib/voice/scriptedInterviewer';
 import { TERMINAL_VOICE_TURN } from '../lib/voice/turnOutcome';
+import { createScriptedTurnSource } from '../lib/voice/scriptedTurnSource';
 import type { TurnSource } from '../lib/voice/turnSource';
 
 describe('ConversationController', () => {
@@ -104,7 +105,7 @@ describe('ConversationController', () => {
   });
 
   it('runs normal scripted question/answer flow (Requirement 5)', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     // 1. Setup completed, AI asks initial Java question
@@ -153,7 +154,7 @@ describe('ConversationController', () => {
   });
 
   it('handles user interruption during speech playback (Requirement 6)', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
     audioCallbacks.onPlaying?.();
     expect(controller.getState().stage).toBe('speaking');
@@ -168,7 +169,7 @@ describe('ConversationController', () => {
   });
 
   it('handles repeated interruptions without breaking state (Requirement 7)', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     // Interruption 1
@@ -207,7 +208,7 @@ describe('ConversationController', () => {
         }),
     );
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     const startPromise = controller.startSession();
 
     expect(controller.getState().stage).toBe('setup');
@@ -234,7 +235,7 @@ describe('ConversationController', () => {
         }),
     );
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     const startPromise = controller.startSession();
 
     // Allow microtasks so startSession reaches TTS synthesis
@@ -260,7 +261,7 @@ describe('ConversationController', () => {
   });
 
   it('keeps candidate turn open if speech resumes during the 650ms finalize window', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
     audioCallbacks.onPlaying?.();
     audioCallbacks.onEnded?.();
@@ -289,7 +290,7 @@ describe('ConversationController', () => {
   });
 
   it('supports manual interruption and manual typed answer submission', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     // Manual interrupt during speaking
@@ -318,7 +319,7 @@ describe('ConversationController', () => {
         }),
     );
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     const startPromise = controller.startSession();
 
     expect(controller.getState().stage).toBe('setup');
@@ -346,7 +347,7 @@ describe('ConversationController', () => {
       )
       .mockResolvedValueOnce(true);
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     const session1Promise = controller.startSession();
     expect(controller.getState().stage).toBe('setup');
 
@@ -372,7 +373,7 @@ describe('ConversationController', () => {
   it('treats VADAdapter.initialize() === false as failure and enters typed-only mode (R2/R3)', async () => {
     mockVADAdapter.initialize.mockResolvedValueOnce(false);
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     expect(controller.getState().inputMode).toBe('typed_only');
@@ -391,7 +392,7 @@ describe('ConversationController', () => {
   it('starts in typed-only mode when SpeechRecognition is unsupported (R3)', async () => {
     vi.spyOn(recognitionModule, 'isSpeechRecognitionSupported').mockReturnValue(false);
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     expect(controller.getState().inputMode).toBe('typed_only');
@@ -416,7 +417,7 @@ describe('ConversationController', () => {
       new Error('NotAllowedError: Permission denied'),
     );
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     expect(controller.getState().stage).toBe('generating');
@@ -440,7 +441,7 @@ describe('ConversationController', () => {
       .mockReturnValueOnce(pendingSessionAPromise)
       .mockResolvedValueOnce(true);
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
 
     // 1. Begin Session A with VAD initialization pending
     const sessionAPromise = controller.startSession();
@@ -484,7 +485,7 @@ describe('ConversationController', () => {
   it('R2-02: handles VAD startup failure when start() throws or rejects', async () => {
     mockVADAdapter.start.mockRejectedValueOnce(new Error('AudioContext failed to start'));
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     // Must fall back to typed-only mode with microphoneActive = false
@@ -512,7 +513,7 @@ describe('ConversationController', () => {
       }),
     );
 
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     const startPromise = controller.startSession();
     expect(controller.getState().stage).toBe('setup');
 
@@ -530,7 +531,7 @@ describe('ConversationController', () => {
   });
 
   it('R2-03: releases VAD detector and recognition on runtime permission denial while preserving typed flow and draft', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
 
     audioCallbacks.onPlaying?.();
@@ -564,7 +565,7 @@ describe('ConversationController', () => {
   });
 
   it('resets session metrics and state cleanly', async () => {
-    const controller = new ConversationController();
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
     await controller.startSession();
     controller.stopSession();
 
