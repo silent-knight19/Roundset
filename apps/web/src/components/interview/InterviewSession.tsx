@@ -415,7 +415,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
         {['PREFLIGHT', 'READY'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'abort'} onClick={() => transition('abort')}>Cancel reservation</button>}
         {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || voiceOwnsTurn.current || uncertainAction.current === 'complete'} onClick={() => transition('complete')}>End interview</button>}
         <p className="text-xs text-slate-500">{voiceRuntime ? 'Voice owns the answer controls. Return to session recovery before switching writers.' : voiceAllowed ? 'Voice is available for this configured interview when processing is approved.' : 'Voice activation is gated or not configured for this interview. Typed answers remain available when processing is approved.'}</p>
-      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
+      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} observePaste={snapshot.status === 'ACTIVE'} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
     </div>}
   </div>;
 }

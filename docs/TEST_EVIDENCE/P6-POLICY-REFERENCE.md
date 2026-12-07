@@ -1,0 +1,5 @@
+# P6 policy reference — implementation evidence
+ 
+Owner requested all P6 in one delivery scope. Exact current main 8b5c8fdae9768e5e5030f9ea184cf2bf9d4779c2; this draft retains the previous P6-PRO-01 clipboard commit. Implementation role, not independent review. Added isolated policy.ts, Vitest suite and proposed full integration specification. No runtime import, schema, endpoint, provider or production activation changes.
+
+Local standalone policy source compiled using tsc 5.8.3 --strict --target es2022 --module es2022 --moduleResolution bundler --noUncheckedIndexedAccess; Node v22.16.0 standalone boundary assertions passed (exit 0). Source git blob SHA 157bffbc87924f9dcb52f45eddf401e04b0c4778; verify against pushed source. Local full repository unavailable: git ls-remote failed DNS (exit 128). Standalone assertions are not the full Vitest suite or replica/browser evidence; exact-head CI pending. No red baseline test claimed. No independent acceptance or comprehensive secret scan claimed. No runtime or contract deviation implemented; proposed behavior choices are explicitly recorded in the draft design.
