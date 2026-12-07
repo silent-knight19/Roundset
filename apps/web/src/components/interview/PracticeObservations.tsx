@@ -18,7 +18,7 @@ const labels: Record<TrackState, string> = {
 function stopStream(stream: MediaStream) { for (const track of stream.getTracks()) track.stop(); }
 
 /** D-09: local readiness observations only. Never a cheating verdict or a server mutation. */
-export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }) {
+export function PracticeObservations({ isCurrent, microphoneReserved = false }: { isCurrent: () => boolean; microphoneReserved?: boolean }) {
   const root = useRef<HTMLElement>(null);
   const lifecycle = useRef(0);
   const owned = useRef<Partial<Record<Device, OwnedTrack>>>({});
@@ -123,7 +123,15 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
     };
   }, [isCurrent]);
 
+  useEffect(() => {
+    if (microphoneReserved) {
+      release('microphone');
+      setDevices(previous => ({ ...previous, microphone: { ...previous.microphone, track: 'not_checked' } }));
+    }
+  }, [microphoneReserved]);
+
   async function checkDevice(device: Device) {
+    if (device === 'microphone' && microphoneReserved) return;
     if (!scopeValid || !isCurrent() || requests.current[device] !== undefined || owned.current[device]) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       setDevices(previous => ({ ...previous, [device]: { ...previous[device], track: 'unavailable' } }));
@@ -222,8 +230,8 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
       <div className="flex justify-between gap-2"><dt>Fullscreen</dt><dd>{fullscreen ? 'Entered' : 'Not entered'}</dd></div>
       {(['microphone', 'camera'] as const).map(device => <div key={device} className="rounded-lg border border-slate-200 p-3">
         <dt className="font-medium capitalize">{device}</dt>
-        <dd className="mt-1 space-y-2"><span role="status" className="block text-xs">{labels[devices[device].track]} · Permission: {devices[device].permission}</span>
-          <button type="button" className={secondary + ' w-full'} disabled={!usable} onClick={() => {
+        <dd className="mt-1 space-y-2"><span role="status" className="block text-xs">{device === 'microphone' && microphoneReserved ? 'Owned by voice workspace' : labels[devices[device].track]} · Permission: {devices[device].permission}</span>
+          <button type="button" className={secondary + ' w-full'} disabled={!usable || (device === 'microphone' && microphoneReserved)} onClick={() => {
             const track = devices[device].track;
             if (track === 'requesting' || track === 'live' || track === 'muted') stopDevice(device);
             else void checkDevice(device);
