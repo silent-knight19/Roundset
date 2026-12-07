@@ -294,7 +294,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     const input = { expectedVersion: current.version };
     void execute(async signal => {
       if (kind === 'start') {
-        if (!processingApproved || current.status !== 'READY' || (current.recovery ? current.recovery.kind !== 'START' || durableRetry !== recoveryIdentity(current) : uncertain)) return;
+        if (!processingApproved || current.status !== 'READY' || (preflightEnforced && !monitor.preflight.ready) || (current.recovery ? current.recovery.kind !== 'START' || durableRetry !== recoveryIdentity(current) : uncertain)) return;
         // The accepted persistent controller aliases a fresh UUID to the canonical START receipt using current CAS.
         await runGeneration(client.start(id, input), signal); return;
       }
@@ -442,7 +442,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
             <p className="text-xs text-slate-500">A finalized answer cannot be edited. The next question requires a separate server operation.</p>
             {voiceAllowed && loadVoiceRuntime && <><button type="button" className={secondary} disabled={!canAnswer || microphoneCheckBusy} onClick={() => void enterVoice()}>Open voice workspace</button>{microphoneCheckBusy && <Notice>Stop the readiness microphone check and resolve any permission prompt before opening voice.</Notice>}</>}
           </> : <div className="space-y-4"><p className="text-sm text-slate-600">{snapshot.status === 'PREFLIGHT' ? 'Verify readiness before starting. No question or timer is committed yet.' : snapshot.status === 'READY' ? 'Ready for the first committed question. The server starts the timer and consumes the credit.' : snapshot.status === 'RECOVERING' ? 'The server requires recovery before continuing.' : closedTurn ? 'Your answer is finalized. Request the next question when ready.' : 'No playable question is currently committed. Check server state.'}</p>
-            {snapshot.status === 'PREFLIGHT' && preflightEnforced && !monitor.preflight.ready && (
+            {['PREFLIGHT', 'READY'].includes(snapshot.status) && preflightEnforced && !monitor.preflight.ready && (
               <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
                 <p className="font-semibold">Required integrity preflight</p>
                 <p>Camera: {monitor.preflight.camera} · Microphone: {monitor.preflight.microphone} · Fullscreen: {monitor.preflight.fullscreen ? 'Entered' : 'Required'}</p>
@@ -454,7 +454,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
               </div>
             )}
             {snapshot.status === 'PREFLIGHT' && <button className={primary} disabled={busy || uncertain || !processingApproved || (preflightEnforced && !monitor.preflight.ready)} onClick={() => transition('preflight')}>Verify preflight</button>}
-            {snapshot.status === 'READY' && <button className={primary} disabled={busy || !processingApproved || recoveryRequired || (snapshot.recovery ? !durableStart : uncertain)} onClick={() => transition('start')}>{durableStart ? 'Reclaim start' : 'Start interview'}</button>}
+            {snapshot.status === 'READY' && <button className={primary} disabled={busy || !processingApproved || recoveryRequired || (preflightEnforced && !monitor.preflight.ready) || (snapshot.recovery ? !durableStart : uncertain)} onClick={() => transition('start')}>{durableStart ? 'Reclaim start' : 'Start interview'}</button>}
             {snapshot.status === 'RECOVERING' && <button className={primary} disabled={busy || expired || (uncertain && uncertainAction.current !== 'generation' && uncertainAction.current !== 'finalize')} onClick={() => transition('resume')}>Resume interview</button>}
             {snapshot.status === 'ACTIVE' && (closedTurn || snapshot.recovery?.kind === 'ADVANCE') && <button className={primary} disabled={busy || expired || recoveryRequired || !processingApproved || (snapshot.recovery ? !durableAdvance : uncertain || closedTurn?.sequence !== snapshot.publicSequence)} onClick={advance}>Next question</button>}
             {snapshot.recovery && <Notice>{generationStatus === 'PENDING' ? 'Question generation is pending. Refresh to check its progress.' : snapshot.recovery.kind === 'START' ? durableStart ? 'Server confirmed START is eligible for explicit reclaim using the current version.' : 'A server-owned START operation exists. Reconcile it before continuing.' : durableAdvance ? 'Server confirmed the closed turn is eligible for explicit advancement.' : 'A durable closed turn is available. Reconcile the session before requesting its next question.'}</Notice>}
@@ -481,7 +481,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
           {!monitor.preflight.fullscreen && <button type="button" className={secondary + ' w-full'} onClick={() => void monitor.enterFullscreen()}>Re-enter fullscreen</button>}
         </div>
       )}
-      {!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} observePaste={snapshot.status === 'ACTIVE'} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
+      {!terminal && !expired && !preflightEnforced && <PracticeObservations isCurrent={client.isCurrent} observePaste={snapshot.status === 'ACTIVE'} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
     </div>}
   </div>;
 }

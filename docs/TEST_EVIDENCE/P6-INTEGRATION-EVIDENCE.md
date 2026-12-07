@@ -38,3 +38,8 @@
 - Real MongoDB replica-set integration suite (`p6-integrity-controller.integration.test.ts`) and full GitHub Actions CI + CodeQL verification on PR push.
 - Physical camera/microphone/headphone hardware validation in native Chrome (synthetic unit/jsdom tests do not replace hardware acoustic echo & lighting validation).
 - Independent Principal Architect review and owner merge authorization.
+
+## PR #74 corrective pass (exact prior head `a7a89c0ce4dfe801a328088aa2d39a283bdbdef0`)
+
+- GitHub Actions PR run 47841934245 failed 1 test (982 passed, 76 skipped): the P6 replica test seeded consent fields without a matching immutable CONSENT_ACCEPTED audit receipt. Added an actual matching receipt and a negative missing-receipt assertion; the authorization fence is unchanged.
+- Sequential integrity projection reads on the same MongoDB transaction session, READY preflight re-check in the UI, single readiness monitor in enforced mode, pending-device request cancellation and observation status reconciliation after a failed response. Question publication checks persistent recovery state. Added a READY reload regression. These are targeted corrective changes, not independent acceptance. Exact new-head CI required; physical-device and provider-activation gates remain.

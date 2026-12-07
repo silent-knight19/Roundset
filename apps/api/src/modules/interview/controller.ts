@@ -496,7 +496,12 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
           current.generationNeeded.closedTurnId !== turnId || current.claim.deadlineAt.getTime() <= Date.now() ||
           current.claim.leaseUntil.getTime() <= Date.now() || current.currentQuestionId !== null ||
           current.attemptsUsedTotal < 1 || current.attemptsUsedTotal >= P.maxProviderAttempts) conflict();
-      if (turnId) await this.store.getFinalizedResponse(claims.sub, current.interviewId, turnId, tx);
+      if (turnId) {
+        if (await this.integrity.isRecoveryRequired(claims.sub, current.interviewId, tx)) {
+          throw new InterviewBoundaryError(409, 'INTEGRITY_RECOVERY_REQUIRED');
+        }
+        await this.store.getFinalizedResponse(claims.sub, current.interviewId, turnId, tx);
+      }
       if ((proposal.schemaVersion === 'FollowUpProposal.v1') !== (current.generationNeeded.purpose === 'FOLLOW_UP')) conflict();
       const now = new Date();
       const questionId = randomUUID(), newTurnId = randomUUID();

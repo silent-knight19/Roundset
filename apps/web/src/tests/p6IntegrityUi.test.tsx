@@ -136,6 +136,25 @@ describe('Phase 6 frontend integrity integration', () => {
     expect(verifyBtn.disabled).toBe(true);
   });
 
+  it('requires fresh local readiness after reload of a READY interview', async () => {
+    const ready = makeSnapshot({ status: 'READY', startedAt: null, effectiveDeadlineAt: null, currentQuestion: null });
+    const start = vi.fn();
+    const client = {
+      isCurrent: () => true, snapshot: vi.fn().mockResolvedValue(ready),
+      getIntegrity: vi.fn().mockResolvedValue({ integrity: makeIntegrity() }),
+      observeIntegrity: vi.fn(), start,
+      list: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+    } as unknown as InterviewClient;
+    render(<MemoryRouter><InterviewSession client={client} id="int-1" processingApproved integrityEnabled requireIntegrityPreflight /></MemoryRouter>);
+    await screen.findByText(/Required integrity preflight/i);
+    const button = screen.getByRole('button', { name: 'Start interview' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByRole('button', { name: 'Enable camera' })).toBeTruthy();
+    fireEvent.click(button);
+    expect(start).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('Local readiness checks')).toBeNull();
+  });
+
   it('displays integrity cooldown in InterviewSetup and disables starting a new interview', async () => {
     const cooldownUntil = new Date(Date.now() + 600_000).toISOString();
     const client = {

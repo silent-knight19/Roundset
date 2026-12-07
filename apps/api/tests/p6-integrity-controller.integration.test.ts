@@ -7,7 +7,7 @@ import type { SubmitIntegrityObservationRequest } from '@roundset/contracts';
 import { EntitlementService } from '../src/modules/entitlements/service.js';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
 import type { InterviewFixtureProvider } from '../src/modules/interview/fixtureGeneration.js';
-import { ensureIdentityIndexes, getUserModel, getSessionModel } from '../src/modules/identity/models/index.js';
+import { ensureIdentityIndexes, getUserModel, getSessionModel, getSecurityAuditEventModel } from '../src/modules/identity/models/index.js';
 import type { AccessTokenPayload } from '../src/modules/auth/session/types.js';
 
 const docker = promisify(execFile);
@@ -87,7 +87,7 @@ describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (
     }
   }, 30000);
 
-  async function createUserSession() {
+  async function createUserSession(audit = true) {
     const now = new Date();
     const user = await getUserModel(conn).create({
       emailNormalized: randomUUID() + '@example.test',
@@ -95,6 +95,12 @@ describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (
       displayName: 'Integrity Candidate',
       consentVersion: required.version,
       consentAt: now,
+    });
+    // Match the real P2 authorization fence: user consent fields alone are not a grant.
+    if (audit) await getSecurityAuditEventModel(conn).create({
+      eventId: randomUUID(), eventType: 'CONSENT_ACCEPTED', targetId: String(user._id),
+      requestId: randomUUID(), outcome: 'SUCCESS', at: now,
+      metadata: { userId: String(user._id), policyId: required.policyId, consentVersion: required.version, consentAt: now },
     });
     const sid = randomUUID();
     await getSessionModel(conn).create({
@@ -124,6 +130,11 @@ describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (
   }
 
   it('enforces epoch, sequence replay, recovery blocking, cross-user isolation, termination, and cooldown', async () => {
+    const missingConsent = await createUserSession(false);
+    await expect(controller.create(ctx(missingConsent), {
+      role: 'backend_engineer', track: 'node_ts', topic: 'api_design',
+      difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: 15,
+    })).rejects.toMatchObject({ code: 'CONSENT_REQUIRED', statusCode: 403 });
     const claims = await createUserSession();
     const otherClaims = await createUserSession();
 

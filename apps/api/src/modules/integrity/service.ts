@@ -171,10 +171,9 @@ export class IntegrityService {
 
   async getProjection(userId: string, interviewId: string, now: Date, tx: ClientSession): Promise<IntegrityStatusProjection> {
     this.txCheck(tx);
-    const [record, cooldown] = await Promise.all([
-      this.readRecord(userId, interviewId, tx),
-      this.activeCooldownUntil(userId, now, tx),
-    ]);
+    // MongoDB does not support parallel operations on a transaction session.
+    const record = await this.readRecord(userId, interviewId, tx);
+    const cooldown = await this.activeCooldownUntil(userId, now, tx);
     return projectIntegrity(record, cooldown, now);
   }
 

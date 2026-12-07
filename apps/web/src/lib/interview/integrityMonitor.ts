@@ -65,6 +65,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
 
   const lifecycle = useRef(0);
   const owned = useRef<Partial<Record<Device, OwnedTrack>>>({});
+  const pendingDevices = useRef<Partial<Record<Device, AbortController>>>({});
   const faceMonitor = useRef<LocalFaceMonitor | null>(null);
   const videoEl = useRef<HTMLVideoElement | null>(null);
   const audioCtx = useRef<AudioContext | null>(null);
@@ -88,6 +89,8 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
   onUpdateRef.current = onUpdate;
 
   const releaseDevice = useCallback((device: Device) => {
+    pendingDevices.current[device]?.abort();
+    delete pendingDevices.current[device];
     const current = owned.current[device];
     delete owned.current[device];
     current?.release();
@@ -178,7 +181,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
   const requestDevice = useCallback(async (device: Device) => {
     if (terminated || !client.isCurrent()) return;
     if (device === 'microphone' && microphoneReserved) return;
-    if (owned.current[device]) return;
+    if (owned.current[device] || pendingDevices.current[device]) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       if (device === 'camera') setCameraState('UNAVAILABLE');
       else setMicState('UNAVAILABLE');
@@ -186,11 +189,12 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
     }
     const gen = lifecycle.current;
     const ac = new AbortController();
+    pendingDevices.current[device] = ac;
     try {
       const stream = await navigator.mediaDevices.getUserMedia(
         device === 'camera' ? { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false } : { audio: true, video: false },
       );
-      if (lifecycle.current !== gen || !client.isCurrent() || terminated) {
+      if (ac.signal.aborted || lifecycle.current !== gen || !client.isCurrent() || terminated) {
         stopStream(stream);
         return;
       }
@@ -263,11 +267,13 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
         }
       }
     } catch (error) {
-      if (lifecycle.current !== gen) return;
+      if (ac.signal.aborted || lifecycle.current !== gen || !client.isCurrent()) return;
       const name = typeof error === 'object' && error !== null && 'name' in error ? (error as { name: unknown }).name : undefined;
       const denied = name === 'NotAllowedError' || name === 'SecurityError';
       if (device === 'camera') setCameraState(denied ? 'DENIED' : 'UNAVAILABLE');
       else if (!microphoneReserved) setMicState(denied ? 'DENIED' : 'UNAVAILABLE');
+    } finally {
+      if (pendingDevices.current[device] === ac) delete pendingDevices.current[device];
     }
   }, [terminated, client, microphoneReserved, releaseDevice, loadFaceRuntime]);
 
@@ -337,6 +343,8 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
       pastePending.current = false;
 
       inFlight.current = true;
+      const generation = lifecycle.current;
+      const current = () => lifecycle.current === generation && client.isCurrent() && !terminated;
       const op = client.observeIntegrity(interviewId, {
         epoch: proj.epoch,
         sequence: proj.nextSequence,
@@ -351,9 +359,19 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
         clipboardObserved,
       });
       void op.run().then(res => {
-        if (client.isCurrent()) onUpdateRef.current(res.integrity, res.interview);
-      }).catch(() => {
-        /* Network drop or stale sequence: server treats missing samples as UNKNOWN */
+        if (current()) onUpdateRef.current(res.integrity, res.interview);
+      }).catch(async () => {
+        // An observation may have committed despite a lost response. Do not
+        // submit changed evidence using an already-consumed sequence.
+        if (!current() || typeof client.getIntegrity !== 'function') return;
+        try {
+          const fresh = await client.getIntegrity(interviewId);
+          if (!current()) return;
+          if (fresh.integrity.terminated) {
+            const interview = await client.snapshot(interviewId);
+            if (current()) onUpdateRef.current(fresh.integrity, interview);
+          } else onUpdateRef.current(fresh.integrity);
+        } catch { /* Network remains unknown; retry status read on next sample failure. */ }
       }).finally(() => {
         inFlight.current = false;
       });
