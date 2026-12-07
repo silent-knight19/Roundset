@@ -20,7 +20,17 @@ export function newerSnapshot(previous: CandidateInterviewSnapshot | null, incom
        incoming.currentQuestion.turnId !== previous.currentQuestion.turnId ||
        incoming.currentQuestion.text !== previous.currentQuestion.text)) return false;
   }
+  if (incoming.version === previous.version && previous.recovery && incoming.recovery &&
+      recoveryIdentity(previous) !== recoveryIdentity(incoming)) return false;
   return true;
+}
+/** Bind retry eligibility to the exact validated server projection. */
+export function recoveryIdentity(snapshot: CandidateInterviewSnapshot): string | null {
+  const intent = snapshot.recovery;
+  if (!intent) return null;
+  return JSON.stringify([snapshot.interviewId, snapshot.version, snapshot.publicSequence,
+    intent.kind, intent.operationId, intent.kind === 'ADVANCE' ? intent.closedTurnId : null,
+    intent.kind === 'ADVANCE' ? intent.revision : null]);
 }
 export function waitForPoll(seconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
