@@ -249,4 +249,22 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     expect(transport).toHaveBeenCalledTimes(1);
     expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'UNKNOWN' })).toBe(1);
   }, 20000);
+  it('never sends after cancellation while a durable send claim is pending', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
+      endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const transport = vi.fn(async () => new Response('not sent'));
+    const abort = new AbortController();
+    const claim = x.claimSyntheticSend.bind(x);
+    const spy = vi.spyOn(x, 'claimSyntheticSend').mockImplementationOnce(async p => {
+      const result = await claim(p); abort.abort(); return result;
+    });
+    try {
+      expect((await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run(abort.signal)).map(v => v.outcome))
+        .toEqual(['AI_ABORTED']);
+      expect(transport).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
+  }, 20000);
 });

@@ -168,11 +168,7 @@ export class SyntheticGroqRuntime {
     let listener: (() => void) | undefined;
     try {
       if (remaining <= 0 || signal.aborted || this.#now() >= permit.permitNotAfter) throw abortError();
-      const interrupted = new Promise<never>((_, reject) => {
-        listener = () => reject(abortError());
-        signal.addEventListener('abort', listener, { once: true });
-        timer = setTimeout(() => controller.abort(), remaining);
-      });
+      timer = setTimeout(() => controller.abort(), remaining);
       // Confirmed durable one-use send claim. Never call HTTP inside transaction.
       // Do not race the claim against timeout: ambiguous claim means no send.
       const receipt = await this.#ledger.claimSyntheticSend(permit);
@@ -180,6 +176,10 @@ export class SyntheticGroqRuntime {
       this.#check();
       if (signal.aborted || this.#now() >= cutoff || this.#now() >= receipt.permitNotAfter ||
           receipt.maxOutputTokens !== intent.maxOutputTokens || receipt.inputTokenUpperBound !== intent.estimatedInputTokens) throw abortError();
+      const interrupted = new Promise<never>((_, reject) => {
+        listener = () => reject(abortError());
+        signal.addEventListener('abort', listener, { once: true });
+      });
       const operation = async () => {
         const response = this.#transport
           ? await this.#transport({ url: GROQ_ENDPOINT, body, signal })
