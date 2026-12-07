@@ -424,7 +424,8 @@ export class SessionService {
       throw new ServiceUnavailableError('Session revoked; security audit unavailable');
     }
 
-    await this.confirmReplayHold(revoked);
+    try { await this.confirmReplayHold(revoked); }
+    catch { throw new ServiceUnavailableError('Session revoked; security audit hold release unavailable'); }
     throw new SessionReplayError('Session replay detected');
   }
 

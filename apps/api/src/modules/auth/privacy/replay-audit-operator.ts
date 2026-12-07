@@ -19,8 +19,8 @@ export interface ReplayAuditBatchReport {
   shortestFailedTtlMs: number | null;
 }
 
-/** Isolated, exclusive maintenance only. No HTTP routes, provider calls,
- * live provider calls. A majority-visible matching audit and confirmed hold release
+/** Isolated, exclusive maintenance only. No HTTP routes or provider calls.
+ * A majority-visible matching audit and confirmed hold release
  * are the completion boundary. No pending marker can expire physically. */
 export async function reconcileReplayAuditBatch(
   connection: Connection,
@@ -58,7 +58,7 @@ export async function reconcileReplayAuditBatch(
       }, { _id: 1 }, { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: READ_LIMIT_MS }).exec();
       // An acknowledged release may already have passed physical TTL. An
       // unacknowledged release plus absence alone is not proof.
-      if (persisted && (released || confirmed)) {
+      if (persisted && (confirmed || (released && marker.absoluteExpiresAt.getTime() <= Date.now()))) {
         report.confirmed++;
         continue;
       }

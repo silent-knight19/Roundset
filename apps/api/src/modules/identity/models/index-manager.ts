@@ -128,6 +128,19 @@ export const REQUIRED_IDENTITY_INDEXES: CollectionIndexRequirement[] = [
 export async function ensureIdentityIndexes(conn: Connection): Promise<void> {
   for (const item of REQUIRED_IDENTITY_INDEXES) {
     const model = item.modelGetter(conn);
+    if (item.collectionName === 'sessions') {
+      try {
+        const current = await model.collection.indexes() as RawMongoIndex[];
+        if (current.some(i => i.expireAfterSeconds !== undefined &&
+            (!matchesKey(i.key, { physicalDeleteAt: 1 }) || i.name !== 'sessions_physical_ttl_v2' || i.expireAfterSeconds !== 0))) {
+          throw new Error('Explicit session retention migration required');
+        }
+      } catch (err) {
+        // New databases may not have a sessions collection yet. All other
+        // errors must fail closed; never use syncIndexes to remove old TTL.
+        if (!(typeof err === 'object' && err !== null && 'code' in err && err.code === 26)) throw err;
+      }
+    }
     await model.createIndexes();
   }
 }
