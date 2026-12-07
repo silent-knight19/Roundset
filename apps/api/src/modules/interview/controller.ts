@@ -47,7 +47,7 @@ interface GenerationWork {
 }
 type GenerationDecision = { kind: 'DONE'; data: Mutation | Pending } | { kind: 'WORK'; work: GenerationWork };
 
-/** Complete isolated controller. No non-test factory or live-provider path.
+/** Persistent controller with isolated private transport and restricted local read/recovery.
  * Test fixture credentials/consent never grant external egress. */
 export class PersistentInterviewFixture implements InterviewBoundary, EvaluationBoundary {
   private constructor(private readonly db: Connection, private readonly store: InterviewStore,
@@ -56,6 +56,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     private readonly local?: RestrictedLocalInterviewCapability) {}
   private runtime: PrivateGroqQuestionRuntime | null = null;
   private runtimeEvaluation: EvaluationBoundary | null = null;
+  private fixtureAuthority: PrivateQuestionPorts['fenceProviderAuthority'] | null = null;
   static async createReplicaFixture(db: Connection, consent: RequiredConsent, provider: InterviewFixtureProvider) {
     if (process.env.NODE_ENV !== 'test' || db.name !== 'roundset_test' || db.host !== '127.0.0.1' ||
         !db.db || db.readyState !== 1 || !consent?.policyId || !consent.version) unavailable();
@@ -83,7 +84,8 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     await store.initialize(); await quota.initialize();
     const evaluation = await DurableEvaluationStore.createReplicaFixture(db);
     const controller = new PersistentInterviewFixture(db, store, quota, evaluation, { ...consent }, null);
-    controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(fixtureProviderAuthority(db, ledger.policyVersion, fixturePolicyId)), rawConfig, transport);
+    controller.fixtureAuthority = fixtureProviderAuthority(db, ledger.policyVersion, fixturePolicyId);
+    controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(controller.fixtureAuthority), rawConfig, transport);
     controller.runtimeEvaluation = controller.runtime.evaluationBoundary(evaluation, controller.evaluationPorts());
     return controller;
   }
@@ -369,6 +371,17 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         return { kind: 'DONE', data: { operationReceipt: receipt, interview: await this.snapshot(row, tx) } };
       }
       this.requireNewProcessing();
+      // Candidate-safe early denial. The runtime MUST still re-fence durable
+      // authority at admission, pre-send and publication; this is not a permit.
+      if (this.fixtureAuthority) {
+        try { await this.fixtureAuthority(ctx.claims, tx); }
+        catch (error) {
+          if (error instanceof SanitizedAiError && error.code === 'AI_PRIVACY_INELIGIBLE') {
+            throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
+          }
+          throw error;
+        }
+      }
       const operationId = prior?.operationId ?? row.generationNeeded?.operationId ?? randomUUID();
       const lease = turnId ? new Date(Math.min(now.getTime() + P.startLeaseMaxMs, row.effectiveDeadlineAt!.getTime())) :
         startLease(now, row, new Date(now.getTime() + P.startLeaseMaxMs));
@@ -755,7 +768,12 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       });
       if (replay) return replay;
       if (!this.runtimeEvaluation) throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
-      return this.runtimeEvaluation.evaluate(ctx, id, input);
+      try { return await this.runtimeEvaluation.evaluate(ctx, id, input); }
+      catch (error) {
+        if (error instanceof SanitizedAiError) throw new InterviewBoundaryError(error.code === 'AI_PRIVACY_INELIGIBLE' ? 403 :
+          error.code === 'AI_RATE_LIMITED' ? 429 : 503, error.code);
+        throw error;
+      }
     }
     if (!this.provider) unavailable();
     const admission = await this.tx(async tx => {
