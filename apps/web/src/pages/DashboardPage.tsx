@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useInterviewClient } from '../lib/interview/useInterviewClient';
 import type { InterviewClient } from '../lib/interview/interviewClient';
@@ -9,7 +9,7 @@ export function CandidateDashboard({ client }: { client: InterviewClient }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const historyHeading = useRef<HTMLHeadingElement>(null);
   const pageChanged = useRef(false);
-  useEffect(() => { heading.current?.focus(); }, []);
+  useLayoutEffect(() => { heading.current?.focus(); }, []);
   const [cursors, setCursors] = useState<Array<string | undefined>>([undefined]);
   const cursor = cursors[cursors.length - 1];
   const fetchCredits = useCallback((signal: AbortSignal) => client.entitlements(signal), [client]);
@@ -17,9 +17,11 @@ export function CandidateDashboard({ client }: { client: InterviewClient }) {
   const credits = useCandidateLoad(client, fetchCredits, revision);
   const history = useCandidateLoad(client, fetchHistory, revision);
   const active = history.kind === 'ready' ? history.data.items.find(item => recoverable(item.status)) : undefined;
-  useEffect(() => {
+  // Focus after the actual history commit, not a passive effect that may run
+  // after assistive technology or an immediate DOM assertion observes the page.
+  useLayoutEffect(() => {
     if (pageChanged.current && history.kind !== 'loading') { pageChanged.current = false; historyHeading.current?.focus(); }
-  }, [history.kind]);
+  }, [history]);
   return <div className="mx-auto max-w-5xl space-y-6">
     <header className="flex flex-wrap items-end justify-between gap-4">
       <div><p className="text-xs font-semibold uppercase tracking-widest text-blue-700">Your practice</p><h1 ref={heading} tabIndex={-1} className="mt-2 text-3xl font-bold tracking-tight focus:outline-none">Candidate Dashboard</h1><p className="mt-2 text-sm text-slate-600">Prepare for technical interviews with Ellis.</p></div>

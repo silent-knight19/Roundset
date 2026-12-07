@@ -21,6 +21,7 @@ import type { AccessTokenPayload } from '../modules/auth/session/types.js';
 export function createProfileRouter(options: {
   allowedOrigin: string; isProduction: boolean; admission: InProcessFloodShedder;
   policy: { id: string; version: string }; services?: StepUpRouteServices;
+  restrictedGoogleAuthenticate?: (raw: string | undefined) => Promise<AccessTokenPayload>;
 }): Router {
   const router = Router();
   const origin = createOriginAndFetchMetadataMiddleware(options.allowedOrigin);
@@ -43,12 +44,13 @@ export function createProfileRouter(options: {
       try {
         const input = schema.safeParse(method === 'get' ? {} : req.body);
         if (!input.success) throw new InvalidInputError('Invalid profile request');
-        if (options.isProduction || !options.services || active >= 4) throw new ServiceUnavailableError('Profile operations unavailable');
+        if ((options.restrictedGoogleAuthenticate && !(method === 'get' && path === '/me') &&
+            !(method === 'post' && path === '/me/consent')) || options.isProduction || !options.services || active >= 4) throw new ServiceUnavailableError('Profile operations unavailable');
         active++;
         try {
           await options.services.assertReady();
           const service = options.services.service;
-          const claims = await service.authenticate(req.headers.authorization);
+          const claims = await (options.restrictedGoogleAuthenticate ?? service.authenticate.bind(service))(req.headers.authorization);
           await handle(service, claims, input.data, req, res);
         } finally { active--; }
       } catch (error) {
