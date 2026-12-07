@@ -54,13 +54,19 @@ describe.skipIf(!ci && !local)('durable aggregate on real disposable MongoDB rep
     expect(both.filter(v => v.status === 'fulfilled' && v.value.kind === 'CLAIMED')).toHaveLength(1);
     if (!claimed || claimed.status !== 'fulfilled') throw Error('missing claim');
     const op = claimed.value.operationId;
-    expect(await runAuthTransaction(a, session => x.publishInTransaction(s, op, { status: 'AVAILABLE', overallScore: 7.3 }, session))).toBe(true);
+    const attemptId = randomUUID(); const updated = { ...s, stateVersion: 2 };
+    expect(await runAuthTransaction(a, session => x.publishInTransaction(s, op, { status: 'AVAILABLE', overallScore: 7.3 }, session))).toBe(false);
+    await runAuthTransaction(a, session => x.bindAttemptInTransaction(s, updated, op, attemptId, session));
+    await expect(runAuthTransaction(b, session => y.bindAttemptInTransaction(s, updated, op, randomUUID(), session))).rejects.toThrow();
+    expect(await runAuthTransaction(a, session => x.publishInTransaction(s, op, { status: 'AVAILABLE', overallScore: 7.3 }, session, attemptId))).toBe(false);
+    expect(await runAuthTransaction(a, session => x.publishInTransaction(updated, op, { status: 'AVAILABLE', overallScore: 7.3 }, session, randomUUID()))).toBe(false);
+    expect(await runAuthTransaction(a, session => x.publishInTransaction(updated, op, { status: 'AVAILABLE', overallScore: 7.3 }, session, attemptId))).toBe(true);
     const replay = await runAuthTransaction(b, session => y.claimInTransaction(s, key, 1, session));
     expect(replay).toMatchObject({ kind: 'REPLAY', operationId: op, result: { status: 'AVAILABLE', overallScore: 7.3 } });
     expect(await y.resultForOwner('other', s.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
     expect(await y.resultForOwner('owner', s.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 7.3 });
     await expect(runAuthTransaction(b, session => y.claimInTransaction(s, key, 2, session))).rejects.toThrow();
-    expect(await runAuthTransaction(b, session => y.publishInTransaction(s, op, { status: 'AVAILABLE', overallScore: 10 }, session))).toBe(false);
+    expect(await runAuthTransaction(b, session => y.publishInTransaction(updated, op, { status: 'AVAILABLE', overallScore: 10 }, session, attemptId))).toBe(false);
   }, 20000);
   it('rolls back caller-owned mutation and rejects stale or expired publication', async () => {
     let now = Date.now(); const s = scope(now); const x = await DurableEvaluationStore.createReplicaFixture(a, () => now);
@@ -78,5 +84,14 @@ describe.skipIf(!ci && !local)('durable aggregate on real disposable MongoDB rep
     expect(await runAuthTransaction(a, session => x.publishInTransaction(s, p.operationId, { status: 'UNAVAILABLE', overallScore: null }, session))).toBe(true);
     expect(await x.resultForOwner(s.userId, s.interviewId)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
     await expect(DurableEvaluationStore.create(a)).rejects.toThrow();
+  }, 20000);
+  it('records late first request unavailable without admitting an attempt', async () => {
+    let now = Date.now(); const s = scope(now); const x = await DurableEvaluationStore.createReplicaFixture(a, () => now);
+    now += 90000;
+    const key = randomUUID();
+    const result = await runAuthTransaction(a, session => x.claimInTransaction(s, key, 1, session));
+    expect(result).toMatchObject({ kind: 'COMMITTED', result: { status: 'UNAVAILABLE', overallScore: null } });
+    expect(await runAuthTransaction(a, session => x.claimInTransaction(s, key, 1, session)))
+      .toMatchObject({ kind: 'REPLAY', operationId: result.operationId });
   }, 20000);
 });

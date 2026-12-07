@@ -14,12 +14,13 @@ type TerminalResult = FreeInterviewResultData & { status: 'AVAILABLE' | 'UNAVAIL
 interface EvaluationRecord extends CompletedEvaluationScope {
   _id: string; questionId: '__aggregate__'; version: 'restricted-grouped-v1'; operationId: string;
   idempotencyKey: string; expectedVersion: number; deadlineAt: number; claimedAt: number;
+  admittedAttemptId?: string; admittedStateVersion?: number;
   committedAt?: number; result: FreeInterviewResultData;
 }
 export type EvaluationClaimResult =
   | { kind: 'CLAIMED'; operationId: string; deadlineAt: number }
   | { kind: 'PENDING'; operationId: string; deadlineAt: number }
-  | { kind: 'REPLAY'; operationId: string; committedAt: number; result: TerminalResult };
+  | { kind: 'REPLAY' | 'COMMITTED'; operationId: string; committedAt: number; result: TerminalResult };
 const denied = () => new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Evaluation persistence unavailable');
 const conflict = () => new SanitizedAiError('AI_OUTPUT_UNSAFE', 'Evaluation state conflict');
 const pending = (): FreeInterviewResultData => ({ status: 'PENDING', overallScore: null });
@@ -64,6 +65,7 @@ export class DurableEvaluationStore {
     const store = new DurableEvaluationStore(connection, fixture, now);
     await store.rows.createIndex({ interviewId: 1, questionId: 1, version: 1 }, { unique: true });
     await store.rows.createIndex({ operationId: 1 }, { unique: true, partialFilterExpression: { questionId: '__aggregate__', version: 'restricted-grouped-v1' } });
+    await store.rows.createIndex({ admittedAttemptId: 1 }, { unique: true, partialFilterExpression: { admittedAttemptId: { $type: 'string' } } });
     return store;
   }
   private get rows() {
@@ -100,29 +102,55 @@ export class DurableEvaluationStore {
       // Caller must reconcile through the current completed-interview publication fence.
       return this.replay(existing, now);
     }
-    if (scope.stateVersion !== expectedVersion || now >= scope.completedAt + 90000) throw conflict();
+    if (scope.stateVersion !== expectedVersion) throw conflict();
     const operationId = randomUUID();
     const deadlineAt = scope.completedAt + 90000;
+    const expired = now >= deadlineAt;
+    const result = expired ? terminal({ status: 'UNAVAILABLE', overallScore: null }) : pending();
     await this.rows.insertOne({ ...scope, _id: this.key(scope.interviewId), questionId: '__aggregate__',
       version: 'restricted-grouped-v1', operationId, idempotencyKey, expectedVersion,
-      deadlineAt, claimedAt: now, result: pending() }, { session });
-    return { kind: 'CLAIMED', operationId, deadlineAt };
+      deadlineAt, claimedAt: now, result, ...(expired ? { committedAt: now } : {}) }, { session });
+    return expired ? { kind: 'COMMITTED', operationId, committedAt: now, result: terminal(result) }
+      : { kind: 'CLAIMED', operationId, deadlineAt };
+  }
+  /** Called in the SAME transaction as the authoritative attempt-count CAS
+   * and provider-account reservation. A mere returned permit is provisional.
+   * This binds the one allowed evaluation attempt to the updated claim version.
+   * It does not independently authorize or mint a provider permit. */
+  async bindAttemptInTransaction(originalRaw: CompletedEvaluationScope, updatedRaw: CompletedEvaluationScope,
+    operationId: string, attemptId: string, session: ClientSession): Promise<void> {
+    const now = this.#check(session);
+    const original = parseScope(originalRaw); const updated = parseScope(updatedRaw);
+    if (!id.safeParse(attemptId).success || updated.userId !== original.userId ||
+        updated.interviewId !== original.interviewId || updated.completedAt !== original.completedAt ||
+        updated.generationEpoch !== original.generationEpoch || updated.claimNonce !== original.claimNonce ||
+        updated.stateVersion !== original.stateVersion + 1) throw conflict();
+    const write = await this.rows.updateOne({ _id: this.key(original.interviewId), userId: original.userId,
+      operationId, completedAt: original.completedAt, generationEpoch: original.generationEpoch,
+      claimNonce: original.claimNonce, stateVersion: original.stateVersion, 'result.status': 'PENDING',
+      admittedAttemptId: { $exists: false }, deadlineAt: { $gt: now } },
+    { $set: { admittedAttemptId: attemptId, admittedStateVersion: updated.stateVersion } }, { session });
+    if (write.modifiedCount !== 1) throw conflict();
   }
   /** Caller performs current P2 + completed-interview publication CAS first.
    * The original claim binding is immutable. No stale/future score can publish.
    * An expired claim may only close as UNAVAILABLE. */
   async publishInTransaction(scopeRaw: CompletedEvaluationScope, operationId: string,
-    resultRaw: unknown, session: ClientSession): Promise<boolean> {
+    resultRaw: unknown, session: ClientSession, attemptId?: string): Promise<boolean> {
     const now = this.#check(session); const scope = parseScope(scopeRaw);
     const result = terminal(resultRaw);
     const row = await this.rows.findOne({ _id: this.key(scope.interviewId), userId: scope.userId,
       operationId, completedAt: scope.completedAt, generationEpoch: scope.generationEpoch,
-      claimNonce: scope.claimNonce, stateVersion: scope.stateVersion }, { session });
-    if (!row || now < row.claimedAt || (now >= row.deadlineAt && result.status !== 'UNAVAILABLE')) return false;
+      claimNonce: scope.claimNonce }, { session });
+    if (!row || now < row.claimedAt || (now >= row.deadlineAt && result.status !== 'UNAVAILABLE') ||
+        scope.stateVersion !== (row.admittedStateVersion ?? row.stateVersion) ||
+        attemptId !== row.admittedAttemptId ||
+        (result.status === 'AVAILABLE' && row.admittedAttemptId === undefined)) return false;
     if (row.result.status !== 'PENDING') return JSON.stringify(terminal(row.result)) === JSON.stringify(result);
     const write = await this.rows.updateOne({ _id: row._id, operationId, userId: scope.userId,
       'result.status': 'PENDING', generationEpoch: scope.generationEpoch, claimNonce: scope.claimNonce,
-      stateVersion: scope.stateVersion }, { $set: { result, committedAt: now } }, { session });
+      stateVersion: row.stateVersion, ...(row.admittedAttemptId === undefined ? { admittedAttemptId: { $exists: false } }
+        : { admittedAttemptId: row.admittedAttemptId, admittedStateVersion: row.admittedStateVersion }) }, { $set: { result, committedAt: now } }, { session });
     return write.modifiedCount === 1;
   }
   /** Owner-scoped aggregate only; caller must authorize the current completed
