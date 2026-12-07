@@ -6,15 +6,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EntitlementService } from '../src/modules/entitlements/service.js';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
 import type { InterviewFixtureProvider } from '../src/modules/interview/fixtureGeneration.js';
-import { createInterviewRouter } from '../src/routes/interviews.js';
-import { InProcessFloodShedder } from '../src/modules/auth/rate-limit/flood-shedder.js';
-import { requestIdMiddleware } from '../src/core/request-id.js';
+import { createApp } from '../src/app.js';
+import { loadEnv } from '../src/config/env.js';
 import { UnauthorizedError } from '../src/core/errors.js';
-import express from 'express';
 import request from 'supertest';
 import { SignJWT, jwtVerify, generateKeyPair } from 'jose';
 import { usageModels } from '../src/modules/entitlements/models.js';
-import { runAuthTransaction } from '../src/modules/auth/transaction.js';
 import { ensureIdentityIndexes, getUserModel, getSessionModel, getSecurityAuditEventModel } from '../src/modules/identity/models/index.js';
 import type { AccessTokenPayload } from '../src/modules/auth/session/types.js';
 
@@ -117,17 +114,18 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     const issue = (claims: AccessTokenPayload) => new SignJWT({ ...claims }).setProtectedHeader({ alg: 'EdDSA' }).sign(keys.privateKey);
     const token = await issue(f.claims), otherToken = await issue(foreign.claims);
     const origin = 'http://localhost:5173';
-    const app = express();
-    app.use(requestIdMiddleware);
-    app.use('/api/v1', createInterviewRouter({ allowedOrigin: origin, admission: new InProcessFloodShedder(),
-      assertReady: async () => {}, authenticate: async raw => {
+    const authenticate = async (raw: string | undefined) => {
         if (!raw?.startsWith('Bearer ')) throw new UnauthorizedError();
         try { return (await jwtVerify(raw.slice(7), keys.publicKey, { algorithms: ['EdDSA'], issuer: 'test', audience: 'test' })).payload as unknown as AccessTokenPayload; }
         catch { throw new UnauthorizedError(); }
-      }, interviews: controller, evaluation: controller }));
+      };
+    const app = createApp({ env: loadEnv({ NODE_ENV: 'test', MOCK_DATABASE: true, WEB_ORIGIN: origin }),
+      interviewFixture: { service: controller, authenticate, assertReady: async () => {} },
+      entitlements: { authenticate, assertReady: async () => {}, lookup: claims => service.lookup(claims) } });
     const post = (path: string, body: object, key = randomUUID()) => request(app).post('/api/v1' + path)
       .set('Origin', origin).set('Authorization', 'Bearer ' + token).set('Idempotency-Key', key).send(body);
     const get = (path: string, t = token) => request(app).get('/api/v1' + path).set('Authorization', 'Bearer ' + t);
+    expect((await get('/entitlements/me')).body.data.available).toBe(1);
     const key = randomUUID();
     const created = await post('/interviews', config, key);
     expect(created.status).toBe(201);
@@ -166,7 +164,7 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     const evaluated = await post(path + '/evaluate', evaluationInput, evalKey);
     expect(evaluated.status).toBe(200);
     expect(evaluated.body.data.result).toEqual({ status: 'AVAILABLE', overallScore: 0 });
-    expect((await post(path + '/evaluate', evaluationInput, evalKey)).body.data.result).toEqual(evaluated.body.data.result);
+    expect((await post(path + '/evaluate', evaluationInput, evalKey)).body.data).toMatchObject({ operationReceipt: evaluated.body.data.operationReceipt, result: evaluated.body.data.result });
     expect((await get(path + '/result')).body.data).toEqual(evaluated.body.data.result);
     expect((await get(path + '/result', otherToken)).status).toBe(404);
     const history = await get('/interviews?limit=1');
@@ -228,8 +226,56 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     } });
     const reconciled = await controller.reconcile(ctx(f.claims), id, { expectedVersion: pending.version });
     expect(reconciled.reconciliationAction).toBe('RETRY_ELIGIBLE');
-    const started = await controller.start(ctx(f.claims), id, input);
+    const started = await controller.start(ctx(f.claims), id, { expectedVersion: reconciled.interview.version });
     expect(started.interview.status).toBe('ACTIVE');
     expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(1);
   });
+  it('unknown committed START admission never dispatches; fresh key recovery uses current version', async () => {
+    const f = await fixture(), pre = await ready(f.claims), id = pre.interview.interviewId;
+    const generate = vi.fn(provider.generate);
+    const isolated = await PersistentInterviewFixture.createReplicaFixture(other, required, { ...provider, generate });
+    const session = await other.startSession(), actual = session.commitTransaction.bind(session);
+    let attempts = 0;
+    const commit = vi.spyOn(session, 'commitTransaction').mockImplementation(async () => {
+      if (++attempts === 1) await actual();
+      throw Object.assign(new Error('synthetic lost commit acknowledgement'), { errorLabels: ['UnknownTransactionCommitResult'] });
+    });
+    const start = vi.spyOn(other, 'startSession').mockResolvedValueOnce(session);
+    const key = randomUUID(), input = { expectedVersion: pre.interview.version };
+    try { await expect(isolated.start(ctx(f.claims, key), id, input)).rejects.toMatchObject({ statusCode: 503 }); }
+    finally { start.mockRestore(); commit.mockRestore(); }
+    expect(generate).not.toHaveBeenCalled();
+    const snapshot = await controller.get(f.claims, id);
+    expect(snapshot.recovery?.kind).toBe('START');
+    await expect(controller.start(ctx(f.claims, key), id, { expectedVersion: snapshot.version })).rejects.toMatchObject({ code: 'REPLAY_CONFLICT' });
+    await conn.db!.collection('interviews').updateOne({ interviewId: id }, { $set: {
+      'claim.leaseUntil': new Date(Date.now() - 1), 'claim.deadlineAt': new Date(Date.now() - 1),
+    } });
+    const result = await isolated.start(ctx(f.claims), id, { expectedVersion: snapshot.version });
+    expect(result.interview.status).toBe('ACTIVE');
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(1);
+  });
+  it('full five-answer progression reserves the sixth attempt for durable aggregate evaluation', async () => {
+    const f = await fixture(), pre = await ready(f.claims), id = pre.interview.interviewId;
+    let state = (await controller.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
+    for (let i = 0; i < 5; i++) {
+      const q = state.currentQuestion!;
+      expect(q).not.toBeNull();
+      const input = { questionId: q.questionId, answerText: 'Synthetic answer ' + i, revision: 1, expectedSequence: state.publicSequence };
+      state = (await controller.finalize(ctx(f.claims), id, q.turnId, input)).interview;
+      const advance = { expectedSequence: state.publicSequence };
+      const result = await controller.advance(ctx(f.claims), id, q.turnId, advance);
+      state = result.interview;
+    }
+    expect(state.status).toBe('COMPLETED');
+    const row = await conn.db!.collection('interviews').findOne({ interviewId: id });
+    expect(row).toMatchObject({ mainQuestions: 3, followUps: 2, finalizedAnswers: 5, attemptsUsedTotal: 5, slotActive: false });
+    const input = { expectedVersion: state.version }, key = randomUUID();
+    const first = await controller.evaluate(ctx(f.claims, key), id, input);
+    const replay = await controller.evaluate(ctx(f.claims, key), id, input);
+    expect(replay).toMatchObject({ operationReceipt: 'operationReceipt' in first ? first.operationReceipt : undefined, result: 'result' in first ? first.result : undefined });
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 6 });
+    expect(await conn.db!.collection('evaluations').countDocuments({ interviewId: id })).toBe(1);
+  }, 30000);
 });

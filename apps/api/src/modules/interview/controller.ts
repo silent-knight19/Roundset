@@ -119,6 +119,33 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     if (record) assertReplayDigest(record.payloadDigest, operationDigest(route, resource, input));
     return record;
   }
+  /** The logical operation is independent of a request key. A fresh recovery
+   * key may use the current CAS cursor; the same key may never change payload.
+   * Request aliases bind payloads, while the canonical receipt alone records
+   * the operation outcome. Bound aliases to keep replay storage finite. */
+  private async generationPrior(ctx: Ctx, row: InterviewRecord, route: 'START' | 'ADVANCE', resource: string,
+    input: C.InterviewExpectedVersionRequest | C.AdvanceInterviewTurnRequest, tx: ClientSession) {
+    const canonical = await this.store.getReceipt(owner(ctx), route, resource, hash('logical:' + route + ':' + resource), tx);
+    const request = await this.store.getReceipt(owner(ctx), route, resource, hash(ctx.key), tx);
+    const digest = operationDigest(route, resource, input);
+    if (request) {
+      assertReplayDigest(request.payloadDigest, digest);
+      if (!canonical || request.operationId !== canonical.operationId) unavailable();
+    }
+    if (canonical && !request) {
+      const fresh = route === 'START' ? (input as C.InterviewExpectedVersionRequest).expectedVersion === row.stateVersion :
+        (input as C.AdvanceInterviewTurnRequest).expectedSequence === row.publicSequence;
+      if (canonical.payloadDigest !== digest && !fresh) conflict();
+      await this.bindGenerationRequest(ctx, canonical, digest, tx);
+    } else if (canonical?.receipt && request && request.status === 'IN_PROGRESS') {
+      await this.store.completeReceipt(request, canonical.receipt, tx);
+    }
+    return canonical;
+  }
+  private async bindGenerationRequest(ctx: Ctx, canonical: IdempotencyRecord, digest: string, tx: ClientSession) {
+    if (await this.store.countReceipts(owner(ctx), canonical.route, canonical.resource, tx) >= 33) unavailable();
+    await this.store.insertReceipt({ ...canonical, keyHash: hash(ctx.key), payloadDigest: digest }, tx);
+  }
   private async replay(ctx: Ctx, record: IdempotencyRecord, tx: ClientSession): Promise<Mutation> {
     if (!record.receipt) conflict();
     return { operationReceipt: record.receipt, interview: await this.snapshot(
@@ -142,6 +169,16 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
   create(ctx: Ctx, raw: C.CreateInterviewRequest): Promise<Mutation> {
     const input = C.CreateInterviewRequestSchema.parse(raw);
     const id = randomUUID();
+    return this.createWithSettlement(ctx, input, id);
+  }
+  private async createWithSettlement(ctx: Ctx, input: C.CreateInterviewRequest, id: string): Promise<Mutation> {
+    // Settle an expired active slot first so a later QUOTA_EXHAUSTED cannot
+    // roll back cleanup of an already consumed interview.
+    await this.tx(async tx => {
+      await this.fence(ctx, tx, false);
+      const existing = await this.store.getActive(owner(ctx), tx);
+      if (existing) await this.settle(ctx, existing, new Date(), tx);
+    });
     return this.tx(async tx => {
       await this.fence(ctx, tx);
       const prior = await this.prior(ctx, 'CREATE', 'create', input, tx);
@@ -192,7 +229,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     const decision = await this.tx<GenerationDecision>(async tx => {
       await this.fence(ctx, tx);
       let row = await this.store.get(owner(ctx), id, tx);
-      const prior = await this.prior(ctx, route, resource, input, tx, true);
+      const prior = await this.generationPrior(ctx, row, route, resource, input, tx);
       if (prior?.receipt) return { kind: 'DONE', data: await this.replay(ctx, prior, tx) };
       const now = new Date();
       if (prior && (row.generationNeeded?.operationId !== prior.operationId || C.isTerminalInterviewStatus(row.status))) {
@@ -221,7 +258,11 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         const outcome = settled.status as C.InterviewCommittedOutcome;
         const receipt = { operationId: prior?.operationId ?? randomUUID(), committedOutcome: outcome, committedAt: now.toISOString() };
         if (prior) await this.store.completeReceipt(prior, receipt, tx);
-        else await this.store.insertReceipt(this.receipt(ctx, settled, route, resource, input, receipt.operationId, outcome, now, true), tx);
+        else {
+          const record = this.receipt(ctx, settled, route, resource, input, receipt.operationId, outcome, now, true);
+          await this.store.insertReceipt(record, tx);
+          await this.bindGenerationRequest(ctx, record, record.payloadDigest, tx);
+        }
         return { kind: 'DONE', data: { operationReceipt: receipt, interview: await this.snapshot(settled, tx) } };
       }
       row = settled;
@@ -231,7 +272,11 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         row = await this.settle(ctx, row, now, tx, 'complete');
         const receipt = { operationId: prior?.operationId ?? randomUUID(), committedOutcome: row.status as C.InterviewCommittedOutcome, committedAt: now.toISOString() };
         if (prior) await this.store.completeReceipt(prior, receipt, tx);
-        else await this.store.insertReceipt(this.receipt(ctx, row, route, resource, input, receipt.operationId, receipt.committedOutcome, now, true), tx);
+        else {
+          const record = this.receipt(ctx, row, route, resource, input, receipt.operationId, receipt.committedOutcome, now, true);
+          await this.store.insertReceipt(record, tx);
+          await this.bindGenerationRequest(ctx, record, record.payloadDigest, tx);
+        }
         return { kind: 'DONE', data: { operationReceipt: receipt, interview: await this.snapshot(row, tx) } };
       }
       const operationId = prior?.operationId ?? row.generationNeeded?.operationId ?? randomUUID();
@@ -244,7 +289,10 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         generationNeeded: { operationId, closedTurnId: turnId, slotVersion: row.publicSequence,
           purpose: turnId ? row.generationNeeded!.purpose : 'QUESTION' }, claim }, null, now, tx);
       const receipt = prior ?? this.receipt(ctx, row, route, resource, input, operationId, null, now, true);
-      if (!prior) await this.store.insertReceipt(receipt, tx);
+      if (!prior) {
+        await this.store.insertReceipt(receipt, tx);
+        await this.bindGenerationRequest(ctx, receipt, receipt.payloadDigest, tx);
+      }
       const prepared = prepareFixtureGeneration(row, await this.store.questions(owner(ctx), id, tx),
         await this.store.responses(owner(ctx), id, tx), Date.now());
       const admitted = await this.store.fenceInterviewClaim(await this.store.loadClaim(owner(ctx), id, operationId, tx), tx);
@@ -294,12 +342,13 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       await this.fence(ctx, tx);
       const resource = id + ':' + turnId, prior = await this.prior(ctx, 'FINALIZE', resource, input, tx, true);
       if (prior) return this.replay(ctx, prior, tx);
-      const row = await this.store.get(owner(ctx), id, tx), now = new Date();
-      assertAnswerWindow(row, now);
+      const row = await this.store.get(owner(ctx), id, tx);
       if (row.publicSequence !== input.expectedSequence || row.currentQuestionId !== input.questionId) conflict();
       const questions = await this.store.questions(owner(ctx), id, tx);
       const q = questions.find(q => q.questionId === input.questionId && q.turnId === turnId);
       if (!q) conflict();
+      const now = new Date();
+      assertAnswerWindow(row, now);
       // Deterministic fixture progression: one canonical CLARIFY for each of first
       // two main slots, then next main. Live selection stays with accepted AI policy.
       const follow = q.proposal.schemaVersion === 'QuestionProposal.v1' && row.mainQuestions < P.maxMainQuestions &&
@@ -353,12 +402,15 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       let row = await this.store.get(owner(ctx), id, tx);
       if (!prior && row.stateVersion !== input.expectedVersion) conflict();
       const now = new Date();
-      row = await this.settle(ctx, row, now, tx);
-      if (row.claim && row.claim.leaseUntil <= now && row.slotActive) row = await this.transition(row, { claim: null }, null, now, tx);
+      if (!prior) {
+        row = await this.settle(ctx, row, now, tx);
+        if (row.claim && row.claim.leaseUntil <= now && row.slotActive) row = await this.transition(row, { claim: null }, null, now, tx);
+        row = await this.settleExpiredEvaluation(row, now, tx);
+      }
       const data = prior ? await this.replay(ctx, prior, tx) :
         await this.committed(ctx, row, 'RECONCILE', id, input, 'RECONCILED', now, tx);
       const action = C.isTerminalInterviewStatus(row.status) ? 'TERMINAL' : row.status === 'RECOVERING' ? 'RECOVERING' :
-        row.claim || row.status === 'PREFLIGHT' || data.interview.currentQuestion ? 'PENDING' : 'RETRY_ELIGIBLE';
+        (row.claim && row.claim.leaseUntil > now) || row.status === 'PREFLIGHT' || data.interview.currentQuestion ? 'PENDING' : 'RETRY_ELIGIBLE';
       return { ...data, reconciliationAction: action, ...(action === 'PENDING' ? { pollAfter: 1 } : {}) };
     });
   }
@@ -393,6 +445,15 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     });
   }
 
+  private async settleExpiredEvaluation(row: InterviewRecord, now: Date, tx: ClientSession) {
+    if (row.status !== 'COMPLETED' || row.generationNeeded?.purpose !== 'EVALUATION' ||
+        !row.claim || row.claim.deadlineAt > now) return row;
+    const at = (await this.store.completedAt(String(row.userId), row.interviewId, tx)).getTime();
+    const scope = this.evalScope(row, at), operationId = row.generationNeeded.operationId;
+    if (!await this.evaluations.publishInTransaction(scope, operationId, { status: 'UNAVAILABLE', overallScore: null }, tx, operationId)) conflict();
+    return this.transition(row, { claim: null, generationNeeded: null }, null, now, tx);
+  }
+
   private async evaluationInput(row: InterviewRecord, completedAt: number, tx: ClientSession): Promise<GroupedEvaluationInput> {
     const questions = await this.store.questions(String(row.userId), row.interviewId, tx);
     const answers = await this.store.responses(String(row.userId), row.interviewId, tx);
@@ -421,6 +482,12 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     return { operationReceipt: { operationId: op, committedOutcome: result.status, committedAt: new Date(committedAt).toISOString() },
       interview: await this.snapshot(row, tx), result };
   }
+  private async committedEvaluation(ctx: Ctx, row: InterviewRecord, scope: CompletedEvaluationScope,
+    expectedVersion: number, tx: ClientSession): Promise<Evaluation> {
+    const receipt = await this.evaluations.claimInTransaction(scope, ctx.key, expectedVersion, tx);
+    if (!('result' in receipt)) conflict();
+    return this.evalResult(row, receipt.operationId, receipt.committedAt, receipt.result, tx);
+  }
   async evaluate(ctx: Ctx, id: string, input: C.InterviewExpectedVersionRequest): Promise<Evaluation> {
     const admission = await this.tx(async tx => {
       await this.fence(ctx, tx);
@@ -443,7 +510,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
           // deterministic attempt binding is the operation ID.
           if (!await this.evaluations.publishInTransaction(scope, receipt.operationId, result, tx, receipt.operationId)) conflict();
           row = await this.transition(row, { claim: null, generationNeeded: null }, null, new Date(), tx);
-          return { kind: 'DONE' as const, data: await this.evalResult(row, receipt.operationId, now, result, tx) };
+          return { kind: 'DONE' as const, data: await this.committedEvaluation(ctx, row, scope, input.expectedVersion, tx) };
         }
         return { kind: 'DONE' as const, data: { operationId: receipt.operationId, generationStatus: 'PENDING' as const,
           interview: await this.snapshot(row, tx), pollAfter: 1 } };
@@ -452,14 +519,17 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       const scope: CompletedEvaluationScope = { userId: owner(ctx), interviewId: id, completedAt,
         stateVersion: row.stateVersion, generationEpoch: row.generationEpoch + 1, claimNonce: randomUUID() };
       const receipt = await this.evaluations.claimInTransaction(scope, ctx.key, input.expectedVersion, tx);
-      if ('result' in receipt) return { kind: 'DONE' as const, data: await this.evalResult(row, receipt.operationId, receipt.committedAt, receipt.result, tx) };
+      if ('result' in receipt) {
+        row = await this.transition(row, { generationEpoch: scope.generationEpoch }, null, new Date(), tx);
+        return { kind: 'DONE' as const, data: await this.evalResult(row, receipt.operationId, receipt.committedAt, receipt.result, tx) };
+      }
       if (receipt.kind !== 'CLAIMED') conflict();
       const grouped = await this.evaluationInput(row, completedAt, tx);
       if (!groupedEvidenceSufficient(grouped)) {
         const result = { status: 'INSUFFICIENT_EVIDENCE' as const, overallScore: null };
         row = await this.transition(row, { generationEpoch: scope.generationEpoch }, null, new Date(), tx);
         if (!await this.evaluations.publishInTransaction(scope, receipt.operationId, result, tx)) conflict();
-        return { kind: 'DONE' as const, data: await this.evalResult(row, receipt.operationId, Date.now(), result, tx) };
+        return { kind: 'DONE' as const, data: await this.committedEvaluation(ctx, row, scope, input.expectedVersion, tx) };
       }
       const deadline = new Date(receipt.deadlineAt);
       row = await this.transition(row, { generationEpoch: scope.generationEpoch, attemptsUsedTotal: row.attemptsUsedTotal + 1,
@@ -482,7 +552,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       if (Date.now() >= row.claim!.deadlineAt.getTime()) result = { status: 'UNAVAILABLE', overallScore: null };
       if (!await this.evaluations.publishInTransaction(admission.scope, admission.op, result, tx, admission.op)) conflict();
       row = await this.transition(row, { claim: null, generationNeeded: null }, null, new Date(), tx);
-      return this.evalResult(row, admission.op, Date.now(), result, tx);
+      return this.committedEvaluation(ctx, row, admission.scope, input.expectedVersion, tx);
     });
   }
   result(claims: AccessTokenPayload, id: string) {

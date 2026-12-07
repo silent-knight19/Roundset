@@ -116,17 +116,18 @@ export function createApp(options: CreateAppOptions = {}): Express {
     services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.entitlements : undefined,
   }));
 
-  // 8. JSON body parsing bounded at 64 KiB for all remaining routes
-  app.use(express.json({ limit: JSON_BODY_LIMIT_BYTES }));
-
-  // 9. Mount extra test router if injected (only during tests)
-  if (config.NODE_ENV === 'test' && options.interviewFixture) {
+  // Interview fixture is never mounted outside test composition.
+  if (config.NODE_ENV === 'test' && process.env.NODE_ENV === 'test' && options.interviewFixture) {
     app.use('/api/v1', createInterviewRouter({
       allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
       assertReady: options.interviewFixture.assertReady, authenticate: options.interviewFixture.authenticate,
       interviews: options.interviewFixture.service, evaluation: options.interviewFixture.service,
     }));
   }
+  // 8. JSON body parsing bounded at 64 KiB for all remaining routes
+  app.use(express.json({ limit: JSON_BODY_LIMIT_BYTES }));
+
+  // 9. Mount extra test router if injected (only during tests)
   if (options.extraRouter) {
     app.use('/api/v1', options.extraRouter);
   }

@@ -262,6 +262,12 @@ export class InterviewStore {
     }, { session: tx });
     return row ? IdempotencyRecordSchema.parse(withoutMongoId(row)) : null;
   }
+  async countReceipts(userId: string, route: IdempotencyRecord['route'], resource: string, tx: ClientSession) {
+    this.transaction(tx);
+    return this.collection<IdempotencyRecord>('idempotencyRecords').countDocuments({
+      userId: scope(userId, 'receipt').userId, route, resource,
+    }, { session: tx, limit: 33 });
+  }
   /** Pending receipt can be completed once; the committed record is never replaced. */
   async completeReceipt(expected: IdempotencyRecord, receipt: NonNullable<IdempotencyRecord['receipt']>, tx: ClientSession) {
     this.transaction(tx);
