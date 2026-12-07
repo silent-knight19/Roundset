@@ -29,6 +29,7 @@ import type { SourceDescriptor } from '../ai/contracts.js';
 import { SanitizedAiError } from '../ai/contracts.js';
 import { fixtureProviderAuthority } from './fixtureProviderAuthority.js';
 import { RestrictedLocalInterviewCapability } from './localCapability.js';
+import { IntegrityService } from '../integrity/service.js';
 
 const P = C.INTERVIEW_MVP_POLICY;
 type Route = IdempotencyRecord['route'];
@@ -52,6 +53,7 @@ type GenerationDecision = { kind: 'DONE'; data: Mutation | Pending } | { kind: '
 export class PersistentInterviewFixture implements InterviewBoundary, EvaluationBoundary {
   private constructor(private readonly db: Connection, private readonly store: InterviewStore,
     private readonly quota: EntitlementService, private readonly evaluations: DurableEvaluationStore,
+    private readonly integrity: IntegrityService,
     private readonly consent: RequiredConsent, private readonly provider: InterviewFixtureProvider | null,
     private readonly local?: RestrictedLocalInterviewCapability) {}
   private runtime: PrivateGroqQuestionRuntime | null = null;
@@ -63,10 +65,10 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     const hello = await db.db.admin().command({ hello: 1 });
     if (hello.setName !== 'rs0' || !hello.isWritablePrimary || !Array.isArray(hello.hosts) ||
         hello.hosts.some((h: unknown) => typeof h !== 'string' || !/^(localhost|127\.0\.0\.1):\d+$/.test(h))) unavailable();
-    const store = new InterviewStore(db), quota = new EntitlementService(db);
-    await store.initialize(); await quota.initialize();
+    const store = new InterviewStore(db), quota = new EntitlementService(db), integrity = new IntegrityService(db);
+    await store.initialize(); await quota.initialize(); await integrity.initialize();
     const evaluation = await DurableEvaluationStore.createReplicaFixture(db);
-    return new PersistentInterviewFixture(db, store, quota, evaluation, { ...consent }, provider);
+    return new PersistentInterviewFixture(db, store, quota, evaluation, integrity, { ...consent }, provider);
   }
   /** Combined isolated composition: the real runtime owns the attempt,
    * account admission and send claim. Only the HTTP transport is injected.
@@ -80,10 +82,10 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     const hello = await db.db.admin().command({ hello: 1 });
     if (hello.setName !== 'rs0' || !hello.isWritablePrimary || !Array.isArray(hello.hosts) ||
         hello.hosts.some((h: unknown) => typeof h !== 'string' || !/^(localhost|127\.0\.0\.1):\d+$/.test(h))) unavailable();
-    const store = new InterviewStore(db), quota = new EntitlementService(db);
-    await store.initialize(); await quota.initialize();
+    const store = new InterviewStore(db), quota = new EntitlementService(db), integrity = new IntegrityService(db);
+    await store.initialize(); await quota.initialize(); await integrity.initialize();
     const evaluation = await DurableEvaluationStore.createReplicaFixture(db);
-    const controller = new PersistentInterviewFixture(db, store, quota, evaluation, { ...consent }, null);
+    const controller = new PersistentInterviewFixture(db, store, quota, evaluation, integrity, { ...consent }, null);
     controller.fixtureAuthority = fixtureProviderAuthority(db, ledger.policyVersion, fixturePolicyId);
     controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(controller.fixtureAuthority), rawConfig, transport);
     controller.runtimeEvaluation = controller.runtime.evaluationBoundary(evaluation, controller.evaluationPorts());
@@ -93,10 +95,10 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
   static async createRestrictedLocal(local: RestrictedLocalInterviewCapability, consent: RequiredConsent) {
     if (!(local instanceof RestrictedLocalInterviewCapability)) unavailable();
     await local.assertReady();
-    const db = local.connection, store = new InterviewStore(db, local), quota = new EntitlementService(db);
-    await store.initialize(); await quota.initialize();
+    const db = local.connection, store = new InterviewStore(db, local), quota = new EntitlementService(db), integrity = new IntegrityService(db);
+    await store.initialize(); await quota.initialize(); await integrity.initialize();
     const evaluations = await DurableEvaluationStore.create(db);
-    return new PersistentInterviewFixture(db, store, quota, evaluations, { ...consent }, null, local);
+    return new PersistentInterviewFixture(db, store, quota, evaluations, integrity, { ...consent }, null, local);
   }
   private requireNewProcessing() {
     if (this.local && !this.runtime) throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
@@ -280,6 +282,10 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         });
       }
       this.requireNewProcessing();
+      const cooldownUntil = await this.integrity.activeCooldownUntil(owner(ctx), new Date(), tx);
+      if (cooldownUntil) {
+        throw new InterviewBoundaryError(403, 'INTEGRITY_COOLDOWN_ACTIVE', { cooldownUntil: cooldownUntil.toISOString() });
+      }
       const credit = await this.quota.reserve(ctx.claims, tx, id, this.consent);
       const now = credit.createdAt, period = freePeriod(now);
       if (period.key !== credit.periodKey) conflict();
@@ -303,15 +309,45 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       if (row.stateVersion !== input.expectedVersion || row.status !== 'PREFLIGHT') conflict();
       const now = new Date();
       row = await this.settle(ctx, row, now, tx);
-      if (row.status === 'PREFLIGHT') row = await this.transition(row, {
-        status: 'READY', readyExpiresAt: readyExpiry(now, row.reservationExpiresAt, row.periodEndAt),
-        planSnapshot: planInterview(row.config),
-      }, 'READY', now, tx);
+      if (row.status === 'PREFLIGHT') {
+        row = await this.transition(row, {
+          status: 'READY', readyExpiresAt: readyExpiry(now, row.reservationExpiresAt, row.periodEndAt),
+          planSnapshot: planInterview(row.config),
+        }, 'READY', now, tx);
+        await this.integrity.ensureEpoch(owner(ctx), id, tx);
+      }
       return this.committed(ctx, row, 'PREFLIGHT', id, input, row.status === 'READY' ? 'READY' : 'ABORTED_PREFLIGHT', now, tx);
     });
   }
   get(claims: AccessTokenPayload, id: string) {
     return this.tx(async tx => { await this.readAuth(claims, tx); return this.snapshot(await this.store.get(claims.sub, id, tx), tx); });
+  }
+  getIntegrity(claims: AccessTokenPayload, id: string): Promise<C.GetIntegrityStatusResponse['data']> {
+    return this.tx(async tx => {
+      await this.readAuth(claims, tx);
+      await this.store.get(claims.sub, id, tx);
+      return { integrity: await this.integrity.getProjection(claims.sub, id, new Date(), tx) };
+    });
+  }
+  observeIntegrity(ctx: Ctx, id: string, input: C.SubmitIntegrityObservationRequest): Promise<C.SubmitIntegrityObservationResponse['data']> {
+    return this.tx(async tx => {
+      await this.fence(ctx, tx, false);
+      const now = new Date();
+      let row = await this.store.get(owner(ctx), id, tx);
+      row = await this.settle(ctx, row, now, tx);
+      if (row.status !== 'ACTIVE' && row.status !== 'TERMINATED_INTEGRITY') conflict();
+      const integrity = await this.integrity.observe(owner(ctx), id, input, now, tx, async (terminatedAt, _cooldownUntil, innerTx) => {
+        row = await this.transition(row, {
+          status: 'TERMINATED_INTEGRITY',
+          slotActive: false,
+          generationEpoch: row.generationEpoch + 1,
+          currentQuestionId: null,
+          generationNeeded: null,
+          claim: null,
+        }, 'TERMINATED_INTEGRITY', terminatedAt, innerTx);
+      });
+      return { integrity, interview: await this.snapshot(row, tx) };
+    });
   }
 
   private async generation(ctx: Ctx, id: string, input: C.InterviewExpectedVersionRequest | C.AdvanceInterviewTurnRequest,
@@ -357,6 +393,9 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         return { kind: 'DONE', data: { operationReceipt: receipt, interview: await this.snapshot(settled, tx) } };
       }
       row = settled;
+      if (await this.integrity.isRecoveryRequired(owner(ctx), id, tx)) {
+        throw new InterviewBoundaryError(409, 'INTEGRITY_RECOVERY_REQUIRED');
+      }
       if (row.attemptsUsedTotal >= P.maxProviderAttempts - 1 || (turnId && row.finalizedAnswers >= P.maxFinalizedAnswers) ||
           (turnId && row.mainQuestions >= P.maxMainQuestions && row.generationNeeded?.purpose !== 'FOLLOW_UP')) {
         if (!turnId) unavailable();
@@ -467,6 +506,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         const consumed = await this.quota.consume(claims, tx, current.reservationId, current.periodKey, this.consent);
         at = consumed.createdAt;
         clock = publicationClock(current, at, current.claim!.deadlineAt);
+        await this.integrity.ensureEpoch(claims.sub, current.interviewId, tx);
       } else if (current.status !== 'ACTIVE' || !current.effectiveDeadlineAt || now >= current.effectiveDeadlineAt) conflict();
       const outcome = turnId ? 'NEXT_QUESTION_COMMITTED' : 'ACTIVE';
       const follow = proposal.schemaVersion === 'FollowUpProposal.v1';
@@ -495,6 +535,9 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       if (!q) conflict();
       const now = new Date();
       assertAnswerWindow(row, now);
+      if (await this.integrity.isRecoveryRequired(owner(ctx), id, tx)) {
+        throw new InterviewBoundaryError(409, 'INTEGRITY_RECOVERY_REQUIRED');
+      }
       // Deterministic fixture progression: one canonical CLARIFY for each of first
       // two main slots, then next main. Live selection stays with accepted AI policy.
       const follow = q.proposal.schemaVersion === 'QuestionProposal.v1' && row.mainQuestions < P.maxMainQuestions &&

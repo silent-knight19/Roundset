@@ -38,9 +38,15 @@ export function createInterviewRouter(options: {
     keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
     handler: (_req, res, next) => { res.setHeader('Retry-After', '60'); next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED')); },
   });
+  const integrityLimit = rateLimit({
+    windowMs: 60_000, limit: 120, standardHeaders: false, legacyHeaders: false, passOnStoreError: false,
+    keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
+    handler: (_req, res, next) => { res.setHeader('Retry-After', '60'); next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED')); },
+  });
   let active = 0;
   function route(method: 'get' | 'post', path: string,
-    run: (req: Request, res: Response, ctx: InterviewCommandContext) => Promise<void>) {
+    run: (req: Request, res: Response, ctx: InterviewCommandContext) => Promise<void>,
+    limiter = subnetLimit) {
     router[method](path, (req, res, next) => {
       res.setHeader('Cache-Control', 'no-store');
       if (req.headers['sec-fetch-site'] === 'cross-site' ||
@@ -48,7 +54,7 @@ export function createInterviewRouter(options: {
         return next(new HttpError(403, 'FORBIDDEN', 'Forbidden origin'));
       }
       next();
-    }, ...(method === 'post' ? [origin, flood, subnetLimit, body] : [flood, subnetLimit]), async (req, res, next) => {
+    }, ...(method === 'post' ? [origin, flood, limiter, body] : [flood, limiter]), async (req, res, next) => {
       try {
         const key = method === 'post' ? parse(C.InterviewIdempotencyKeySchema, req.headers['idempotency-key']) : '';
         if (method === 'post') parse(C.InterviewEmptyQuerySchema, req.query);
@@ -84,6 +90,14 @@ export function createInterviewRouter(options: {
     parse(C.InterviewEmptyQuerySchema, req.query);
     send(res, C.GetInterviewResultResponseSchema, await evaluation().result(ctx.claims, id(req)), ctx);
   });
+  route('get', '/interviews/:id/integrity', async (req, res, ctx) => {
+    parse(C.InterviewEmptyQuerySchema, req.query);
+    send(res, C.GetIntegrityStatusResponseSchema, await interview().getIntegrity(ctx.claims, id(req)), ctx);
+  }, integrityLimit);
+  route('post', '/interviews/:id/integrity', async (req, res, ctx) => {
+    const input = parse(C.SubmitIntegrityObservationRequestSchema, req.body);
+    send(res, C.SubmitIntegrityObservationResponseSchema, await interview().observeIntegrity(ctx, id(req), input), ctx);
+  }, integrityLimit);
   route('post', '/interviews/:id/start', async (req, res, ctx) => {
     const result = await interview().start(ctx, id(req), parse(C.StartInterviewRequestSchema, req.body));
     const pending = 'generationStatus' in result;

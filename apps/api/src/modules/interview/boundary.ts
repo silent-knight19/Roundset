@@ -4,7 +4,8 @@ import type { AccessTokenPayload } from '../auth/session/types.js';
 import type { CreateInterviewRequest, InterviewExpectedVersionRequest, FinalizeInterviewTurnRequest,
   AdvanceInterviewTurnRequest, ListInterviewsQuery, InterviewMutationResponse, InterviewPendingResponse,
   GetInterviewResponse, GetInterviewNextResponse, ListInterviewsResponse, ReconcileInterviewResponse,
-  EvaluateInterviewResponse, EvaluateInterviewPendingResponse, GetInterviewResultResponse } from '@roundset/contracts';
+  EvaluateInterviewResponse, EvaluateInterviewPendingResponse, GetInterviewResultResponse,
+  SubmitIntegrityObservationRequest, GetIntegrityStatusResponse, SubmitIntegrityObservationResponse } from '@roundset/contracts';
 
 /** Unmounted transport boundary. No implementation may be injected before P3/INT acceptance. */
 export interface InterviewCommandContext {
@@ -27,6 +28,8 @@ export interface InterviewBoundary {
   complete(ctx: InterviewCommandContext, id: string, input: InterviewExpectedVersionRequest): Promise<MutationData>;
   abort(ctx: InterviewCommandContext, id: string, input: InterviewExpectedVersionRequest): Promise<MutationData>;
   history(claims: AccessTokenPayload, input: ListInterviewsQuery): Promise<ListInterviewsResponse['data']>;
+  getIntegrity(claims: AccessTokenPayload, id: string): Promise<GetIntegrityStatusResponse['data']>;
+  observeIntegrity(ctx: InterviewCommandContext, id: string, input: SubmitIntegrityObservationRequest): Promise<SubmitIntegrityObservationResponse['data']>;
 }
 /** Chat 3 owns this implementation, including the shared six-attempt budget. */
 export interface EvaluationBoundary {
