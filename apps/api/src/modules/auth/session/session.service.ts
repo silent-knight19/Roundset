@@ -4,6 +4,7 @@ import { runAuthTransaction, AuthCommitUnconfirmedError } from '../transaction.j
 import { createSessionIndexReadiness, type SessionIndexReadiness } from './readiness.js';
 import type { AppConfig } from '../../../config/env.js';
 import { SessionKeyring } from './keyring.js';
+import { replayAuditEvidenceFilter } from './replay-audit-evidence.js';
 import {
   signAccessToken,
   verifyAccessToken,
@@ -435,7 +436,8 @@ export class SessionService {
     if (!session || session.status !== 'REVOKED' || session.revokedReason !== 'SESSION_REPLAY_DETECTED' || !session.revokedAt) {
       throw new NotFoundError('Replay revocation marker not found');
     }
-    const filter = { eventType: 'SESSION_REPLAY_DETECTED', targetId: session.sessionId };
+    const filter = replayAuditEvidenceFilter(session);
+    if (!filter) throw new NotFoundError('Replay revocation marker not found');
     const persisted = () => this.auditEventModel.findOne(filter, { _id: 1 }, majority).exec();
     try {
       // Legacy records used random event IDs. Only durable visibility confirms

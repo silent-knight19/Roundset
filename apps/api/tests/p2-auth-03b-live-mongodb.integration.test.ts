@@ -763,20 +763,32 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(await getSessionModel(conn).countDocuments({ userId: f.user._id, status: 'ACTIVE' })).toBe(0);
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id, consumedAt: { $exists: true } })).toBe(1);
       const markerId = crypto.randomUUID();
+      const revokedAt = new Date();
       await getSessionModel(conn).create({
         sessionId: markerId, userId: f.user._id, status: 'REVOKED', generation: 2, epochAtIssue: 1,
-        revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: new Date(),
+        revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt,
         idleExpiresAt: new Date(Date.now() + 60_000), absoluteExpiresAt: new Date(Date.now() + 120_000),
       });
       const calls: string[] = [];
       const cleanup = { revokeRefreshTokens: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('revoke'); },
         deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); } };
-      // A surviving replay marker must never be purged before its audit exists.
+      // Mismatched immutable evidence must not authorize purge or suppress recovery.
+      const audit = getSecurityAuditEventModel(conn);
+      const goodEvidence = { eventType: 'SESSION_REPLAY_DETECTED', targetId: markerId,
+        actorId: String(f.user._id), outcome: 'FAILURE' as const, at: revokedAt };
+      for (const mismatch of [
+        { actorId: String(other.user._id) },
+        { outcome: 'SUCCESS' as const },
+        { at: new Date(revokedAt.getTime() - 1) },
+      ]) {
+        await audit.create({ ...goodEvidence, ...mismatch,
+          eventId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+      }
+      // A surviving replay marker must never be purged before its matching audit exists.
       await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect(await getSessionModel(conn).exists({ sessionId: markerId })).toBeTruthy();
       const service = new SessionService(f.local, keyring, conn);
-      const audit = getSecurityAuditEventModel(conn);
       const before = await reconcileReplayAuditBatch(conn, {
         reconcileReplayAuditForSession: async (sessionId, requestId) => {
           if (sessionId === markerId) throw new Error('Synthetic audit outage');
@@ -786,7 +798,7 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(before.failed).toBeGreaterThanOrEqual(1);
       expect(before.oldestFailedAgeMs).not.toBeNull();
       expect(before.shortestFailedTtlMs).not.toBeNull();
-      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(0);
+      expect(await audit.countDocuments(goodEvidence)).toBe(0);
       const recovered = await reconcileReplayAuditBatch(conn, {
         reconcileReplayAuditForSession: async (sessionId, requestId) => {
           await service.reconcileReplayAuditForSession(sessionId, requestId);
@@ -795,10 +807,10 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       });
       expect(recovered.confirmed).toBeGreaterThanOrEqual(1);
       expect(recovered.failed).toBe(0);
-      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+      expect(await audit.countDocuments(goodEvidence)).toBe(1);
       const replay = await reconcileReplayAuditBatch(conn, service);
       expect(replay).toMatchObject({ scanned: 0, confirmed: 0, failed: 0, more: false });
-      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+      expect(await audit.countDocuments(goodEvidence)).toBe(1);
       await expect(purgePendingAccount(conn, String(f.user._id))).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect((await getUserModel(conn).findById(f.user._id))?.emailNormalized).toBe(f.proof.email);
@@ -813,7 +825,8 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(await getReauthTicketModel(conn).countDocuments({ userId: f.user._id })).toBe(0);
       expect(await getAuthIdentityModel(conn).countDocuments({ userId: other.user._id })).toBe(2);
       expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: String(f.user._id), eventType: 'ACCOUNT_PURGED' })).toBe(1);
-      expect(await getSecurityAuditEventModel(conn).countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+      expect(await audit.countDocuments(goodEvidence)).toBe(1);
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(4);
       await purgePendingAccount(conn, String(f.user._id), cleanup);
       expect(calls).toEqual(['revoke', 'delete']);
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
@@ -849,6 +862,30 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       f.runtime.dispose();
     }
   }, 120000);
+
+  it('fails closed when the deterministic replay audit ID is occupied by mismatched evidence', async () => {
+    const f = await fixture(['PASSWORD']);
+    const sessions = getSessionModel(conn);
+    const audit = getSecurityAuditEventModel(conn);
+    const sessionId = crypto.randomUUID();
+    const revokedAt = new Date();
+    try {
+      await sessions.create({ sessionId, userId: f.user._id, status: 'REVOKED', generation: 2,
+        epochAtIssue: 1, revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt,
+        idleExpiresAt: new Date(Date.now() + 120_000), absoluteExpiresAt: new Date(Date.now() + 180_000) });
+      await audit.create({ eventId: 'session-replay:' + sessionId, eventType: 'SESSION_REPLAY_DETECTED',
+        targetId: sessionId, actorId: String(new Types.ObjectId()), outcome: 'FAILURE',
+        at: revokedAt, requestId: crypto.randomUUID() });
+      const service = new SessionService(f.local, keyring, conn);
+      await expect(service.reconcileReplayAuditForSession(sessionId, crypto.randomUUID())).rejects.toMatchObject({ statusCode: 503 });
+      expect(await reconcileReplayAuditBatch(conn, service)).toMatchObject({ scanned: 1, confirmed: 0, failed: 1, more: false });
+      expect(await sessions.exists({ sessionId })).toBeTruthy();
+      expect(await audit.countDocuments({ targetId: sessionId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+    } finally {
+      await sessions.deleteMany({ sessionId });
+      f.runtime.dispose();
+    }
+  }, 30000);
 
   async function pendingFixture() {
     const f = await fixture();

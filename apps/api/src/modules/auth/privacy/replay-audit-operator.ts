@@ -2,13 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type { Connection } from 'mongoose';
 import { getSessionModel, getSecurityAuditEventModel } from '../../identity/models/index.js';
 import type { SessionService } from '../session/session.service.js';
+import { replayAuditEvidenceFilter, type ReplayAuditMarker } from '../session/replay-audit-evidence.js';
 import { assertIsolatedOperatorDatabase } from './operator.js';
 
 const BATCH_LIMIT = 100;
 const READ_LIMIT_MS = 5000;
-interface ReplayMarker {
-  sessionId: string;
-  revokedAt?: Date;
+interface ReplayMarker extends ReplayAuditMarker {
   absoluteExpiresAt: Date;
 }
 export interface ReplayAuditBatchReport {
@@ -34,11 +33,18 @@ export async function reconcileReplayAuditBatch(
     { $match: { status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' } },
     { $sort: { absoluteExpiresAt: 1, _id: 1 } },
     { $lookup: { from: audit.collection.name, localField: 'sessionId', foreignField: 'targetId',
-      pipeline: [{ $match: { eventType: 'SESSION_REPLAY_DETECTED' } }, { $limit: 1 }, { $project: { _id: 1 } }],
+      let: { owner: { $toString: '$userId' }, revokedAt: '$revokedAt' },
+      pipeline: [{ $match: { eventType: 'SESSION_REPLAY_DETECTED', outcome: 'FAILURE',
+        $expr: { $and: [
+          { $eq: [{ $type: '$revokedAt' }, 'date'] },
+          { $eq: ['$actorId', '$owner'] },
+          { $eq: ['$at', '$revokedAt'] },
+        ] },
+      } }, { $limit: 1 }, { $project: { _id: 1 } }],
       as: 'existingAudit' } },
     { $match: { 'existingAudit.0': { $exists: false } } },
     { $limit: BATCH_LIMIT + 1 },
-    { $project: { _id: 0, sessionId: 1, revokedAt: 1, absoluteExpiresAt: 1 } },
+    { $project: { _id: 0, sessionId: 1, userId: 1, revokedAt: 1, absoluteExpiresAt: 1 } },
   ]).read('primary').readConcern('majority').option({ maxTimeMS: READ_LIMIT_MS }).exec();
 
   const report: ReplayAuditBatchReport = {
@@ -53,9 +59,10 @@ export async function reconcileReplayAuditBatch(
       // do not retry the operation or infer success from the exception.
     }
     try {
-      const persisted = await audit.findOne({
-        eventType: 'SESSION_REPLAY_DETECTED', targetId: marker.sessionId,
-      }, { _id: 1 }, { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: READ_LIMIT_MS }).exec();
+      const evidence = replayAuditEvidenceFilter(marker);
+      const persisted = evidence && await audit.findOne(evidence, { _id: 1 }, {
+        readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: READ_LIMIT_MS,
+      }).exec();
       if (persisted) {
         report.confirmed++;
         continue;
