@@ -26,6 +26,7 @@ import { OtpInvalidError } from '../src/modules/auth/otp/types.js';
 import { getReauthTicketModel } from '../src/modules/identity/models/index.js';
 import { signAccessToken } from '../src/modules/auth/session/jwt.js';
 import { bootstrapAdmin, purgePendingAccount } from '../src/modules/auth/privacy/operator.js';
+import { reconcileReplayAuditBatch } from '../src/modules/auth/privacy/replay-audit-operator.js';
 import { MockSmsSender } from '../src/modules/auth/phone/mock-sms.sender.js';
 import { computeSubjectDigest } from '../src/modules/auth/otp/crypto.js';
 
@@ -774,7 +775,30 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect(await getSessionModel(conn).exists({ sessionId: markerId })).toBeTruthy();
-      await new SessionService(f.local, keyring, conn).reconcileReplayAuditForSession(markerId, crypto.randomUUID());
+      const service = new SessionService(f.local, keyring, conn);
+      const audit = getSecurityAuditEventModel(conn);
+      const before = await reconcileReplayAuditBatch(conn, {
+        reconcileReplayAuditForSession: async (sessionId, requestId) => {
+          if (sessionId === markerId) throw new Error('Synthetic audit outage');
+          await service.reconcileReplayAuditForSession(sessionId, requestId);
+        },
+      });
+      expect(before.failed).toBeGreaterThanOrEqual(1);
+      expect(before.oldestFailedAgeMs).not.toBeNull();
+      expect(before.shortestFailedTtlMs).not.toBeNull();
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(0);
+      const recovered = await reconcileReplayAuditBatch(conn, {
+        reconcileReplayAuditForSession: async (sessionId, requestId) => {
+          await service.reconcileReplayAuditForSession(sessionId, requestId);
+          if (sessionId === markerId) throw new Error('Synthetic lost audit acknowledgement');
+        },
+      });
+      expect(recovered.confirmed).toBeGreaterThanOrEqual(1);
+      expect(recovered.failed).toBe(0);
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+      const replay = await reconcileReplayAuditBatch(conn, service);
+      expect(replay).toMatchObject({ scanned: 0, confirmed: 0, failed: 0, more: false });
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
       await expect(purgePendingAccount(conn, String(f.user._id))).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect((await getUserModel(conn).findById(f.user._id))?.emailNormalized).toBe(f.proof.email);
@@ -794,6 +818,37 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(calls).toEqual(['revoke', 'delete']);
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
+
+  it('bounds replay audit batches, skips legacy audits and drains the backlog', async () => {
+    const f = await fixture(['PASSWORD']);
+    const sessions = getSessionModel(conn);
+    const audit = getSecurityAuditEventModel(conn);
+    const ids = Array.from({ length: 102 }, () => crypto.randomUUID());
+    try {
+      const now = Date.now();
+      await sessions.insertMany(ids.map((sessionId, i) => ({
+        sessionId, userId: f.user._id, status: 'REVOKED' as const, generation: 2, epochAtIssue: 1,
+        revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: new Date(now),
+        idleExpiresAt: new Date(now + 120_000), absoluteExpiresAt: new Date(now + 180_000 + i * 1000),
+      })));
+      // A historical non-deterministic ID must be recognized without creating another audit.
+      await audit.create({ eventId: crypto.randomUUID(), eventType: 'SESSION_REPLAY_DETECTED',
+        actorId: String(f.user._id), targetId: ids[0], requestId: crypto.randomUUID(),
+        outcome: 'FAILURE', at: new Date(now) });
+      const service = new SessionService(f.local, keyring, conn);
+      const first = await reconcileReplayAuditBatch(conn, service);
+      expect(first).toMatchObject({ scanned: 100, confirmed: 100, failed: 0, more: true });
+      expect(await audit.countDocuments({ targetId: ids[101], eventType: 'SESSION_REPLAY_DETECTED' })).toBe(0);
+      const next = await reconcileReplayAuditBatch(conn, service);
+      expect(next).toMatchObject({ scanned: 1, confirmed: 1, failed: 0, more: false });
+      expect(await audit.countDocuments({ targetId: { $in: ids }, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(102);
+      expect(await reconcileReplayAuditBatch(conn, service)).toMatchObject({ scanned: 0, more: false, failed: 0 });
+    } finally {
+      // Synthetic disposable fixtures only; never remove production audit evidence.
+      await sessions.deleteMany({ sessionId: { $in: ids } });
+      f.runtime.dispose();
+    }
+  }, 120000);
 
   async function pendingFixture() {
     const f = await fixture();
