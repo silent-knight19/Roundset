@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import mongoose, { Types, type Connection } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { InterviewStore } from '../src/modules/interview/store.js';
+import { IntegrityReplicaFixture } from '../src/modules/integrity/replicaFixture.js';
 import { allocateRestrictedPlan, restrictedQuestion } from '../src/modules/ai/rubrics/restricted.js';
 import type { InterviewRecord, IdempotencyRecord } from '../src/modules/interview/storageSchemas.js';
 import { runAuthTransaction } from '../src/modules/auth/transaction.js';
@@ -206,6 +207,40 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-03 D-01 real replica-set storage', () =>
       .rejects.toMatchObject({ statusCode: 409 });
     await expect(runAuthTransaction(conn, tx => service.getFinalizedResponse(String(new Types.ObjectId()), a.interviewId, 'turn', tx)))
       .rejects.toMatchObject({ statusCode: 404 });
+  });
+  it('P6 synthetic integrity decision persists, terminates atomically and is visible across connections', async () => {
+    const a = fixture();
+    const policy = new IntegrityReplicaFixture(conn);
+    const reader = new IntegrityReplicaFixture(other);
+    await policy.initialize(); await reader.initialize();
+    await insert(a);
+    const ready: InterviewRecord = { ...a, status: 'READY', readyExpiresAt: new Date(a.createdAt.getTime() + 180_000),
+      stateVersion: 1, publicSequence: 1 };
+    const startedAt = new Date();
+    const active: InterviewRecord = { ...ready, status: 'ACTIVE', planSnapshot: allocateRestrictedPlan(a.config),
+      startedAt, effectiveDeadlineAt: new Date(startedAt.getTime() + 900_000),
+      hardExpiryAt: new Date(startedAt.getTime() + 900_000), stateVersion: 2, publicSequence: 2,
+      mainQuestions: 1, currentQuestionId: 'q' };
+    await runAuthTransaction(conn, async tx => { await service.replace(a, ready, tx); await service.replace(ready, active, tx); });
+    const owner = String(a.userId);
+    const red = { kind: 'MULTIPLE_FACES' as const, groupId: 'first', continuousMs: 0 };
+    await runAuthTransaction(conn, tx => policy.apply(owner, a.interviewId, 1, red, tx));
+    expect(await runAuthTransaction(other, tx => reader.get(owner, a.interviewId, tx))).toMatchObject({ red: 1, sequence: 1 });
+    await expect(runAuthTransaction(other, tx => reader.get(String(new Types.ObjectId()), a.interviewId, tx))).rejects.toMatchObject({ statusCode: 404 });
+    const terminal = { kind: 'DEVICE_MISSING' as const, groupId: 'device', continuousMs: 75000 };
+    await expect(runAuthTransaction(conn, async tx => {
+      await policy.apply(owner, a.interviewId, 2, terminal, tx); throw Error('synthetic rollback');
+    })).rejects.toMatchObject({ statusCode: 503 });
+    expect((await read(a)).status).toBe('ACTIVE');
+    expect(await runAuthTransaction(other, tx => reader.hasCooldown(owner, tx))).toBe(false);
+    const committed = await runAuthTransaction(conn, tx => policy.apply(owner, a.interviewId, 2, terminal, tx));
+    expect(committed.decision).toBe('TERMINATE');
+    expect(committed.cooldownUntil! - committed.terminatedAt!).toBe(900000);
+    expect(await read(a)).toMatchObject({ status: 'TERMINATED_INTEGRITY', slotActive: false, currentQuestionId: null });
+    expect(await runAuthTransaction(other, tx => reader.hasCooldown(owner, tx))).toBe(true);
+    expect(await runAuthTransaction(other, tx => reader.apply(owner, a.interviewId, 2, terminal, tx))).toEqual(committed);
+    expect(await conn.db!.collection('interviewEvents').countDocuments({ interviewId: a.interviewId, type: 'TERMINATED_INTEGRITY' })).toBe(1);
+    await expect(runAuthTransaction(other, tx => reader.apply(owner, a.interviewId, 2, red, tx))).rejects.toMatchObject({ statusCode: 409 });
   });
   it('rejects invalid state, uninitialized access, and TTL index drift', async () => {
     const a = fixture();
