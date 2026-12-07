@@ -15,6 +15,11 @@ import type { SourceDescriptor } from '../src/modules/ai/contracts.js';
 import { allocateRestrictedPlan, restrictedQuestion, restrictedMainTemplate } from '../src/modules/ai/rubrics/restricted.js';
 import { serializeCanonicalCandidateConfig, serializeCanonicalPromptContext } from '../src/modules/ai/prompts/builders.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
+import { DurableEvaluationStore } from '../src/modules/evaluation/store.js';
+import { GROUPED_EVALUATION_TEMPLATE_V1, groupedRubricContext, type GroupedEvaluationInput } from '../src/modules/evaluation/grouped.js';
+import type { PrivateEvaluationPorts, CompletedEvaluationState } from '../src/modules/evaluation/service.js';
+import type { CompletedEvaluationClaimSnapshot } from '../src/modules/ai/privateAdmission.js';
+import { UnauthorizedError } from '../src/core/errors.js';
 
 const exec = promisify(execFile);
 const ci = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY === 'silent-knight19/Roundset';
@@ -67,7 +72,7 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     finally { if (owns) await docker('rm', '-f', name); }
   }, 30000);
 
-  async function setup(rpm = 10) {
+  async function setup(rpm = 10, interviewAgeMs = 0) {
     const now = new Date();
     const user = await getUserModel(conn).create({ emailNormalized: randomUUID() + '@example.test',
       emailVerifiedAt: now, displayName: 'Synthetic fixture', consentVersion: required.version, consentAt: now });
@@ -82,13 +87,13 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     const row: InterviewRecord = { userId: user._id, interviewId: randomUUID(),
       config: { role: 'backend_engineer', track: 'node_ts', topic: 'api_design', difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: 15 },
       planSnapshot: null, reservationId: randomUUID(), periodKey: '2026-12@Asia/Kolkata',
-      periodEndAt: new Date(now.getTime() + 600000), slotActive: true, status: 'PREFLIGHT', createdAt: now,
-      reservationExpiresAt: new Date(now.getTime() + 300000), readyExpiresAt: null,
+      periodEndAt: new Date(now.getTime() + 600000), slotActive: true, status: 'PREFLIGHT', createdAt: new Date(now.getTime() - interviewAgeMs),
+      reservationExpiresAt: new Date(now.getTime() - interviewAgeMs + 300000), readyExpiresAt: null,
       startedAt: null, effectiveDeadlineAt: null, hardExpiryAt: null, stateVersion: 0, publicSequence: 0,
       generationEpoch: 0, mainQuestions: 0, followUps: 0, finalizedAnswers: 0, attemptsUsedTotal: 0,
       generationNeeded: null, claim: null, currentQuestionId: null };
     const operationId = randomUUID(), nonce = randomUUID();
-    const ready: InterviewRecord = { ...row, status: 'READY', readyExpiresAt: new Date(now.getTime() + 180000),
+    const ready: InterviewRecord = { ...row, status: 'READY', readyExpiresAt: new Date(Math.min(now.getTime() + 180000, row.reservationExpiresAt.getTime())),
       stateVersion: 1, publicSequence: 1, generationEpoch: 1,
       generationNeeded: { operationId, closedTurnId: null, slotVersion: 1, purpose: 'START_BUNDLE' },
       claim: { nonce, leaseUntil: new Date(now.getTime() + 60000), deadlineAt: new Date(now.getTime() + 90000) } };
@@ -239,5 +244,183 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await expect(f.ledger.claimPrivateSend({ ...permit }, fence)).rejects.toThrow();
     expect(fence).not.toHaveBeenCalled();
     await f.ledger.cancelBeforeSend(permit);
+  }, 30000);
+  async function completedFixture(f: Awaited<ReturnType<typeof setup>>, answer = true, completedAt?: number) {
+    if (completedAt === undefined) {
+      await f.runtime.generateAndPublish(f.claims, f.command);
+    } else {
+      // Valid historical completed interview for expiry tests; no provider call.
+      await runAuthTransaction(conn, async tx => {
+        const ready = await store.get(f.claims.sub, f.row.interviewId, tx);
+        const at = new Date(completedAt - 20000), questionId = randomUUID(), turnId = randomUUID();
+        await store.replace(ready, { ...ready, status: 'ACTIVE', planSnapshot: allocateRestrictedPlan(ready.config),
+          startedAt: at, effectiveDeadlineAt: new Date(at.getTime() + 900000), hardExpiryAt: new Date(at.getTime() + 900000),
+          stateVersion: ready.stateVersion + 1, publicSequence: ready.publicSequence + 1, attemptsUsedTotal: 1,
+          mainQuestions: 1, currentQuestionId: questionId, generationNeeded: null, claim: null }, tx);
+        await store.appendQuestion({ userId: ready.userId, interviewId: ready.interviewId, questionId, turnId,
+          operationId: f.command.operationId, proposal: restrictedQuestion(ready.config, 0), provider: 'MOCK',
+          modelId: 'historical-fixture', version: 1, createdAt: at }, tx);
+      });
+    }
+    const row = await f.read();
+    const q = await conn.db!.collection('questions').findOne({ interviewId: row.interviewId, questionId: row.currentQuestionId });
+    if (!q || typeof q.turnId !== 'string' || typeof q.questionId !== 'string') throw Error('fixture question missing');
+    const questionId = q.questionId as string, turnId = q.turnId as string;
+    const completed = completedAt ?? Date.now(), text = 'Use a unique key and replay the stored outcome; reject conflicting payloads.';
+    await runAuthTransaction(conn, async tx => {
+      const active = await store.get(f.claims.sub, row.interviewId, tx);
+      const finalized = { ...active, currentQuestionId: null, finalizedAnswers: answer ? 1 : 0,
+        stateVersion: active.stateVersion + 1, publicSequence: active.publicSequence + 1 };
+      await store.replace(active, finalized, tx);
+      if (answer) await store.appendResponse({ userId: active.userId, interviewId: active.interviewId,
+        turnId, questionId, answerText: text, revision: 1, finalizedAt: new Date(completed), publicSequence: finalized.publicSequence }, tx);
+      const terminal: InterviewRecord = { ...finalized, status: 'COMPLETED', slotActive: false,
+        stateVersion: finalized.stateVersion + 1, publicSequence: finalized.publicSequence + 1 };
+      await store.replace(finalized, terminal, tx);
+      await store.appendEvent({ userId: terminal.userId, interviewId: terminal.interviewId, publicSequence: terminal.publicSequence,
+        type: 'COMPLETED', at: new Date(completed), data: {} }, tx);
+    });
+    const initial = await f.read();
+    const resolver = new DeterministicFakeSourceResolver();
+    const templateDescriptor: SourceDescriptor = { ref: 'eval-template', kind: 'TRUSTED_TEMPLATE', inheritedClasses: [],
+      ancestorRefs: [], scope: { type: 'SERVER_TEMPLATE', templateId: 'eval-template', templateVersion: 'v1' } };
+    resolver.registerServerTemplate({ templateId: 'eval-template', templateVersion: 'v1', content: GROUPED_EVALUATION_TEMPLATE_V1 });
+    const source = (recordId: string, kind: 'CANDIDATE_CONFIGURATION' | 'CANDIDATE_RESPONSE', content: string): SourceDescriptor => {
+      resolver.registerUserInterviewSource({ userId: f.claims.sub, interviewId: row.interviewId, recordId,
+        recordVersion: 'v1', kind, ancestorRefs: [], content });
+      return { ref: recordId, kind, inheritedClasses: ['USER_TRANSCRIPT'], ancestorRefs: [],
+        scope: { type: 'USER_INTERVIEW', userId: f.claims.sub, interviewId: row.interviewId, recordId, recordVersion: 'v1' } };
+    };
+    const state = async (userId: string, id: string, tx: Parameters<PrivateEvaluationPorts['loadCompleted']>[2]): Promise<CompletedEvaluationState> => {
+      const current = await store.get(userId, id, tx);
+      if (current.status !== 'COMPLETED') throw Error('not completed');
+      const event = await conn.db!.collection('interviewEvents').findOne({ userId: current.userId, interviewId: id, type: 'COMPLETED' }, { session: tx });
+      if (!(event?.at instanceof Date)) throw Error('completion event missing');
+      const at = event.at.getTime();
+      const claim: CompletedEvaluationClaimSnapshot | null = current.claim && current.generationNeeded
+        ? { userId, interviewId: id, operationId: current.generationNeeded.operationId, status: 'COMPLETED', purpose: 'EVALUATION',
+          completedAt: at, generationEpoch: current.generationEpoch, claimNonce: current.claim.nonce, stateVersion: current.stateVersion,
+          leaseUntil: current.claim.leaseUntil.getTime(), deadlineAt: current.claim.deadlineAt.getTime(), attemptsUsed: current.attemptsUsedTotal }
+        : null;
+      return { userId, interviewId: id, completedAt: at, stateVersion: current.stateVersion,
+        generationEpoch: current.generationEpoch, attemptsUsedTotal: current.attemptsUsedTotal, claim };
+    };
+    const ports: PrivateEvaluationPorts = {
+      loadCompleted: state,
+      async readCompleted(claims, id, tx) {
+        const now = new Date();
+        const user = await getUserModel(conn).findOne({ _id: claims.sub, accountStatus: 'ACTIVE', sessionEpoch: claims.epoch }).session(tx);
+        const session = await getSessionModel(conn).findOne({ sessionId: claims.sid, userId: claims.sub, status: 'ACTIVE',
+          epochAtIssue: claims.epoch, idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now } }).session(tx);
+        if (!user || !session || claims.exp * 1000 <= Date.now()) throw new UnauthorizedError();
+        return state(claims.sub, id, tx);
+      },
+      async projectCompleted(userId, id, tx) {
+        const current = await store.get(userId, id, tx);
+        return { interviewId: id, status: current.status, version: current.stateVersion, publicSequence: current.publicSequence,
+          serverNow: new Date().toISOString(), startedAt: current.startedAt?.toISOString() ?? null,
+          effectiveDeadlineAt: current.effectiveDeadlineAt?.toISOString() ?? null, currentQuestion: null };
+      },
+      async loadEvaluationSources(current, tx) {
+        const actual = answer ? await store.getFinalizedResponse(current.userId, current.interviewId, turnId, tx) : null;
+        const main = { questionId, rubric: restrictedQuestion(row.config, 0).scoringRubric,
+          mainAnswer: actual ? { turnId, answerText: actual.answerText } : null, followUps: [] };
+        const snapshot: GroupedEvaluationInput = { interviewId: current.interviewId, status: 'COMPLETED', completedAt: current.completedAt,
+          questions: [main] };
+        return { config: row.config, snapshot, templateDescriptor,
+          rubricDescriptors: [{ questionId, descriptor: source('rubric', 'CANDIDATE_CONFIGURATION', groupedRubricContext(main)) }],
+          answerDescriptors: actual ? [{ turnId, descriptor: source('answer', 'CANDIDATE_RESPONSE', actual.answerText) }] : [],
+          resolver };
+      },
+      async loadSourceResolver() { return resolver; },
+      async reserveCompletedAttempt(expected, scope, operationId, deadlineAt, tx) {
+        const current = await store.get(expected.userId, expected.interviewId, tx);
+        if (current.stateVersion !== expected.stateVersion || current.claim || current.attemptsUsedTotal >= 6) throw Error('stale eval');
+        await store.replace(current, { ...current, stateVersion: current.stateVersion + 1, generationEpoch: scope.generationEpoch,
+          attemptsUsedTotal: current.attemptsUsedTotal + 1,
+          generationNeeded: { operationId, closedTurnId: null, slotVersion: current.publicSequence, purpose: 'EVALUATION' },
+          claim: { nonce: scope.claimNonce, leaseUntil: new Date(deadlineAt), deadlineAt: new Date(deadlineAt) } }, tx);
+        const claim = (await state(expected.userId, expected.interviewId, tx)).claim;
+        if (!claim) throw Error('missing eval claim'); return claim;
+      },
+      async fenceCurrentEvaluationClaim(expected, tx) {
+        const current = await store.get(expected.userId, expected.interviewId, tx);
+        if (current.stateVersion !== expected.stateVersion) throw Error('stale eval');
+        await store.replace(current, { ...current, stateVersion: current.stateVersion + 1 }, tx);
+        return { ...expected, stateVersion: expected.stateVersion + 1 };
+      },
+      async closeEvaluation(expected, operationId, scope, reason, tx) {
+        const current = await store.get(expected.userId, expected.interviewId, tx);
+        if (current.stateVersion !== expected.stateVersion ||
+            (current.generationNeeded && current.generationNeeded.operationId !== operationId)) throw Error('stale eval closure');
+        await store.replace(current, { ...current, stateVersion: current.stateVersion + 1,
+          generationEpoch: reason === 'NO_ATTEMPT' ? scope.generationEpoch : current.generationEpoch,
+          generationNeeded: null, claim: null }, tx);
+      },
+    };
+    const evaluationStore = await DurableEvaluationStore.createReplicaFixture(conn);
+    const boundary = f.runtime.evaluationBoundary(evaluationStore, ports);
+    const response = () => new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
+      message: { content: JSON.stringify({ schemaVersion: 'GroupedEvaluation.v1', questions: [{ questionId, criteria: [
+        { criterion: 'correctness', scoreTenths: 50, evidence: [{ turnId, quote: 'unique key' }] },
+        { criterion: 'edge_cases', scoreTenths: 50, evidence: [{ turnId, quote: 'reject conflicting payloads' }] },
+      ] }] }) } }], usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: 200 } }));
+    const ctx = { claims: f.claims, requestId: randomUUID(), key: randomUUID() };
+    return { boundary, evaluationStore, ports, initial, completed, ctx, response,
+      input: { expectedVersion: initial.stateVersion }, questionId, turnId };
+  }
+
+  it('actual EvaluationBoundary uses sixth attempt, durable replay, aggregate-only read and pending concurrency', async () => {
+    const f = await setup();
+    for (let i = 0; i < 4; i++) await runAuthTransaction(conn, async tx => {
+      const claim = await store.loadClaim(f.claims.sub, f.row.interviewId, f.command.operationId, tx);
+      await store.fenceInterviewClaim(claim, tx);
+    });
+    f.command.expectedStateVersion = 5;
+    const e = await completedFixture(f);
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.transport.mockImplementationOnce(async () => { entered(); await gate; return e.response(); });
+    const first = e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    try {
+      await Promise.race([started, first.then(() => { throw Error('evaluation did not dispatch'); })]);
+      expect(await f.read()).toMatchObject({ attemptsUsedTotal: 6, status: 'COMPLETED' });
+      const pending = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+      expect(pending).toMatchObject({ generationStatus: 'PENDING' });
+    } finally { release(); }
+    const result = await first;
+    expect(result).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+    expect(await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input)).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+    expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 6, claim: null, generationNeeded: null });
+    expect(f.transport).toHaveBeenCalledTimes(2); // one main, one evaluation
+    const stranger = await setup();
+    await expect(e.boundary.result(stranger.claims, f.row.interviewId)).rejects.toThrow();
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId: f.c.budget.accountId })).toBe(2);
+  }, 30000);
+
+  it('insufficient evidence commits without another admission or provider dispatch', async () => {
+    const f = await setup(); const e = await completedFixture(f, false);
+    const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    expect(result).toMatchObject({ result: { status: 'INSUFFICIENT_EVIDENCE', overallScore: null } });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it('reconciles expired pending without duplicate inference or a score', async () => {
+    const f = await setup(10, 180000);
+    const at = Date.now() - 91000;
+    const e = await completedFixture(f, true, at);
+    // Seed a historical pending record using the isolated store's test clock.
+    const historical = await DurableEvaluationStore.createReplicaFixture(conn, () => at + 1000);
+    const scope = { userId: f.claims.sub, interviewId: f.row.interviewId, completedAt: at,
+      stateVersion: e.initial.stateVersion, generationEpoch: e.initial.generationEpoch + 1, claimNonce: randomUUID() };
+    await runAuthTransaction(conn, tx => historical.claimInTransaction(scope, e.ctx.key, e.input.expectedVersion, tx));
+    const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    expect(result).toMatchObject({ result: { status: 'UNAVAILABLE', overallScore: null } });
+    expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
+    expect(f.transport).not.toHaveBeenCalled();
   }, 30000);
 });
