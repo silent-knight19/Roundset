@@ -59,7 +59,7 @@ export function VoiceLabPage() {
     eventLog,
   } = controllerState;
 
-  const isRunning = stage !== 'idle' && stage !== 'stopped' && stage !== 'error';
+  const isRunning = stage !== 'idle' && stage !== 'stopped' && stage !== 'completed' && stage !== 'error';
   const canAnswer = stage === 'listening' || stage === 'processing';
 
   const handleStart = () => {

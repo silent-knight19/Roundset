@@ -4,6 +4,7 @@ import * as recognitionModule from '../lib/voice/recognition';
 import * as vadModule from '../lib/voice/vad';
 import * as ttsModule from '../lib/voice/tts';
 import { INITIAL_QUESTION } from '../lib/voice/scriptedInterviewer';
+import { TERMINAL_VOICE_TURN } from '../lib/voice/turnOutcome';
 import type { TurnSource } from '../lib/voice/turnSource';
 
 describe('ConversationController', () => {
@@ -772,5 +773,68 @@ describe('ConversationController', () => {
     expect(onStateChange).not.toHaveBeenCalled();
     expect(source.request).toHaveBeenCalledTimes(1);
     expect(controller.getState().stage).toBe('stopped');
+  });
+
+  it('handles server-confirmed terminal completion without synthesis or error', async () => {
+    const source = { request: vi.fn<TurnSource['request']>().mockResolvedValueOnce('Synthetic first question').mockResolvedValueOnce(TERMINAL_VOICE_TURN) };
+    const controller = new ConversationController({ turnSource: source });
+    await controller.startSession();
+    audioCallbacks.onEnded?.();
+    await controller.submitAnswer('Synthetic answer');
+    expect(controller.getState().stage).toBe('completed');
+    expect(ttsModule.synthesizeKokoro).toHaveBeenCalledTimes(1);
+    expect(mockVADAdapter.cleanup).toHaveBeenCalled();
+    expect(mockRecognitionAdapter.cleanup).toHaveBeenCalled();
+    controller.cleanup();
+  });
+
+  it('does not overwrite an explicitly edited transcript with stale recognition', async () => {
+    const source = { request: vi.fn<TurnSource['request']>().mockResolvedValue('Synthetic question') };
+    const controller = new ConversationController({ turnSource: source });
+    await controller.startSession();
+    audioCallbacks.onEnded?.();
+    const old = mockRecognitionAdapter.callbacks;
+    old?.onTranscript?.({ final: 'Before edit', interim: '', display: 'Before edit' });
+    controller.updateDraft('  Corrected synthetic answer  ');
+    old?.onTranscript?.({ final: 'Stale transcript', interim: '', display: 'Stale transcript' });
+    expect(controller.getState().draft).toBe('  Corrected synthetic answer  ');
+    await controller.submitAnswer(controller.getState().draft);
+    expect(source.request.mock.calls[1]?.[0]).toMatchObject({ kind: 'answer', answer: '  Corrected synthetic answer  ' });
+    controller.cleanup();
+  });
+
+  it('typed fallback releases microphone but does not abort a pending turn request', async () => {
+    const delayed = deferred<unknown>();
+    const source = { request: vi.fn<TurnSource['request']>().mockResolvedValueOnce('Synthetic question').mockReturnValueOnce(delayed.promise) };
+    const controller = new ConversationController({ turnSource: source });
+    await controller.startSession();
+    audioCallbacks.onEnded?.();
+    const pending = controller.submitAnswer('Synthetic answer');
+    await Promise.resolve();
+    const signal = source.request.mock.calls[1]![1];
+    controller.useTypedFallback();
+    expect(signal.aborted).toBe(false);
+    expect(controller.getState().inputMode).toBe('typed_only');
+    delayed.resolve('Synthetic next question');
+    await pending;
+    expect(controller.getState().stage).toBe('listening');
+    expect(ttsModule.synthesizeKokoro).toHaveBeenCalledTimes(1);
+    expect(mockVADAdapter.cleanup).toHaveBeenCalled();
+    controller.cleanup();
+  });
+
+  it('suppresses synthesis that completes after an authorization or deadline fence changes', async () => {
+    let allowed = true;
+    const delayed = deferred<ttsModule.TTSOutput>();
+    vi.spyOn(ttsModule, 'synthesizeKokoro').mockReturnValueOnce(delayed.promise);
+    const source = { request: vi.fn<TurnSource['request']>().mockResolvedValue('Synthetic question') };
+    const controller = new ConversationController({ turnSource: source, canContinue: () => allowed });
+    const start = controller.startSession();
+    await vi.waitFor(() => expect(controller.getState().stage).toBe('generating'));
+    allowed = false;
+    delayed.resolve({ blob: new Blob(['stale']), device: 'wasm', modelLoadMs: 1 });
+    await start;
+    expect(ttsModule.playAudioBlob).not.toHaveBeenCalled();
+    controller.cleanup();
   });
 });
