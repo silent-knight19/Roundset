@@ -100,17 +100,21 @@ describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (
     await getSessionModel(conn).create({
       userId: user._id,
       sessionId: sid,
-      refreshTokenHash: randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, ''),
-      status: 'ACTIVE',
-      epochAtIssue: 1,
+      epochAtIssue: user.sessionEpoch,
+      lastUsedAt: now,
       idleExpiresAt: new Date(now.getTime() + 3_600_000),
       absoluteExpiresAt: new Date(now.getTime() + 86_400_000),
+      currentRefreshDigest: randomUUID(),
     });
     const claims: AccessTokenPayload = {
       sub: String(user._id),
       sid,
-      epoch: 1,
+      epoch: user.sessionEpoch,
       exp: Math.floor(now.getTime() / 1000) + 3600,
+      iat: 0,
+      jti: randomUUID(),
+      iss: 'test',
+      aud: 'test',
     };
     return claims;
   }
