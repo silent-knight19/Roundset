@@ -3,7 +3,7 @@ import {
   isSpeechRecognitionSupported,
   type RecognitionTranscript,
 } from './recognition';
-import { VADAdapter } from './vad';
+import { VADAdapter, type VADAdapterOptions } from './vad';
 import {
   synthesizeKokoro,
   playAudioBlob,
@@ -11,7 +11,7 @@ import {
   getActiveKokoroDevice,
   type ActiveAudio,
 } from './tts';
-import { createScriptedTurnSource, type TurnSource, type TurnRequest } from './turnSource';
+import type { TurnSource, TurnRequest } from './turnSource';
 
 import { TERMINAL_VOICE_TURN } from './turnOutcome';
 
@@ -92,6 +92,7 @@ export class ConversationController {
   private readonly turnSource: TurnSource;
   private readonly autoSubmitOnPause: boolean;
   private readonly canContinue: () => boolean;
+  private readonly vadOptions?: VADAdapterOptions;
   private draftEdited = false;
   private audioEnabled = true;
   private currentAudio: ActiveAudio | null = null;
@@ -99,17 +100,18 @@ export class ConversationController {
 
   private onStateChange?: (state: VoiceControllerState) => void;
 
-  constructor(options?: {
+  constructor(options: {
     onStateChange?: (state: VoiceControllerState) => void;
-    turnSource?: TurnSource;
+    turnSource: TurnSource;
+    vadOptions?: VADAdapterOptions;
     autoSubmitOnPause?: boolean;
     canContinue?: () => boolean;
   }) {
-    this.onStateChange = options?.onStateChange;
-    // Compatibility for existing laboratory callers; no implicit production source.
-    this.turnSource = options?.turnSource ?? createScriptedTurnSource();
-    this.autoSubmitOnPause = options?.autoSubmitOnPause ?? !options?.turnSource;
-    this.canContinue = options?.canContinue ?? (() => true);
+    this.onStateChange = options.onStateChange;
+    this.turnSource = options.turnSource;
+    this.autoSubmitOnPause = options.autoSubmitOnPause ?? false;
+    this.canContinue = options.canContinue ?? (() => true);
+    this.vadOptions = options.vadOptions;
   }
 
   private isCurrent(session: number): boolean {
@@ -259,7 +261,7 @@ export class ConversationController {
       try {
         const recOk = this.prepareRecognition();
         if (recOk) {
-          const vadOk = await vad.initialize();
+          const vadOk = await vad.initialize(this.vadOptions);
           if (!this.isCurrent(currentSession)) {
             // Obsolete or stopped session: do not touch resources owned by subsequent sessions
             return;

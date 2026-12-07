@@ -3,6 +3,7 @@ import { InterviewResourceIdSchema, INTERVIEW_MVP_POLICY as P } from '@roundset/
 import type { InterviewClaimSnapshot, PrivateAdmissionTransactionPorts } from '../ai/privateAdmission.js';
 import { HttpError, ServiceUnavailableError } from '../../core/errors.js';
 import { resolvePersistedGenerationSources } from './fixtureGeneration.js';
+import { RestrictedLocalInterviewCapability } from './localCapability.js';
 import { InterviewRecordSchema, QuestionRecordSchema, ResponseRecordSchema, InterviewEventSchema,
   IdempotencyRecordSchema, type InterviewRecord, type QuestionRecord, type ResponseRecord,
   type InterviewEvent, type IdempotencyRecord } from './storageSchemas.js';
@@ -45,7 +46,13 @@ function withoutMongoId<T extends { _id: Types.ObjectId }>(row: T) {
  */
 export class InterviewStore {
   private ready = false;
-  constructor(private readonly connection: Connection) {}
+  constructor(private readonly connection: Connection, private readonly local?: RestrictedLocalInterviewCapability) {}
+  private assertMode() {
+    if (this.local) {
+      if (!(this.local instanceof RestrictedLocalInterviewCapability) || this.local.connection !== this.connection) unavailable();
+      this.local.assert();
+    } else if (process.env.NODE_ENV !== 'test') unavailable();
+  }
   private db() {
     if (this.connection.readyState !== 1 || !this.connection.db) unavailable();
     return this.connection.db;
@@ -54,8 +61,7 @@ export class InterviewStore {
     return this.db().collection<T>(name);
   }
   async initialize(): Promise<void> {
-    // Test-only until the separate accepted integration task activates it.
-    if (process.env.NODE_ENV !== 'test') unavailable();
+    this.assertMode();
     this.ready = false;
     const db = this.db();
     const existing = await db.listCollections({}, { nameOnly: true }).toArray();
@@ -80,7 +86,8 @@ export class InterviewStore {
     this.ready = true;
   }
   private transaction(tx: ClientSession): void {
-    if (!this.ready || process.env.NODE_ENV !== 'test' || !tx.inTransaction()) unavailable();
+    this.assertMode();
+    if (!this.ready || !tx.inTransaction()) unavailable();
   }
   async insert(row: InterviewRecord, tx: ClientSession): Promise<void> {
     this.transaction(tx);
@@ -149,6 +156,18 @@ export class InterviewStore {
       deadlineAt: claim.deadlineAt.getTime(), purpose: intent.purpose, attemptsUsed: row.attemptsUsedTotal };
   };
 
+  async assertCurrentClaim(expected: InterviewClaimSnapshot, tx: ClientSession): Promise<InterviewRecord> {
+    const actual = await this.loadClaim(expected.userId, expected.interviewId, expected.operationId, tx);
+    const keys: (keyof InterviewClaimSnapshot)[] = ['userId', 'interviewId', 'operationId', 'status',
+      'generationEpoch', 'claimNonce', 'stateVersion', 'leaseUntil', 'deadlineAt', 'purpose', 'attemptsUsed'];
+    if (keys.some(key => actual[key] !== expected[key])) conflict();
+    return this.get(expected.userId, expected.interviewId, tx);
+  }
+  async fenceCurrentClaim(expected: InterviewClaimSnapshot, tx: ClientSession): Promise<InterviewClaimSnapshot> {
+    const row = await this.assertCurrentClaim(expected, tx);
+    await this.replace(row, { ...row, stateVersion: row.stateVersion + 1 }, tx);
+    return { ...expected, stateVersion: expected.stateVersion + 1 };
+  }
   readonly fenceInterviewClaim: PrivateAdmissionTransactionPorts['fenceInterviewClaim'] = async (expected, tx) => {
     const actual = await this.loadClaim(expected.userId, expected.interviewId, expected.operationId, tx);
     const keys: (keyof InterviewClaimSnapshot)[] = ['userId', 'interviewId', 'operationId', 'status',
@@ -234,7 +253,7 @@ export class InterviewStore {
   async appendQuestion(row: QuestionRecord, tx: ClientSession): Promise<void> {
     this.transaction(tx);
     const q = QuestionRecordSchema.parse(row);
-    if (q.provider !== 'MOCK') unavailable();
+    if (this.local || q.provider !== 'MOCK') unavailable();
     const interview = await this.get(String(q.userId), q.interviewId, tx);
     if (interview.currentQuestionId !== q.questionId || interview.status !== 'ACTIVE') conflict();
     await this.collection<QuestionRecord>('questions').insertOne(q, { session: tx });

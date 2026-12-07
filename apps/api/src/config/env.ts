@@ -124,6 +124,8 @@ export const EnvSchema = z
     AUTH_DEV_GOOGLE_ENABLED: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .default(false).transform(value => value === true || value === 'true' || value === '1'),
     FIREBASE_PROJECT_ID: z.string().optional(),
+    ROUNDSET_LOCAL_INTERVIEW_ENABLED: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+      .transform(value => value === true || value === 'true' || value === '1').optional(),
 
     // Cryptographic keys
     JWT_ISSUER: z.string().min(1).default('roundset-auth'),
@@ -146,7 +148,11 @@ export const EnvSchema = z
     if (data.AUTH_DEV_MOCK_EMAIL && !isIsolatedMockAuthConfig(data)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['AUTH_DEV_MOCK_EMAIL'], message: 'Mock auth requires loopback roundset_test replica set, loopback web origin, and distinct explicit 32-byte hex keys' });
     }
-    if (data.AUTH_DEV_GOOGLE_ENABLED && (!isIsolatedMockAuthConfig(data) ||
+    if (data.ROUNDSET_LOCAL_INTERVIEW_ENABLED && !isRestrictedLocalInterviewConfig(data)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ROUNDSET_LOCAL_INTERVIEW_ENABLED'],
+        message: 'Local interview requires development Google-only invite mode, a separate loopback replica database and explicit keys' });
+    }
+    if (data.AUTH_DEV_GOOGLE_ENABLED && ((!isIsolatedMockAuthConfig(data) && !isRestrictedLocalInterviewConfig(data)) ||
         !data.FIREBASE_PROJECT_ID || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(data.FIREBASE_PROJECT_ID) ||
         data.FIREBASE_PROJECT_ID.startsWith('placeholder-'))) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['AUTH_DEV_GOOGLE_ENABLED'],
@@ -341,6 +347,26 @@ export function isIsolatedMockAuthConfig(config: AppConfig): boolean {
     config.INGRESS_MODE === 'LOCAL' && !config.MOCK_DATABASE && config.TRUST_PROXY_HOPS === 0 &&
     /^mongodb:\/\/127\.0\.0\.1:\d{1,5}\/roundset_test\?replicaSet=rs0$/.test(config.MONGODB_URI ?? '') &&
     /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(config.WEB_ORIGIN) &&
+    keys.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/i.test(key)) &&
+    new Set(keys.map(key => key?.toLowerCase())).size === keys.length &&
+    !config.REFRESH_RETIRED_KEYS_JSON?.length && !config.CSRF_RETIRED_KEYS_JSON?.length &&
+    !config.JWT_RETIRED_KEYS_JSON?.length;
+}
+
+
+/** Owner-local Google-only configuration. No provider egress authorization. */
+export function isRestrictedLocalInterviewConfig(config: AppConfig): boolean {
+  const keys = [config.AUTH_CHALLENGE_HMAC_KEY, config.REFRESH_HMAC_KEY,
+    config.REFRESH_DIGEST_KEY, config.CSRF_HMAC_KEY];
+  return config.ROUNDSET_LOCAL_INTERVIEW_ENABLED === true && config.NODE_ENV === 'development' &&
+    config.AUTH_DEV_GOOGLE_ENABLED && !config.AUTH_DEV_MOCK_EMAIL && !config.MOCK_DATABASE &&
+    config.INGRESS_MODE === 'LOCAL' && config.TRUST_PROXY_HOPS === 0 &&
+    config.REGISTRATION_MODE === 'INVITE_ONLY' &&
+    /^mongodb:\/\/127\.0\.0\.1:\d{1,5}\/roundset_local\?replicaSet=rs0$/.test(config.MONGODB_URI ?? '') &&
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(config.WEB_ORIGIN) &&
+    typeof config.FIREBASE_PROJECT_ID === 'string' && /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(config.FIREBASE_PROJECT_ID) &&
+    !config.FIREBASE_PROJECT_ID.startsWith('placeholder-') &&
+    !!config.JWT_PRIVATE_KEY_PEM && !!config.JWT_PUBLIC_KEY_PEM &&
     keys.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/i.test(key)) &&
     new Set(keys.map(key => key?.toLowerCase())).size === keys.length &&
     !config.REFRESH_RETIRED_KEYS_JSON?.length && !config.CSRF_RETIRED_KEYS_JSON?.length &&

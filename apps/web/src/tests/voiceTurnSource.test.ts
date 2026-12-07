@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createScriptedTurnSource } from '../lib/voice/turnSource';
+import { createScriptedTurnSource } from '../lib/voice/scriptedTurnSource';
 import { INITIAL_QUESTION } from '../lib/voice/scriptedInterviewer';
 
 describe('development-only scripted turn source', () => {

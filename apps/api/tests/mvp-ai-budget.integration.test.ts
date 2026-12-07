@@ -224,7 +224,7 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     let calls = 0;
     const transport = vi.fn(async ({ body }: { body: string }) => {
       expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'SEND_CLAIMED' })).toBe(1);
-      expect(JSON.parse(body).model).toBe(GROQ_MODEL_ID);
+      expect(JSON.parse(body)).toMatchObject({ model: GROQ_MODEL_ID, reasoning_effort: 'none', reasoning_format: 'hidden' });
       const proposals = [restrictedQuestion(questionConfig, 0), restrictedFollowUp(questionConfig, 0, 'synthetic-q1'),
         restrictedQuestion(questionConfig, 1), { schemaVersion: 'GroupedEvaluation.v1', questions: [
           { questionId: 'synthetic-q1', criteria: [
@@ -243,7 +243,8 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     const gateway = SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now);
     const results = await gateway.run();
     expect(results.map(v => v.outcome)).toEqual(['SUCCESS', 'SUCCESS', 'SUCCESS', 'SUCCESS']);
-    expect(results[3]).toMatchObject({ score: 5, qualityMatch: true });
+    expect(results[3]).toMatchObject({ score: 5, qualityMatch: true, dispatchStarted: true, httpStatus: 200,
+      inputTokens: 50, outputTokens: 50, tokens: 100, outputValidated: true });
     expect(transport).toHaveBeenCalledTimes(4);
     expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(4);
   }, 20000);
@@ -254,9 +255,13 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
       maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
       endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
-    const transport = vi.fn(async () => new Response('private fixture error', { status: 429 }));
+    const transport = vi.fn(async () => new Response('private fixture error', { status: 429,
+      headers: { 'retry-after': '2', 'x-ratelimit-limit-requests': '1000', 'x-ratelimit-remaining-tokens': '0', 'x-ratelimit-limit-tokens': 'not-a-number' } }));
     const gateway = SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now);
-    expect((await gateway.run()).map(v => v.outcome)).toEqual(['AI_RATE_LIMITED']);
+    const failed = await gateway.run();
+    expect(failed.map(v => v.outcome)).toEqual(['AI_RATE_LIMITED']);
+    expect(failed[0]).toMatchObject({ dispatchStarted: true, httpStatus: 429, tokens: null, outputValidated: null,
+      limits: { retryAfterSeconds: 2, dailyRequests: 1000, remainingTokensPerMinute: 0, tokensPerMinute: null } });
     expect(transport).toHaveBeenCalledTimes(1);
     expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'UNKNOWN' })).toBe(1);
   }, 20000);
@@ -273,8 +278,9 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
       const result = await claim(p); abort.abort(); return result;
     });
     try {
-      expect((await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run(abort.signal)).map(v => v.outcome))
-        .toEqual(['AI_ABORTED']);
+      const cancelled = await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run(abort.signal);
+      expect(cancelled.map(v => v.outcome)).toEqual(['AI_ABORTED']);
+      expect(cancelled[0]).toMatchObject({ dispatchStarted: false, httpStatus: null, tokens: null, latencyMs: null });
       expect(transport).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
   }, 20000);
