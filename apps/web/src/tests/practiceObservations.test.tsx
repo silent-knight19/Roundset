@@ -116,6 +116,41 @@ describe('local practice readiness observations', () => {
       if (originalExit) Object.defineProperty(document, 'exitFullscreen', originalExit); else Reflect.deleteProperty(document, 'exitFullscreen');
     }
   });
+  it('observes only workspace paste without reading clipboard data or preventing paste', () => {
+    const read = vi.fn(() => { throw new Error('clipboard access is forbidden'); });
+    render(<><textarea aria-label="Outside workspace" /><div data-interview-workspace><textarea aria-label="Answer" /><PracticeObservations isCurrent={current} observePaste /></div></>);
+    expect(screen.getByText('Not observed')).toBeTruthy();
+    fireEvent.paste(screen.getByRole('textbox', { name: 'Outside workspace' }));
+    expect(screen.getByText('Not observed')).toBeTruthy();
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { get: read });
+    fireEvent(screen.getByRole('textbox', { name: 'Answer' }), event);
+    expect(screen.getByText('Observed locally; not a penalty')).toBeTruthy();
+    expect(read).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+  });
+  it('keeps paste observation off outside active scope and resets on reactivation', () => {
+    const workspace = (enabled: boolean) => <div data-interview-workspace><textarea aria-label="Answer" /><PracticeObservations isCurrent={current} observePaste={enabled} /></div>;
+    const { rerender } = render(workspace(false));
+    fireEvent.paste(screen.getByRole('textbox', { name: 'Answer' }));
+    expect(screen.queryByText('Workspace paste')).toBeNull();
+    rerender(workspace(true));
+    expect(screen.getByText('Not observed')).toBeTruthy();
+    fireEvent.paste(screen.getByRole('textbox', { name: 'Answer' }));
+    expect(screen.getByText('Observed locally; not a penalty')).toBeTruthy();
+    rerender(workspace(false));
+    expect(screen.queryByText('Workspace paste')).toBeNull();
+    rerender(workspace(true));
+    expect(screen.getByText('Not observed')).toBeTruthy();
+  });
+  it('does not accept paste after authentication becomes stale', () => {
+    let valid = true;
+    render(<div data-interview-workspace><textarea aria-label="Answer" /><PracticeObservations isCurrent={() => valid} observePaste /></div>);
+    expect(screen.getByText('Not observed')).toBeTruthy();
+    valid = false;
+    fireEvent.paste(screen.getByRole('textbox', { name: 'Answer' }));
+    expect(screen.queryByText('Observed locally; not a penalty')).toBeNull();
+  });
   it('releases tracks when the authenticated boundary becomes stale', async () => {
     const mic = device('audio');
     let valid = true;

@@ -18,7 +18,7 @@ const labels: Record<TrackState, string> = {
 function stopStream(stream: MediaStream) { for (const track of stream.getTracks()) track.stop(); }
 
 /** D-09: local readiness observations only. Never a cheating verdict or a server mutation. */
-export function PracticeObservations({ isCurrent, microphoneReserved = false, onMicrophoneBusyChange }: { isCurrent: () => boolean; microphoneReserved?: boolean; onMicrophoneBusyChange?: (busy: boolean) => void }) {
+export function PracticeObservations({ isCurrent, microphoneReserved = false, onMicrophoneBusyChange, observePaste = false }: { isCurrent: () => boolean; microphoneReserved?: boolean; onMicrophoneBusyChange?: (busy: boolean) => void; observePaste?: boolean }) {
   const root = useRef<HTMLElement>(null);
   const lifecycle = useRef(0);
   const owned = useRef<Partial<Record<Device, OwnedTrack>>>({});
@@ -35,6 +35,7 @@ export function PracticeObservations({ isCurrent, microphoneReserved = false, on
   const [notice, setNotice] = useState('');
   const [fullscreenBusy, setFullscreenBusy] = useState(false);
   const [scopeValid, setScopeValid] = useState(true);
+  const [pasteObserved, setPasteObserved] = useState(false);
 
   function release(device: Device) {
     delete requests.current[device];
@@ -127,6 +128,26 @@ export function PracticeObservations({ isCurrent, microphoneReserved = false, on
       releaseAll();
     };
   }, [isCurrent]);
+
+  // Observe only the occurrence of a paste inside the active interview workspace.
+  // Never read clipboardData, suppress the paste, transmit, or infer misconduct.
+  useEffect(() => {
+    setPasteObserved(false);
+    const workspace = root.current?.closest('[data-interview-workspace]');
+    if (!observePaste || !scopeValid || !workspace || !isCurrent()) return;
+    let active = true;
+    const paste = () => {
+      if (active && isCurrent()) setPasteObserved(true);
+    };
+    const pagehide = () => { active = false; };
+    workspace.addEventListener('paste', paste, true);
+    window.addEventListener('pagehide', pagehide);
+    return () => {
+      active = false;
+      workspace.removeEventListener('paste', paste, true);
+      window.removeEventListener('pagehide', pagehide);
+    };
+  }, [observePaste, scopeValid, isCurrent]);
 
   useEffect(() => {
     if (microphoneReserved) {
@@ -235,6 +256,7 @@ export function PracticeObservations({ isCurrent, microphoneReserved = false, on
     <dl className="space-y-2 text-sm">
       <div className="flex justify-between gap-2"><dt>Tab visibility</dt><dd>{visible ? 'Visible' : 'Hidden'}</dd></div>
       <div className="flex justify-between gap-2"><dt>Fullscreen</dt><dd>{fullscreen ? 'Entered' : 'Not entered'}</dd></div>
+      {observePaste && usable && <div className="flex justify-between gap-2"><dt>Workspace paste</dt><dd>{pasteObserved ? 'Observed locally; not a penalty' : 'Not observed'}</dd></div>}
       {(['microphone', 'camera'] as const).map(device => <div key={device} className="rounded-lg border border-slate-200 p-3">
         <dt className="font-medium capitalize">{device}</dt>
         <dd className="mt-1 space-y-2"><span role="status" className="block text-xs">{device === 'microphone' && microphoneReserved ? 'Owned by voice workspace' : labels[devices[device].track]} · Permission: {devices[device].permission}</span>
