@@ -46,6 +46,26 @@ describe('protected candidate voice route boundary', () => {
     expect(fetcher.mock.calls.every(call => call[1]?.method === 'GET')).toBe(true);
     expect(runtime.warmup).not.toHaveBeenCalled();
   });
+  it('keeps the new voice owner when an earlier cancelled runtime load rejects', async () => {
+    const { client, runtime } = fixture();
+    let rejectOld!: (error: Error) => void;
+    const load = vi.fn<() => Promise<VoiceRuntime>>()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }))
+      .mockResolvedValueOnce(runtime);
+    render(<MemoryRouter><InterviewSession client={client} id="fixture" processingApproved loadVoiceRuntime={load} /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open voice workspace' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel voice setup' }));
+    const open = await screen.findByRole('button', { name: 'Open voice workspace' });
+    await waitFor(() => expect(open.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(open);
+    await screen.findByRole('button', { name: 'Enable voice' });
+    await act(async () => rejectOld(new Error('stale runtime import')));
+    expect(screen.queryByLabelText('Your answer')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check microphone' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'End interview' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Refresh server state' }).hasAttribute('disabled')).toBe(true);
+  });
+
   it('never activates voice for a TEXT configuration', async () => {
     const { client, runtime, fetcher } = fixture();
     fetcher.mockImplementation(async url => response(String(url).includes('?') ? { items: [{ ...item, config: { ...item.config, mode: 'TEXT' } }], nextCursor: null } : active));

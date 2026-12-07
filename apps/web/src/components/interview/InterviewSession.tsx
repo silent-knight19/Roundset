@@ -74,6 +74,8 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     setObservedAt(sample); setNow(sample); setSnapshot(incoming);
     if (isTerminalInterviewStatus(incoming.status)) {
       clearUncertainty(); setClosedTurn(null); setDurableRetry(null); setGenerationStatus(null);
+      voiceLoad.current?.abort(); voiceLoad.current = null;
+      voiceOwnsTurn.current = false; setVoiceRuntime(null); setVoiceLoading(false);
     }
   }
 
@@ -336,8 +338,11 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
       }
       setVoiceRuntime(runtime);
     } catch {
-      if (!controller.signal.aborted && client.isCurrent()) setError('Local voice runtime unavailable. Continue with typed answers.');
-      voiceOwnsTurn.current = false;
+      // A rejected, cancelled load must not release a subsequent voice workspace.
+      if (voiceLoad.current === controller && !controller.signal.aborted && client.isCurrent()) {
+        setError('Local voice runtime unavailable. Continue with typed answers.');
+        voiceOwnsTurn.current = false;
+      }
     } finally {
       if (voiceLoad.current === controller) { voiceLoad.current = null; if (!controller.signal.aborted) setVoiceLoading(false); }
     }

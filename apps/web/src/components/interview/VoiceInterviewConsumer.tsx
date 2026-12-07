@@ -96,11 +96,19 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
       (isTerminalInterviewStatus(authoritative.current.status) || currentTime() !== 0);
     try {
       const abort = new AbortController(); warmupAbort.current = abort;
-      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let cancelled!: () => void;
+      const cancellation = new Promise<never>((_, reject) => {
+        cancelled = () => reject(new Error('Voice initialization cancelled'));
+        abort.signal.addEventListener('abort', cancelled, { once: true });
+      });
+      const timeout = setTimeout(() => abort.abort(), 90_000);
       try {
-        await Promise.race([live.current.runtime.warmup({ signal: abort.signal, onProgress: message => { if (valid() && !abort.signal.aborted) setProgress(message); } }),
-          new Promise<never>((_, reject) => { timeout = setTimeout(() => { abort.abort(); reject(new Error('Voice initialization timed out')); }, 90_000); })]);
-      } finally { clearTimeout(timeout); if (warmupAbort.current === abort) warmupAbort.current = null; }
+        await Promise.race([live.current.runtime.warmup({ signal: abort.signal, onProgress: message => { if (valid() && !abort.signal.aborted) setProgress(message); } }), cancellation]);
+      } finally {
+        clearTimeout(timeout);
+        abort.signal.removeEventListener('abort', cancelled);
+        if (warmupAbort.current === abort) warmupAbort.current = null;
+      }
       if (!valid()) {
         if (lifecycle.current === generation) halt('Voice setup is no longer authorized or the deadline has passed.');
         return;
