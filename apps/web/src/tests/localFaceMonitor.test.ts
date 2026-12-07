@@ -56,6 +56,19 @@ describe('local MediaPipe adapter, injected synthetic runtime', () => {
     monitor.close();
   });
 
+  it('does not convert exclusively low-confidence or tiny detections into confirmed absence', async () => {
+    const f = setup();
+    const monitor = await LocalFaceMonitor.create(f.runtime);
+    f.detectForVideo
+      .mockReturnValueOnce({ detections: [{ categories: [{ score: 0.4 }] }] })
+      .mockReturnValueOnce({ detections: [{ categories: [{ score: 0.95 }], boundingBox: { originX: 10, originY: 10, width: 10, height: 10 } }] })
+      .mockReturnValueOnce({ detections: [] });
+    expect(monitor.sample(f.video, 1)).toBe('UNAVAILABLE');
+    f.frame.currentTime = 2; expect(monitor.sample(f.video, 2)).toBe('UNAVAILABLE');
+    f.frame.currentTime = 3; expect(monitor.sample(f.video, 3)).toBe('NO_FACE');
+    monitor.close();
+  });
+
   it('aborts and closes detector if cancelled during async initialization', async () => {
     const f = setup();
     const ac = new AbortController();

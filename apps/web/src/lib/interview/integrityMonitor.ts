@@ -29,6 +29,18 @@ function toDeviceState(track: MediaStreamTrack | undefined, denied: boolean, una
   return 'LIVE';
 }
 
+/** RMS measures unattributed acoustic energy, not speaker identity. Until a
+ * validated source discriminator exists it must never assert PERSISTENT. */
+export function classifyUnattributedAudio(samples: Uint8Array): 'NONE' | 'TRANSIENT' {
+  if (samples.length === 0) return 'NONE';
+  let sum = 0;
+  for (const sample of samples) {
+    const v = (sample - 128) / 128;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / samples.length) > 0.08 ? 'TRANSIENT' : 'NONE';
+}
+
 export interface IntegrityMonitorOptions {
   client: InterviewClient;
   interviewId: string;
@@ -70,7 +82,6 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
   const videoEl = useRef<HTMLVideoElement | null>(null);
   const audioCtx = useRef<AudioContext | null>(null);
   const analyser = useRef<AnalyserNode | null>(null);
-  const noiseStreak = useRef(0);
   const pastePending = useRef(false);
   const inFlight = useRef(false);
   const lastSampleAt = useRef<number>(0);
@@ -110,7 +121,6 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
         void audioCtx.current.close().catch(() => { /* ignore */ });
         audioCtx.current = null;
       }
-      noiseStreak.current = 0;
     }
   }, []);
 
@@ -251,7 +261,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
             faceMonitor.current = monitor;
           }
         } catch {
-          if (lifecycle.current === gen) setFaceState('UNAVAILABLE');
+          if (lifecycle.current === gen && owned.current.camera?.track === track) setFaceState('UNAVAILABLE');
         }
       } else if (typeof AudioContext !== 'undefined') {
         try {
@@ -313,19 +323,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
       if (analyser.current && !microphoneReserved) {
         const buf = new Uint8Array(analyser.current.fftSize);
         analyser.current.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i]! - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        if (rms > 0.08) {
-          noiseStreak.current += 1;
-          backgroundNoise = noiseStreak.current >= 2 ? 'PERSISTENT' : 'TRANSIENT';
-        } else {
-          noiseStreak.current = 0;
-          backgroundNoise = 'NONE';
-        }
+        backgroundNoise = classifyUnattributedAudio(buf);
       }
 
       const nowMs = Date.now();

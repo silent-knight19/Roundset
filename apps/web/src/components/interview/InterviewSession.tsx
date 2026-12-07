@@ -66,7 +66,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     workspaceRef,
     initialProjection: integrity,
     onUpdate: (nextIntegrity, nextInterview) => {
-      setIntegrity(nextIntegrity);
+      updateIntegrity(nextIntegrity);
       if (nextInterview) {
         try { publish(nextInterview); } catch { /* ignore stale */ }
       }
@@ -82,6 +82,12 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
       setVoiceLoading(false);
     }
   }, [recoveryRequired, voiceRuntime, voiceLoading]);
+
+  function updateIntegrity(incoming: IntegrityStatusProjection) {
+    // GET refresh and POST acknowledgements may arrive out of order.
+    setIntegrity(previous => previous && ((previous.epoch !== null && incoming.epoch !== previous.epoch) ||
+      incoming.version < previous.version) ? previous : incoming);
+  }
 
   function markUncertain(kind: Action) {
     if (kind !== 'read' && (kind !== 'reconcile' || uncertainAction.current === null)) uncertainAction.current = kind;
@@ -159,7 +165,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     if (!integrityEnabled || typeof client.getIntegrity !== 'function') return;
     try {
       const res = await client.getIntegrity(id, signal);
-      if (!signal.aborted && client.isCurrent()) setIntegrity(res.integrity);
+      if (!signal.aborted && client.isCurrent()) updateIntegrity(res.integrity);
     } catch { /* Non-fatal if integrity endpoint unavailable in mock */ }
   }
 

@@ -43,3 +43,8 @@
 
 - GitHub Actions PR run 47841934245 failed 1 test (982 passed, 76 skipped): the P6 replica test seeded consent fields without a matching immutable CONSENT_ACCEPTED audit receipt. Added an actual matching receipt and a negative missing-receipt assertion; the authorization fence is unchanged.
 - Sequential integrity projection reads on the same MongoDB transaction session, READY preflight re-check in the UI, single readiness monitor in enforced mode, pending-device request cancellation and observation status reconciliation after a failed response. Question publication checks persistent recovery state. Added a READY reload regression. These are targeted corrective changes, not independent acceptance. Exact new-head CI required; physical-device and provider-activation gates remain.
+
+## PR #74 false-positive and failure-path corrective pass
+
+- A frame containing only rejected detections is UNKNOWN/UNAVAILABLE rather than confirmed NO_FACE. The pure energy classifier reports only NONE or TRANSIENT; no PERSISTENT warning can be inferred from unattributed RMS (candidate speech, AI echo, and environmental sound cannot be distinguished). The server policy and synthetic normalizer tests remain unchanged; actual distinct-speaker/background-noise qualification is a release gate.
+- Preserve newer server projection versions against delayed refresh responses; add regression tests for low-quality detections, lost observation acknowledgement/sequence reconciliation, and late microphone grants after voice ownership changes. Correct readiness regression's selector to the real legacy panel label. No native media evidence or independent acceptance claimed.

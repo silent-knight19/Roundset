@@ -152,7 +152,7 @@ describe('Phase 6 frontend integrity integration', () => {
     expect(screen.getByRole('button', { name: 'Enable camera' })).toBeTruthy();
     fireEvent.click(button);
     expect(start).not.toHaveBeenCalled();
-    expect(screen.queryByLabelText('Local readiness checks')).toBeNull();
+    expect(screen.queryByLabelText('Practice readiness observations')).toBeNull();
   });
 
   it('displays integrity cooldown in InterviewSetup and disables starting a new interview', async () => {

@@ -128,7 +128,8 @@ export class LocalFaceMonitor {
       const result = this.detector.detectForVideo(video, timestampMs);
       if (!Array.isArray(result.detections)) return { observation: 'UNAVAILABLE', gazeAway: false };
       const valid = result.detections.filter(d => isQualifyingDetection(d, video.videoWidth, video.videoHeight));
-      if (valid.length === 0) return { observation: 'NO_FACE', gazeAway: false };
+      // A rejected detection is ambiguous, not proof the person is absent.
+      if (valid.length === 0) return { observation: result.detections.length === 0 ? 'NO_FACE' : 'UNAVAILABLE', gazeAway: false };
       if (valid.length === 1) return { observation: 'ONE_FACE', gazeAway: isGazeAway(valid[0]!) };
       return { observation: 'MULTIPLE_FACES', gazeAway: false };
     } catch {
