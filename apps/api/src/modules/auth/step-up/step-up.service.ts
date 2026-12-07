@@ -36,7 +36,7 @@ export interface StepUpOptions {
   passwords: PasswordService;
   rateLimits: AuthRateLimitService;
   otp: OtpChallengeService;
-  emailSender: EmailSender;
+  emailSender: EmailSender | null;
   hmacSecret: string;
   google?: Pick<FirebaseGoogleVerifier, 'verifyFresh'>;
 }
@@ -429,6 +429,7 @@ export class StepUpService {
 
   async startLinkPassword(claims: AccessTokenPayload, input: LinkPasswordStartRequest, ip: string): Promise<void> {
     const { otp, rateLimits, emailSender } = this.options;
+    if (!emailSender) throw new ServiceUnavailableError('Email verification is unavailable');
     await rateLimits.consumeOrThrow('LINK_PASSWORD_IP', ip);
     await rateLimits.consumeOrThrow('LINK_PASSWORD_USER', claims.sub);
     const binding = await this.linkBinding(claims, input.reauthTicket);
