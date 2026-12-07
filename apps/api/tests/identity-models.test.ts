@@ -620,7 +620,7 @@ describe('Phase 2 Auth Identity & Persistence Models (P2-AUTH-01)', () => {
         )
       ).toBe(true);
       expect(sessionIndexes.some((idx) => matchesKey(idx[0], { userId: 1, status: 1, lastUsedAt: -1 }))).toBe(true);
-      expect(sessionIndexes.some((idx) => matchesKey(idx[0], { absoluteExpiresAt: 1 }) && idx[1]?.expireAfterSeconds === 0)).toBe(true);
+      expect(sessionIndexes.some((idx) => matchesKey(idx[0], { physicalDeleteAt: 1 }) && idx[1]?.expireAfterSeconds === 0)).toBe(true);
 
       // 5. verificationChallenges
       const challengeIndexes = VerificationChallengeModel.schema.indexes();

@@ -74,7 +74,8 @@ export const REQUIRED_IDENTITY_INDEXES: CollectionIndexRequirement[] = [
         },
       },
       { key: { userId: 1, status: 1, lastUsedAt: -1 } },
-      { key: { absoluteExpiresAt: 1 }, expireAfterSeconds: 0 },
+      { key: { physicalDeleteAt: 1 }, name: 'sessions_physical_ttl_v2', expireAfterSeconds: 0 },
+      { key: { replayAuditState: 1, absoluteExpiresAt: 1, sessionId: 1 }, name: 'sessions_replay_pending_v2', partialFilterExpression: { replayAuditState: 'PENDING' } },
     ],
   },
   {
@@ -173,6 +174,10 @@ export async function verifyIdentityIndexes(conn: Connection): Promise<{
       continue;
     }
 
+    if (req.collectionName === 'sessions' && actualIndexes.some(index =>
+      index.expireAfterSeconds !== undefined &&
+      (!matchesKey(index.key, { physicalDeleteAt: 1 }) || index.name !== 'sessions_physical_ttl_v2' || index.expireAfterSeconds !== 0)
+    )) issues.push('Collection sessions has an incompatible TTL index');
     for (const expected of req.criticalIndexes) {
       const candidates = actualIndexes.filter(idx => matchesKey(idx.key, expected.key));
       if (!candidates.length) {
@@ -180,6 +185,7 @@ export async function verifyIdentityIndexes(conn: Connection): Promise<{
         continue;
       }
       if (!candidates.some(idx =>
+        (!expected.name || idx.name === expected.name) &&
         Boolean(idx.unique) === Boolean(expected.unique) &&
         !idx.sparse &&
         (!idx.collation || idx.collation.locale === 'simple') &&

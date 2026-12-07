@@ -769,6 +769,9 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
         revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt,
         idleExpiresAt: new Date(Date.now() + 60_000), absoluteExpiresAt: new Date(Date.now() + 120_000),
       });
+      const held = await getSessionModel(conn).findOne({ sessionId: markerId }).lean().orFail();
+      expect(held.replayAuditState).toBe('PENDING');
+      expect(held.physicalDeleteAt).toBeUndefined();
       const calls: string[] = [];
       const cleanup = { revokeRefreshTokens: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('revoke'); },
         deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); } };
@@ -853,7 +856,7 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(first).toMatchObject({ scanned: 100, confirmed: 100, failed: 0, more: true });
       expect(await audit.countDocuments({ targetId: ids[101], eventType: 'SESSION_REPLAY_DETECTED' })).toBe(0);
       const next = await reconcileReplayAuditBatch(conn, service);
-      expect(next).toMatchObject({ scanned: 1, confirmed: 1, failed: 0, more: false });
+      expect(next).toMatchObject({ scanned: 2, confirmed: 2, failed: 0, more: false });
       expect(await audit.countDocuments({ targetId: { $in: ids }, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(102);
       expect(await reconcileReplayAuditBatch(conn, service)).toMatchObject({ scanned: 0, more: false, failed: 0 });
     } finally {

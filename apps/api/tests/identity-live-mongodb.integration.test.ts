@@ -177,9 +177,10 @@ describe.skipIf(!runLive)(
         currentRefreshDigest: { $type: 'string' },
       });
 
-      const sessionTtlIdx = sessionIndexes.find((i) => i.key['absoluteExpiresAt'] === 1);
+      const sessionTtlIdx = sessionIndexes.find((i) => i.key['physicalDeleteAt'] === 1);
       expect(sessionTtlIdx).toBeDefined();
       expect(sessionTtlIdx?.expireAfterSeconds).toBe(0);
+      expect(sessionIndexes.some(i => i.key['absoluteExpiresAt'] === 1 && i.expireAfterSeconds !== undefined)).toBe(false);
 
       // 4. verificationChallenges: unique purpose+subjectDigest and TTL
       const challengeIndexes = details['verificationChallenges'];
@@ -1079,6 +1080,9 @@ describe.skipIf(!runLive)(
       expect(auditRecord?.outcome).toBe('FAILURE');
       expect(auditRecord?.at).toEqual(revokedSession?.revokedAt);
       expect(auditRecord?.metadata).toEqual({ tokenGeneration: 1, currentGeneration: revokedSession?.generation });
+      expect(revokedSession?.replayAuditState).toBe('CONFIRMED');
+      expect(revokedSession?.physicalDeleteAt).toEqual(revokedSession?.absoluteExpiresAt);
+      expect(revokedSession?.currentRefreshDigest).toBeUndefined();
     });
 
     it('rejects replay when MongoDB clock is past idle expiry even if application clock is behind', async () => {
