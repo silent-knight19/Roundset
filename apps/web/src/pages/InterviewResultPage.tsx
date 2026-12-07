@@ -13,6 +13,7 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   const [error, setError] = useState<string | null>(null);
   const [updated, setUpdated] = useState<FreeInterviewResultData | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const operationKind = useRef<'read' | 'mutation'>('read');
   const heading = useRef<HTMLHeadingElement>(null);
   const outcome = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -31,7 +32,7 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   const evaluate = async () => {
     if (!processingApproved || busy || uncertain || operation.current || !client.isCurrent() || data.kind !== 'ready' || data.data.snapshot.status !== 'COMPLETED' || result?.status !== 'PENDING') return;
     const controller = new AbortController();
-    operation.current = controller; setBusy(true); setError(null);
+    operation.current = controller; operationKind.current = 'mutation'; setBusy(true); setError(null);
     try {
       const op = client.evaluate(id, { expectedVersion: data.data.snapshot.version });
       const response = await op.run(controller.signal);
@@ -51,13 +52,33 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
       if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
     }
   };
+  async function checkProgress() {
+    if (operation.current || !client.isCurrent() || data.kind !== 'ready' ||
+        data.data.snapshot.status !== 'COMPLETED' || result?.status !== 'PENDING') return;
+    const controller = new AbortController();
+    operation.current = controller; operationKind.current = 'read'; setBusy(true); setError(null);
+    try {
+      const next = await pollResult(client, id, 1, controller.signal);
+      if (!controller.signal.aborted && client.isCurrent()) {
+        setUpdated(next);
+        if (next.status !== 'PENDING') setUncertain(false);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted && client.isCurrent()) setError(safeMessage(failure));
+    } finally {
+      if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
+    }
+  }
   function stopWaiting() {
     const controller = operation.current;
     if (!controller) return;
     operation.current = null;
     controller.abort();
-    setBusy(false); setUncertain(true);
-    setError('Stopped waiting locally. Refresh the server result before any further evaluation request.');
+    setBusy(false);
+    if (operationKind.current === 'mutation') {
+      setUncertain(true);
+      setError('Stopped waiting locally. Refresh the server result before any further evaluation request.');
+    }
   }
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div className="mx-auto max-w-3xl space-y-5">
@@ -72,6 +93,7 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
         {result.status === 'PENDING' && <Notice>Evaluation is pending or has not been requested. No score is available yet.</Notice>}
         {result.status === 'INSUFFICIENT_EVIDENCE' && <Notice>There was insufficient evidence for an overall score.</Notice>}
         {result.status === 'UNAVAILABLE' && <Notice error>Evaluation is unavailable. No score has been assigned.</Notice>}
+        {result.status === 'PENDING' && <button type="button" className={secondary} disabled={busy} onClick={() => void checkProgress()}>Check evaluation progress</button>}
         {result.status === 'PENDING' && <button className={primary} disabled={!processingApproved || busy || uncertain} onClick={() => void evaluate()}>Request evaluation</button>}
         {result.status === 'PENDING' && !processingApproved && <Notice>Evaluation processing is not enabled until the approved privacy and provider gates are satisfied.</Notice>}
       </>}

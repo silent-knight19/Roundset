@@ -17,7 +17,7 @@ export function changeTrack(config: InterviewConfig, track: InterviewConfig['tra
   const topic = InterviewTrackTopics[track].includes(config.topic) ? config.topic : InterviewTrackTopics[track][0]!;
   return { ...config, track, topic };
 }
-export function InterviewSetup({ client, processingApproved }: { client: InterviewClient; processingApproved: boolean }) {
+export function InterviewSetup({ client, processingApproved, voiceRuntimeAvailable = false }: { client: InterviewClient; processingApproved: boolean; voiceRuntimeAvailable?: boolean }) {
   const navigate = useNavigate();
   const [config, setConfig] = useState(initialConfig);
   const [revision, setRevision] = useState(0);
@@ -36,7 +36,7 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
   const readiness = useCandidateLoad(client, load, revision);
   const active = readiness.kind === 'ready' ? readiness.data.history.items.find(item => recoverable(item.status)) : undefined;
   const activeId = recoveryId ?? active?.interviewId;
-  const approved = processingApproved && config.mode === 'TEXT';
+  const approved = processingApproved && (config.mode === 'TEXT' || voiceRuntimeAvailable);
   const allowed = approved && !busy && !uncertain && !activeId && readiness.kind === 'ready' &&
     readiness.data.entitlement.available > 0 && InterviewConfigSchema.safeParse(config).success;
   const canRetry = approved && uncertain && revision > uncertainRevision && !busy && !activeId &&
@@ -83,7 +83,7 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
           <label className="space-y-1.5 text-sm font-medium">Difficulty<select className={field} value={config.difficulty} onChange={event => { const parsed = InterviewDifficultySchema.safeParse(event.target.value); if (parsed.success) setConfig(previous => ({ ...previous, difficulty: parsed.data })); }}>{InterviewDifficultySchema.options.map(difficulty => <option key={difficulty} value={difficulty}>{readable(difficulty)}</option>)}</select></label>
         </fieldset>
         <fieldset disabled={busy || uncertain} className="space-y-2"><legend className="mb-2 text-sm font-semibold">Answer mode</legend>
-          <div className="grid gap-3 sm:grid-cols-2">{(['TEXT', 'VOICE'] as const).map(mode => <label key={mode} className="flex items-start gap-3 rounded-lg border border-slate-200 p-4"><input type="radio" name="answer-mode" checked={config.mode === mode} onChange={() => setConfig(previous => ({ ...previous, mode }))} className="mt-1" /><span><span className="block text-sm font-semibold">{readable(mode)}</span><span className="text-xs text-slate-600">{mode === 'TEXT' ? 'Type and explicitly submit answers.' : 'Voice integration is not enabled.'}</span></span></label>)}</div>
+          <div className="grid gap-3 sm:grid-cols-2">{(['TEXT', 'VOICE'] as const).map(mode => <label key={mode} className="flex items-start gap-3 rounded-lg border border-slate-200 p-4"><input type="radio" name="answer-mode" checked={config.mode === mode} onChange={() => setConfig(previous => ({ ...previous, mode }))} className="mt-1" /><span><span className="block text-sm font-semibold">{readable(mode)}</span><span className="text-xs text-slate-600">{mode === 'TEXT' ? 'Type and explicitly submit answers.' : voiceRuntimeAvailable ? 'Speak or type; submit your corrected answer explicitly.' : 'Voice integration is not enabled.'}</span></span></label>)}</div>
         </fieldset>
         {error && <Notice error>{error}</Notice>}
         {uncertain && <Notice error>Creation outcome is unconfirmed. Refresh readiness to locate any server-owned reservation. If no reservation is visible and a credit remains, only the identical reservation request can be retried.</Notice>}
@@ -95,7 +95,7 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
         <section className={panel + ' space-y-3'}><h2 className="font-semibold">Session readiness</h2><p className="text-3xl font-bold tabular-nums">15 <span className="text-base font-medium text-slate-500">minutes</span></p><p className="text-sm text-slate-600">The clock starts only when the server commits the first question.</p>
           {readiness.kind === 'loading' ? <p role="status" className="text-sm">Checking entitlement and recovery…</p> : readiness.kind === 'error' ? <Notice error>{readiness.message}</Notice> : <p className="text-sm font-medium">{readiness.data.entitlement.available} of {readiness.data.entitlement.limit} monthly credits available</p>}
           <button type="button" className={secondary} disabled={busy} onClick={() => setRevision(value => value + 1)}>Refresh readiness</button>
-          {config.mode === 'VOICE' && <Notice>Microphone permission not requested. Voice activation and browser readiness validation are pending approval. Choose text mode for typed practice.</Notice>}
+          {config.mode === 'VOICE' && <Notice>{voiceRuntimeAvailable ? 'Voice checks are optional until the committed session opens. You may use the local readiness controls below; the voice workspace owns its microphone separately.' : 'Voice activation and browser readiness validation are pending approval. Choose text mode for typed practice.'}</Notice>}
         </section>
         <PracticeObservations isCurrent={client.isCurrent} />
         <section className={panel + ' space-y-3'}><h2 className="font-semibold">Privacy and processing</h2><p className="text-sm text-slate-600">No practice answers are stored in browser storage by this page. The server controls processing eligibility, credit reservations and interview access.</p>{!processingApproved && <Notice error>Approved interview processing policy is not available. Starting a new interview is disabled.</Notice>}</section>
