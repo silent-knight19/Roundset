@@ -20,7 +20,8 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
   const [voiceAllowed, setVoiceAllowed] = useState(false);
   const voiceOwnsTurn = useRef(false);
   const voiceLoad = useRef<AbortController | null>(null);
-  const voiceQuestion = useRef<string | null>(null);
+  const microphoneBusy = useRef(false);
+  const [microphoneCheckBusy, setMicrophoneCheckBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
   const authoritative = useRef<CandidateInterviewSnapshot | null>(null);
   const [draft, setDraft] = useState('');
@@ -230,10 +231,9 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
 
   async function enterVoice() {
     if (!loadVoiceRuntime || !voiceAllowed || !processingApproved || voiceOwnsTurn.current ||
-        activeOperation.current || !client.isCurrent() || uncertain || !authoritative.current?.currentQuestion ||
+        activeOperation.current || microphoneBusy.current || !client.isCurrent() || uncertain || !authoritative.current?.currentQuestion ||
         authoritative.current.status !== 'ACTIVE' || remainingMs(authoritative.current, observedAt, performance.now()) === 0) return;
     voiceOwnsTurn.current = true;
-    voiceQuestion.current = authoritative.current.currentQuestion.questionId;
     const controller = new AbortController();
     voiceLoad.current = controller;
     setVoiceLoading(true); setError(null); setDraft('');
@@ -248,16 +248,16 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
       if (voiceLoad.current === controller) { voiceLoad.current = null; if (!controller.signal.aborted) setVoiceLoading(false); }
     }
   }
-  function leaveVoice(unknownOutcome = false) {
+  function leaveVoice(unknownOutcome = false, submittedQuestionId?: string) {
     voiceLoad.current?.abort(); voiceLoad.current = null;
     voiceOwnsTurn.current = false; setVoiceRuntime(null); setVoiceLoading(false);
-    if (unknownOutcome) markUncertain('generation');
+    markUncertain('generation');
     // Release media first, then read authoritative state; never launch a
     // replacement FINALIZE/ADVANCE from the fallback transition.
     void execute(async signal => {
       const value = await client.snapshot(id, signal);
       observe(value, signal);
-      if (unknownOutcome && value.currentQuestion && value.currentQuestion.questionId !== voiceQuestion.current) clearUncertainty();
+      if (!unknownOutcome || (submittedQuestionId && value.currentQuestion && value.currentQuestion.questionId !== submittedQuestionId)) clearUncertainty();
     });
   }
   const minutes = clock === null ? null : Math.floor(Math.ceil(clock / 1000) / 60);
@@ -285,7 +285,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
             <label className="block space-y-2 text-sm font-semibold">Your answer<textarea className={field + ' min-h-44 resize-y font-normal leading-relaxed'} value={draft} maxLength={INTERVIEW_MVP_POLICY.maxAnswerCharacters} onChange={event => setDraft(event.target.value)} disabled={!canAnswer} placeholder="Explain your reasoning clearly." /></label>
             <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-slate-500">{draft.length} / {INTERVIEW_MVP_POLICY.maxAnswerCharacters} characters</span><button className={primary} disabled={!canAnswer || !draft.trim()} onClick={finalize}>Done answering</button></div>
             <p className="text-xs text-slate-500">A finalized answer cannot be edited. The next question requires a separate server operation.</p>
-            {voiceAllowed && loadVoiceRuntime && <button type="button" className={secondary} disabled={!canAnswer} onClick={() => void enterVoice()}>Open voice workspace</button>}
+            {voiceAllowed && loadVoiceRuntime && <><button type="button" className={secondary} disabled={!canAnswer || microphoneCheckBusy} onClick={() => void enterVoice()}>Open voice workspace</button>{microphoneCheckBusy && <Notice>Stop the readiness microphone check and resolve any permission prompt before opening voice.</Notice>}</>
           </> : <div className="space-y-4"><p className="text-sm text-slate-600">{snapshot.status === 'PREFLIGHT' ? 'Verify readiness before starting. No question or timer is committed yet.' : snapshot.status === 'READY' ? 'Ready for the first committed question. The server starts the timer and consumes the credit.' : snapshot.status === 'RECOVERING' ? 'The server requires recovery before continuing.' : closedTurn ? 'Your answer is finalized. Request the next question when ready.' : 'No playable question is currently committed. Check server state.'}</p>
             {snapshot.status === 'PREFLIGHT' && <button className={primary} disabled={busy || uncertain || !processingApproved} onClick={() => transition('preflight')}>Verify preflight</button>}
             {snapshot.status === 'READY' && <button className={primary} disabled={busy || uncertain || !processingApproved} onClick={() => transition('start')}>Start interview</button>}
@@ -304,7 +304,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
         {['PREFLIGHT', 'READY'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'abort'} onClick={() => transition('abort')}>Cancel reservation</button>}
         {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || voiceOwnsTurn.current || uncertainAction.current === 'complete'} onClick={() => transition('complete')}>End interview</button>}
         <p className="text-xs text-slate-500">{voiceRuntime ? 'Voice owns the answer controls. Return to session recovery before switching writers.' : voiceAllowed ? 'Voice is available for this configured interview when processing is approved.' : 'Voice activation is gated or not configured for this interview. Typed answers remain available when processing is approved.'}</p>
-      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} microphoneReserved={voiceOwnsTurn.current} />}</aside>
+      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
     </div>}
   </div>;
 }

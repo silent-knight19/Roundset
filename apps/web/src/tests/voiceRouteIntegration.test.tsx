@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { CandidateInterviewSnapshot } from '@roundset/contracts';
 import { InterviewSession } from '../components/interview/InterviewSession';
@@ -55,5 +55,34 @@ describe('protected candidate voice route boundary', () => {
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole('button', { name: 'Open voice workspace' })).toBeNull();
     expect(load).not.toHaveBeenCalled();
+  });
+
+  it('waits for a cancelled readiness permission prompt to settle before voice can acquire a microphone', async () => {
+    const { client, runtime } = fixture();
+    const load = vi.fn().mockResolvedValue(runtime);
+    const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    let resolve!: (stream: MediaStream) => void;
+    const stop = vi.fn();
+    const track = Object.assign(new EventTarget(), { readyState: 'live', enabled: true, muted: false, stop });
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: () => new Promise<MediaStream>(r => { resolve = r; }) } });
+    try {
+      render(<MemoryRouter><InterviewSession client={client} id="fixture" processingApproved loadVoiceRuntime={load} /></MemoryRouter>);
+      const open = await screen.findByRole('button', { name: 'Open voice workspace' });
+      fireEvent.click(screen.getByRole('button', { name: 'Check microphone' }));
+      expect(open.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: 'Stop microphone' }));
+      expect(open.hasAttribute('disabled')).toBe(true);
+      await act(async () => resolve(stream));
+      expect(stop).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(open.hasAttribute('disabled')).toBe(false));
+      fireEvent.click(open);
+      await screen.findByRole('button', { name: 'Enable voice' });
+      expect(load).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      if (original) Object.defineProperty(navigator, 'mediaDevices', original);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+    }
   });
 });

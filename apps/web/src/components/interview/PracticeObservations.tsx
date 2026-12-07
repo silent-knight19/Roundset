@@ -18,11 +18,15 @@ const labels: Record<TrackState, string> = {
 function stopStream(stream: MediaStream) { for (const track of stream.getTracks()) track.stop(); }
 
 /** D-09: local readiness observations only. Never a cheating verdict or a server mutation. */
-export function PracticeObservations({ isCurrent, microphoneReserved = false }: { isCurrent: () => boolean; microphoneReserved?: boolean }) {
+export function PracticeObservations({ isCurrent, microphoneReserved = false, onMicrophoneBusyChange }: { isCurrent: () => boolean; microphoneReserved?: boolean; onMicrophoneBusyChange?: (busy: boolean) => void }) {
   const root = useRef<HTMLElement>(null);
   const lifecycle = useRef(0);
   const owned = useRef<Partial<Record<Device, OwnedTrack>>>({});
   const requests = useRef<Partial<Record<Device, number>>>({});
+  const pendingMicrophone = useRef(0);
+  const reportBusy = useRef(onMicrophoneBusyChange);
+  reportBusy.current = onMicrophoneBusyChange;
+  function reportMicrophone() { reportBusy.current?.(pendingMicrophone.current > 0 || !!owned.current.microphone); }
   const fullscreenOwner = useRef<Element | null>(null);
   const fullscreenPending = useRef(false);
   const [devices, setDevices] = useState(initial);
@@ -37,6 +41,7 @@ export function PracticeObservations({ isCurrent, microphoneReserved = false }: 
     const current = owned.current[device];
     delete owned.current[device];
     current?.release();
+    if (device === 'microphone') reportMicrophone();
   }
   function releaseAll() {
     release('microphone'); release('camera');
@@ -141,6 +146,7 @@ export function PracticeObservations({ isCurrent, microphoneReserved = false }: 
     // A distinct request identity fences cancellation followed by a new request.
     const identity = ++requestSequence.current;
     requests.current[device] = identity;
+    if (device === 'microphone') { ++pendingMicrophone.current; reportMicrophone(); }
     const valid = () => lifecycle.current === generation && requests.current[device] === identity && isCurrent();
     const patch = (value: Partial<DeviceState>) => setDevices(previous => ({ ...previous, [device]: { ...previous[device], ...value } }));
     patch({ track: 'requesting' });
@@ -182,6 +188,7 @@ export function PracticeObservations({ isCurrent, microphoneReserved = false }: 
       }
     } finally {
       if (requests.current[device] === identity) delete requests.current[device];
+      if (device === 'microphone') { --pendingMicrophone.current; reportMicrophone(); }
     }
   }
   const requestSequence = useRef(0);
