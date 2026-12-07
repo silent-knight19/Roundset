@@ -57,7 +57,7 @@ export interface PrivateAdmissionTransactionPorts {
 
 function privateProof(authority: PrivateAuthoritySnapshot, claim: InterviewClaimSnapshot,
   intent: GenerationIntent, resolver: AuthoritativeSourceResolver, now: number,
-  policyRevision: string): PrivateAdmissionProof {
+  policyRevision: string) {
   // Pure proof validation only; runtime must perform actual transactional fences.
   const consent = authority.providerConsent;
   const deadline = Math.min(claim.leaseUntil, claim.deadlineAt, Date.parse(intent.absoluteDeadlineAt));
