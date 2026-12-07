@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { InterviewResourceIdSchema, type FreeInterviewResultData } from '@roundset/contracts';
+import { InterviewResourceIdSchema, type FreeInterviewResultData, type CandidateInterviewSnapshot } from '@roundset/contracts';
 import { useInterviewClient } from '../lib/interview/useInterviewClient';
 import { InterviewClientError, type InterviewClient } from '../lib/interview/interviewClient';
-import { pollResult } from '../lib/interview/recovery';
+import { newerSnapshot, pollResult } from '../lib/interview/recovery';
 import { Notice, panel, primary, secondary, safeMessage, useCandidateLoad } from '../components/interview/CandidateUi';
 
 export function InterviewResult({ client, id, processingApproved }: { client: InterviewClient; id: string; processingApproved: boolean }) {
@@ -13,6 +13,8 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   const [error, setError] = useState<string | null>(null);
   const [updated, setUpdated] = useState<FreeInterviewResultData | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const operationKind = useRef<'read' | 'mutation' | 'reconcile'>('read');
+  const [reconciledSnapshot, setReconciledSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const outcome = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -31,9 +33,9 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   const evaluate = async () => {
     if (!processingApproved || busy || uncertain || operation.current || !client.isCurrent() || data.kind !== 'ready' || data.data.snapshot.status !== 'COMPLETED' || result?.status !== 'PENDING') return;
     const controller = new AbortController();
-    operation.current = controller; setBusy(true); setError(null);
+    operation.current = controller; operationKind.current = 'mutation'; setBusy(true); setError(null);
     try {
-      const op = client.evaluate(id, { expectedVersion: data.data.snapshot.version });
+      const op = client.evaluate(id, { expectedVersion: (reconciledSnapshot ?? data.data.snapshot).version });
       const response = await op.run(controller.signal);
       // A 202 acknowledges pending work, not a completed receipt. A failed
       // subsequent GET must not unlock a fresh evaluation command.
@@ -51,13 +53,58 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
       if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
     }
   };
+  async function checkProgress() {
+    if (operation.current || !client.isCurrent() || data.kind !== 'ready' ||
+        data.data.snapshot.status !== 'COMPLETED' || result?.status !== 'PENDING') return;
+    const controller = new AbortController();
+    operation.current = controller; operationKind.current = 'read'; setBusy(true); setError(null);
+    try {
+      const next = await pollResult(client, id, 1, controller.signal);
+      if (!controller.signal.aborted && client.isCurrent()) {
+        setUpdated(next);
+        if (next.status !== 'PENDING') setUncertain(false);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted && client.isCurrent()) setError(safeMessage(failure));
+    } finally {
+      if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
+    }
+  }
+  async function reconcileEvaluation() {
+    if (operation.current || !client.isCurrent() || data.kind !== 'ready' ||
+        data.data.snapshot.status !== 'COMPLETED' || result?.status !== 'PENDING') return;
+    const controller = new AbortController();
+    operation.current = controller; operationKind.current = 'reconcile'; setBusy(true); setError(null);
+    const before = reconciledSnapshot ?? data.data.snapshot;
+    try {
+      // Explicit zero-provider reconciliation, never a replacement evaluation.
+      const fresh = await client.snapshot(id, controller.signal);
+      if (!newerSnapshot(before, fresh) || fresh.status !== 'COMPLETED') throw new InterviewClientError('stale');
+      const reply = await client.reconcile(id, { expectedVersion: fresh.version }).run(controller.signal);
+      if (!newerSnapshot(fresh, reply.interview) || reply.interview.status !== 'COMPLETED') throw new InterviewClientError('stale');
+      const next = await client.result(id, controller.signal);
+      if (!controller.signal.aborted && client.isCurrent()) {
+        setReconciledSnapshot(reply.interview); setUpdated(next);
+        if (next.status !== 'PENDING') setUncertain(false);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted && client.isCurrent()) {
+        setError(safeMessage(failure)); setUncertain(true);
+      }
+    } finally {
+      if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
+    }
+  }
   function stopWaiting() {
     const controller = operation.current;
     if (!controller) return;
     operation.current = null;
     controller.abort();
-    setBusy(false); setUncertain(true);
-    setError('Stopped waiting locally. Refresh the server result before any further evaluation request.');
+    setBusy(false);
+    if (operationKind.current !== 'read') {
+      setUncertain(true);
+      setError('Stopped waiting locally. Refresh the server result before any further evaluation request.');
+    }
   }
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div className="mx-auto max-w-3xl space-y-5">
@@ -72,13 +119,15 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
         {result.status === 'PENDING' && <Notice>Evaluation is pending or has not been requested. No score is available yet.</Notice>}
         {result.status === 'INSUFFICIENT_EVIDENCE' && <Notice>There was insufficient evidence for an overall score.</Notice>}
         {result.status === 'UNAVAILABLE' && <Notice error>Evaluation is unavailable. No score has been assigned.</Notice>}
+        {result.status === 'PENDING' && <button type="button" className={secondary} disabled={busy} onClick={() => void checkProgress()}>Check evaluation progress</button>}
+        {result.status === 'PENDING' && <button type="button" className={secondary} disabled={busy} onClick={() => void reconcileEvaluation()}>Reconcile evaluation</button>}
         {result.status === 'PENDING' && <button className={primary} disabled={!processingApproved || busy || uncertain} onClick={() => void evaluate()}>Request evaluation</button>}
         {result.status === 'PENDING' && !processingApproved && <Notice>Evaluation processing is not enabled until the approved privacy and provider gates are satisfied.</Notice>}
       </>}
       {error && <Notice error>{error}</Notice>}
       {outcomeUnknown && <Notice>Evaluation outcome is unconfirmed. Refresh the existing result rather than submitting another evaluation.</Notice>}
       {busy && <Notice>Waiting for evaluation… <button type="button" className="font-semibold underline" onClick={stopWaiting}>Stop waiting</button></Notice>}
-      <div className="flex flex-wrap gap-3"><button className={secondary} disabled={busy} onClick={() => { setUpdated(null); setRevision(value => value + 1); }}>Refresh result</button><Link className={secondary} to="/dashboard">Return to dashboard</Link></div>
+      <div className="flex flex-wrap gap-3"><button className={secondary} disabled={busy} onClick={() => { setUpdated(null); setReconciledSnapshot(null); setRevision(value => value + 1); }}>Refresh result</button><Link className={secondary} to="/dashboard">Return to dashboard</Link></div>
     </section>
   </div>;
 }
