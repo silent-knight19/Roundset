@@ -120,6 +120,9 @@ export function prepareGroupedEvaluation(input: {
       !Number.isSafeInteger(metadata.maxOutputTokens) || metadata.maxOutputTokens < 1 || metadata.maxOutputTokens > 32768 ||
       !Number.isSafeInteger(metadata.estimatedInputTokens) || metadata.estimatedInputTokens < 1 ||
       !Number.isSafeInteger(input.maxContextBytes) || input.maxContextBytes < 1 || input.maxContextBytes > 256000 ||
+      !id.safeParse(metadata.operationId).success || !id.safeParse(metadata.attemptId).success ||
+      !id.safeParse(input.authenticatedUserId).success || !Number.isSafeInteger(metadata.generationEpoch) || metadata.generationEpoch < 0 ||
+      !metadata.promptVersion || metadata.reasoningProfile !== 'NO_REASONING' || metadata.estimatedInputTokens > 256000 ||
       metadata.outputSchemaVersion !== 'GroupedEvaluation.v1' || input.templateDescriptor.kind !== 'TRUSTED_TEMPLATE' ||
       input.rubricDescriptors.length !== snapshot.questions.length) throw invalid();
   const descriptors = [input.templateDescriptor];
