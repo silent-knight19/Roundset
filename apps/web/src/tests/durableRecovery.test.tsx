@@ -77,4 +77,32 @@ describe('durable recovery v1', () => {
     await screen.findByText(next.currentQuestion!.text);
     expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/finalize'))).toHaveLength(1);
   });
+
+  it('recovers a lost ADVANCE acknowledgement via a newer committed question without replay', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(closed)).mockResolvedValueOnce(response({ interview: closed, generationStatus: 'LEASE_EXPIRED' }))
+      .mockResolvedValueOnce(response({ interview: closed, reconciliationAction: 'RETRY_ELIGIBLE' }))
+      .mockRejectedValueOnce(new Error('lost advance ack')).mockResolvedValueOnce(response(next));
+    render(<MemoryRouter><InterviewSession client={client} id="fixture" processingApproved /></MemoryRouter>);
+    const advance = await screen.findByRole('button', { name: 'Next question' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Reconcile session' }).hasAttribute('disabled')).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile session' }));
+    await waitFor(() => expect(advance.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(advance);
+    await screen.findByText(/Operation outcome could not be confirmed/i);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh server state' }));
+    await screen.findByText(next.currentQuestion!.text);
+    await waitFor(() => expect(screen.getByLabelText('Your answer').hasAttribute('disabled')).toBe(false));
+    expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/advance'))).toHaveLength(1);
+  });
+  it('does not reopen START when a subsequent next read omits the durable intent', async () => {
+    const { client, fetcher } = fixture();
+    const { recovery: _intent, ...withoutIntent } = ready;
+    fetcher.mockResolvedValueOnce(response(ready)).mockResolvedValueOnce(response({ interview: withoutIntent, generationStatus: 'LEASE_EXPIRED' }));
+    render(<MemoryRouter><InterviewSession client={client} id="fixture" processingApproved /></MemoryRouter>);
+    const start = await screen.findByRole('button', { name: 'Start interview' });
+    await screen.findByText(/Operation outcome could not be confirmed/i);
+    expect(start.hasAttribute('disabled')).toBe(true);
+    expect(fetcher.mock.calls.every(call => call[1]?.method === 'GET')).toBe(true);
+  });
 });
