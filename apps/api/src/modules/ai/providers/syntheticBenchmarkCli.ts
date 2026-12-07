@@ -24,11 +24,17 @@ async function main() {
     try {
       const results = process.argv.includes('--quality') ? await runtime.runQualitySuite(controller.signal) :
         await runtime.run(controller.signal);
-      const completed = results.filter((v: SyntheticBenchmarkResult) => v.latencyMs !== null);
-      const sorted = completed.map(v => v.latencyMs!).sort((a,b) => a-b);
-      const percentile = (p: number) => sorted.length ? sorted[Math.ceil(p * sorted.length)-1] : null;
-      process.stdout.write(JSON.stringify({ results, p50Ms: percentile(0.5), p95Ms: percentile(0.95),
-        knownTokens: completed.reduce((n,v) => n+(v.tokens ?? 0),0), failures: results.filter(v=>v.outcome !== 'SUCCESS').length,
+      const dispatched = results.filter((v: SyntheticBenchmarkResult) => v.dispatchStarted);
+      const known = dispatched.filter(v => v.tokens !== null);
+      // Four/five observations cannot establish a useful tail-latency estimate.
+      // The per-operation end-to-end latency stays in results.
+      process.stdout.write(JSON.stringify({ results, attemptedDispatches: dispatched.length,
+        httpResponses: dispatched.filter(v => v.httpStatus !== null).length,
+        latencySampleSize: dispatched.filter(v => v.latencyMs !== null).length,
+        knownUsageSampleSize: known.length, unknownUsageDispatches: dispatched.length - known.length,
+        knownInputTokens: known.reduce((n,v) => n+(v.inputTokens ?? 0),0),
+        knownOutputTokens: known.reduce((n,v) => n+(v.outputTokens ?? 0),0),
+        knownTokens: known.reduce((n,v) => n+(v.tokens ?? 0),0), failures: results.filter(v=>v.outcome !== 'SUCCESS').length,
         requestedCases: process.argv.includes('--quality') ? 5 : 4 }, null, 2) + '\n');
       if (controller.signal.aborted || results.length !== (process.argv.includes('--quality') ? 5 : 4) ||
           results.some(v => v.outcome !== 'SUCCESS')) process.exitCode = 1;

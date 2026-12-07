@@ -10,7 +10,7 @@ import { SanitizedAiError, type GenerationIntent, type NormalizedGenerationResul
 import { resolveAndAuthorizeSourceManifest, type AuthoritativeSourceResolver, type AuthoritativeSyntheticFixtureRecord,
   type AuthoritativeServerTemplateRecord } from '../provenance.js';
 import { restrictedQuestion, restrictedFollowUp, validateRestrictedQuestion, validateRestrictedFollowUp } from '../rubrics/restricted.js';
-import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, knownGroqTerminalTokens, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
+import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, knownGroqTerminalUsage, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
 
 const configSchema = z.object({
   protocol: GroqProtocolConfigSchema,
@@ -46,8 +46,14 @@ function evaluationCase(kind: SyntheticGroqCase) {
 function purposeFor(kind: SyntheticGroqCase): GenerationIntent['purpose'] {
   return kind === 'QUESTION' || kind === 'NEXT_QUESTION' ? 'QUESTION' : kind === 'FOLLOW_UP' ? 'FOLLOW_UP' : 'EVALUATION';
 }
-export interface SyntheticBenchmarkResult {
-  case: SyntheticGroqCase; latencyMs: number | null; tokens: number | null; outcome: string;
+interface BenchmarkObservation {
+  dispatchStarted: boolean; httpStatus: number | null; inputTokens: number | null; outputTokens: number | null;
+  tokens: number | null; outputValidated: boolean | null;
+  limits: { dailyRequests: number | null; remainingDailyRequests: number | null;
+    tokensPerMinute: number | null; remainingTokensPerMinute: number | null; retryAfterSeconds: number | null } | null;
+}
+export interface SyntheticBenchmarkResult extends BenchmarkObservation {
+  case: SyntheticGroqCase; latencyMs: number | null; outcome: string;
   score?: number; referenceBand?: readonly [number, number]; qualityMatch?: boolean;
 }
 
@@ -56,11 +62,11 @@ export interface SyntheticBenchmarkResult {
 class BenchmarkResolver implements AuthoritativeSourceResolver {
   resolveUserInterviewSource() { return null; }
   resolveServerTemplate(query: { templateId: string; templateVersion: string }): AuthoritativeServerTemplateRecord | null {
-    if (query.templateVersion !== 'v1' || !Object.hasOwn(fixtures, query.templateId)) return null;
+    if (query.templateVersion !== 'v2' || !Object.hasOwn(fixtures, query.templateId)) return null;
     return { ...query, content: fixtures[query.templateId as SyntheticGroqCase].system };
   }
   resolveSyntheticFixture(query: { fixtureId: string; fixtureVersion: string }): AuthoritativeSyntheticFixtureRecord | null {
-    if (query.fixtureVersion !== 'v1' || !Object.hasOwn(fixtures, query.fixtureId)) return null;
+    if (query.fixtureVersion !== 'v2' || !Object.hasOwn(fixtures, query.fixtureId)) return null;
     return { ...query, content: fixtures[query.fixtureId as SyntheticGroqCase].user };
   }
 }
@@ -117,12 +123,14 @@ export class SyntheticGroqRuntime {
     const result: SyntheticBenchmarkResult[] = [];
     for (const [index, kind] of cases.entries()) {
       if (cancellation?.aborted || this.#now() >= started + P.durationMs || index >= P.maxProviderAttempts) break;
+      const caseStarted = this.#now();
+      const observation: BenchmarkObservation = { dispatchStarted: false, httpStatus: null, inputTokens: null,
+        outputTokens: null, tokens: null, outputValidated: null, limits: null };
       try {
         const generation = await this.#generate(kind, independent ? randomUUID() : interviewId,
-          started + P.durationMs, independent ? 1 : index + 1, cancellation);
+          started + P.durationMs, independent ? 1 : index + 1, observation, cancellation);
         const evalCase = evaluationCase(kind);
-        const item: SyntheticBenchmarkResult = { case: kind, latencyMs: generation.latencyMs,
-          tokens: generation.usage.totalTokens ?? null, outcome: 'SUCCESS' };
+        const item: SyntheticBenchmarkResult = { ...observation, case: kind, latencyMs: generation.latencyMs, outcome: 'SUCCESS' };
         if (evalCase && 'overallScore' in generation.value) {
           const score = generation.value.overallScore;
           if (score === null) throw unavailable();
@@ -132,14 +140,14 @@ export class SyntheticGroqRuntime {
         }
         result.push(item);
       } catch (error) {
-        result.push({ case: kind, latencyMs: null, tokens: null,
+        result.push({ ...observation, case: kind, latencyMs: observation.dispatchStarted ? Math.max(0, this.#now() - caseStarted) : null,
           outcome: error instanceof SanitizedAiError ? error.code : 'AI_PROVIDER_UNAVAILABLE' });
         break;
       }
     }
     return result;
   }
-  async #generate(kind: SyntheticGroqCase, interviewId: string, absoluteCutoff: number, attemptNo: number,
+  async #generate(kind: SyntheticGroqCase, interviewId: string, absoluteCutoff: number, attemptNo: number, observation: BenchmarkObservation,
     cancellation?: AbortSignal): Promise<NormalizedGenerationResult<SyntheticResult>> {
     this.#check();
     const start = this.#now();
@@ -151,12 +159,12 @@ export class SyntheticGroqRuntime {
       operationId: randomUUID(), generationEpoch: 1, attemptId, attemptNo, interviewId,
       purpose: purposeFor(kind), outputSchemaVersion: kind === 'FOLLOW_UP' ? 'FollowUpProposal.v1' :
         evaluationCase(kind) ? 'GroupedEvaluation.v1' : 'QuestionProposal.v1',
-      promptVersion: 'synthetic-benchmark-v1', dataClasses: ['SYNTHETIC'],
+      promptVersion: 'synthetic-benchmark-v2', dataClasses: ['SYNTHETIC'],
       sourceManifest: [
         { ref: 'template', kind: 'TRUSTED_TEMPLATE', inheritedClasses: [], ancestorRefs: [],
-          scope: { type: 'SERVER_TEMPLATE', templateId: kind, templateVersion: 'v1' } },
+          scope: { type: 'SERVER_TEMPLATE', templateId: kind, templateVersion: 'v2' } },
         { ref: 'fixture', kind: 'SYNTHETIC_FIXTURE', inheritedClasses: ['SYNTHETIC'], ancestorRefs: [],
-          scope: { type: 'SYNTHETIC_FIXTURE', fixtureId: kind, fixtureVersion: 'v1' } },
+          scope: { type: 'SYNTHETIC_FIXTURE', fixtureId: kind, fixtureVersion: 'v2' } },
       ],
       messages: [{ role: 'system', parts: [{ sourceRef: 'template', text: fixture.system }] },
         { role: 'user', parts: [{ sourceRef: 'fixture', text: fixture.user }] }],
@@ -165,7 +173,7 @@ export class SyntheticGroqRuntime {
     };
     const wire = JSON.stringify({ model: GROQ_MODEL_ID, messages: [
       { role: 'system', content: fixture.system }, { role: 'user', content: fixture.user },
-    ], max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+    ], max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
     const bytes = Buffer.byteLength(wire);
     if (bytes > this.#config.protocol.maxRequestBytes) throw denied();
     // Byte upper bound plus operator-verified model overhead; actual overage
@@ -182,7 +190,7 @@ export class SyntheticGroqRuntime {
     }, new BenchmarkResolver());
     if (proof.canonicalDataClasses.join(',') !== 'SYNTHETIC') throw denied();
     const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: proof.flattenedMessages,
-      max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+      max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
     if (body !== wire) throw denied();
     const permit = await this.#ledger.admit(async () => ({
       attemptId, operationId: intent.operationId, attemptNo, interviewId,
@@ -190,10 +198,10 @@ export class SyntheticGroqRuntime {
       dataClasses: ['SYNTHETIC'], inputTokenUpperBound: intent.estimatedInputTokens,
       maxOutputTokens: intent.maxOutputTokens, deadlineAt,
     }));
-    return this.#dispatch(kind, intent, body, permit, start, deadlineAt, cancellation);
+    return this.#dispatch(kind, intent, body, permit, start, deadlineAt, observation, cancellation);
   }
   async #dispatch(kind: SyntheticGroqCase, intent: GenerationIntent, body: string, permit: BudgetPermit,
-    start: number, deadlineAt: number, cancellation?: AbortSignal): Promise<NormalizedGenerationResult<SyntheticResult>> {
+    start: number, deadlineAt: number, observation: BenchmarkObservation, cancellation?: AbortSignal): Promise<NormalizedGenerationResult<SyntheticResult>> {
     let claimed = false;
     const controller = new AbortController();
     const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
@@ -217,18 +225,32 @@ export class SyntheticGroqRuntime {
         signal.addEventListener('abort', listener, { once: true });
       });
       const operation = async () => {
+        observation.dispatchStarted = true;
         const response = this.#transport
           ? await this.#transport({ url: GROQ_ENDPOINT, body, signal })
           : await fetch(GROQ_ENDPOINT, { method: 'POST', redirect: 'error', signal,
             headers: { 'content-type': 'application/json', authorization: 'Bearer ' + this.#credential }, body });
         if (signal.aborted || this.#now() >= cutoff) throw abortError();
+        observation.httpStatus = response.status;
+        const count = (name: string) => {
+          const value = response.headers.get(name);
+          return value && /^\d{1,12}$/.test(value) ? Number(value) : null;
+        };
+        observation.limits = { dailyRequests: count('x-ratelimit-limit-requests'),
+          remainingDailyRequests: count('x-ratelimit-remaining-requests'), tokensPerMinute: count('x-ratelimit-limit-tokens'),
+          remainingTokensPerMinute: count('x-ratelimit-remaining-tokens'), retryAfterSeconds: count('retry-after') };
         if (response.status === 429) { void response.body?.cancel().catch(() => undefined);
           throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq rate limited'); }
         if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw unavailable(); }
+        observation.outputValidated = false;
         const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes);
-        const terminalTokens = knownGroqTerminalTokens(raw);
-        if (terminalTokens !== undefined && terminalTokens > receipt.reservedTokens) {
-          await this.#ledger.settleKnown(permit, terminalTokens);
+        const terminalUsage = knownGroqTerminalUsage(raw);
+        if (terminalUsage) {
+          observation.inputTokens = terminalUsage.inputTokens; observation.outputTokens = terminalUsage.outputTokens;
+          observation.tokens = terminalUsage.totalTokens;
+        }
+        if (terminalUsage && terminalUsage.totalTokens > receipt.reservedTokens) {
+          await this.#ledger.settleKnown(permit, terminalUsage.totalTokens);
           throw unavailable();
         }
         const result = parseGroqProtocolResult<SyntheticResult>(raw, value => {
@@ -239,6 +261,7 @@ export class SyntheticGroqRuntime {
           if (!fixture) throw denied();
           return validateGroupedEvaluation(fixture.snapshot, value);
         });
+        observation.outputValidated = true;
         if (signal.aborted || this.#now() >= cutoff) throw abortError();
         return { ...result, provider: 'GROQ' as const, modelId: GROQ_MODEL_ID,
           attemptId: intent.attemptId, latencyMs: Math.max(0, this.#now() - start) };
