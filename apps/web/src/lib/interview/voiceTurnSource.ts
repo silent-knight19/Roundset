@@ -81,10 +81,11 @@ export function createInterviewVoiceTurnSource(options: {
         const intent = finalized.interview.recovery;
         if (intent && (intent.kind !== 'ADVANCE' || intent.closedTurnId !== question.turnId || intent.revision !== 0)) throw new InterviewClientError('uncertain');
         const advanced = await client.advance(interviewId, intent?.kind === 'ADVANCE' ? intent.closedTurnId : question.turnId, { expectedSequence: finalized.interview.publicSequence }).run(signal);
-        if (intent && 'generationStatus' in advanced && advanced.operationId !== intent.operationId) throw new InterviewClientError('uncertain');
+        const operationId = 'generationStatus' in advanced ? advanced.operationId : advanced.operationReceipt.operationId;
+        if (intent && operationId !== intent.operationId) throw new InterviewClientError('uncertain');
         publish(request, advanced.interview, signal);
         const latest = 'generationStatus' in advanced ?
-          (await pollNext(client, interviewId, advanced.pollAfter, signal, value => publish(request, value, signal)))?.interview :
+          (await pollNext(client, interviewId, advanced.pollAfter, signal, value => { if (value.recovery && value.recovery.operationId !== operationId) throw new InterviewClientError('uncertain'); publish(request, value, signal); }))?.interview :
           advanced.interview;
         if (latest && isTerminalInterviewStatus(latest.status)) return TERMINAL_VOICE_TURN;
         const next = playable(latest ?? null);
