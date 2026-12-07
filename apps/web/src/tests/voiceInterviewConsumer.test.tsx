@@ -9,6 +9,17 @@ import * as recognition from '../lib/voice/recognition';
 import * as vad from '../lib/voice/vad';
 import * as tts from '../lib/voice/tts';
 
+// The fixture exercises the actual controller and contract transport, not
+// native WASM/model initialization in a jsdom worker.
+vi.mock('../lib/voice/tts', () => ({
+  initializeKokoro: vi.fn(),
+  synthesizeKokoro: vi.fn(),
+  playAudioBlob: vi.fn(),
+  cancelAudio: vi.fn(),
+  getActiveKokoroDevice: vi.fn().mockReturnValue('wasm'),
+}));
+vi.mock('@ricky0123/vad-web', () => ({ MicVAD: { new: vi.fn() } }));
+
 const now = '2026-12-07T00:00:00.000Z';
 const active: CandidateInterviewSnapshot = {
   interviewId: 'synthetic', status: 'ACTIVE', version: 1, publicSequence: 1,
