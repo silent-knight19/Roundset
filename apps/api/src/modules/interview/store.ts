@@ -2,6 +2,7 @@ import { Types, type ClientSession, type Connection } from 'mongoose';
 import { InterviewResourceIdSchema, INTERVIEW_MVP_POLICY as P } from '@roundset/contracts';
 import type { InterviewClaimSnapshot, PrivateAdmissionTransactionPorts } from '../ai/privateAdmission.js';
 import { HttpError, ServiceUnavailableError } from '../../core/errors.js';
+import { resolvePersistedGenerationSources } from './fixtureGeneration.js';
 import { InterviewRecordSchema, QuestionRecordSchema, ResponseRecordSchema, InterviewEventSchema,
   IdempotencyRecordSchema, type InterviewRecord, type QuestionRecord, type ResponseRecord,
   type InterviewEvent, type IdempotencyRecord } from './storageSchemas.js';
@@ -179,6 +180,16 @@ export class InterviewStore {
     if (!row) missing();
     return ResponseRecordSchema.parse(withoutMongoId(row));
   }
+
+  /** Re-resolve the exact canonical source set from durable records in the
+   * caller's transaction. Still subject to the store's fixture-only gate;
+   * Chat 3 owns consent, account reservation, permit and send authorization. */
+  readonly loadSourceResolver: PrivateAdmissionTransactionPorts['loadSourceResolver'] = async (userId, interviewId, intent, tx) => {
+    await this.loadClaim(userId, interviewId, intent.operationId, tx);
+    const row = await this.get(userId, interviewId, tx);
+    return resolvePersistedGenerationSources(row, await this.questions(userId, interviewId, tx),
+      await this.responses(userId, interviewId, tx), intent, Date.now());
+  };
 
   async questions(userId: string, interviewId: string, tx: ClientSession): Promise<QuestionRecord[]> {
     this.transaction(tx);

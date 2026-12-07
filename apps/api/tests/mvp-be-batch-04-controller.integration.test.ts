@@ -4,6 +4,11 @@ import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EntitlementService } from '../src/modules/entitlements/service.js';
+import { freePeriod } from '../src/modules/entitlements/period.js';
+import { InterviewStore } from '../src/modules/interview/store.js';
+import type { InterviewRecord } from '../src/modules/interview/storageSchemas.js';
+import { runAuthTransaction } from '../src/modules/auth/transaction.js';
+import { Types } from 'mongoose';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
 import type { InterviewFixtureProvider } from '../src/modules/interview/fixtureGeneration.js';
 import { createApp } from '../src/app.js';
@@ -192,7 +197,7 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1 });
   });
   it('START publication loses to abort, deletion or consent change, no credit consumed', async () => {
-    for (const kind of ['abort', 'deletion', 'consent'] as const) {
+    for (const kind of ['abort', 'deletion', 'consent', 'revocation', 'suspension'] as const) {
       const f = await fixture();
       const pre = await ready(f.claims), id = pre.interview.interviewId;
       const paused = await PersistentInterviewFixture.createReplicaFixture(other, required, {
@@ -200,8 +205,11 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
           if (kind === 'abort') {
             const state = await controller.get(f.claims, id);
             await controller.abort(ctx(f.claims), id, { expectedVersion: state.version });
+          } else if (kind === 'revocation') {
+            await getSessionModel(conn).updateOne({ sessionId: f.claims.sid }, { $set: { status: 'REVOKED' } });
           } else await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: kind === 'deletion' ?
-            { accountStatus: 'PENDING_DELETION' } : { consentVersion: 'withdrawn' } });
+            { accountStatus: 'PENDING_DELETION' } : kind === 'suspension' ?
+            { accountStatus: 'SUSPENDED' } : { consentVersion: 'withdrawn' } });
           return input.expected;
         },
       });
@@ -278,4 +286,112 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 6 });
     expect(await conn.db!.collection('evaluations').countDocuments({ interviewId: id })).toBe(1);
   }, 30000);
+  it('authoritative source port re-reads persisted canonical sources after admission and rejects tampering', async () => {
+    const f = await fixture(), foreign = await fixture(), pre = await ready(f.claims), id = pre.interview.interviewId;
+    const store = new InterviewStore(conn);
+    await store.initialize();
+    const svc = await PersistentInterviewFixture.createReplicaFixture(other, required, {
+      ...provider, generate: async input => {
+        const resolver = await runAuthTransaction(conn, tx => store.loadSourceResolver(f.claims.sub, id, input.intent, tx));
+        const source = input.intent.sourceManifest.find(d => d.scope.type === 'USER_INTERVIEW');
+        expect(source?.scope.type).toBe('USER_INTERVIEW');
+        if (!source || source.scope.type !== 'USER_INTERVIEW') throw Error('fixture source missing');
+        const scope = source.scope;
+        expect(resolver.resolveUserInterviewSource(scope)?.content).toBeTruthy();
+        expect(resolver.resolveUserInterviewSource({ ...scope, userId: foreign.claims.sub })).toBeNull();
+        expect(resolver.resolveUserInterviewSource({ ...scope, recordVersion: 'tampered' })).toBeNull();
+        await expect(runAuthTransaction(conn, tx => store.loadSourceResolver(foreign.claims.sub, id, input.intent, tx)))
+          .rejects.toMatchObject({ statusCode: 404 });
+        const altered = { ...input.intent, messages: [] };
+        await expect(runAuthTransaction(conn, tx => store.loadSourceResolver(f.claims.sub, id, altered, tx))).rejects.toBeDefined();
+        return input.expected;
+      },
+    });
+    expect((await svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview.status).toBe('ACTIVE');
+  });
+  it('concurrent FINALIZE and ADVANCE commit one immutable answer and one question', async () => {
+    const f = await fixture(), pre = await ready(f.claims), id = pre.interview.interviewId;
+    const active = (await controller.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
+    const q = active.currentQuestion!;
+    const generate = vi.fn(provider.generate);
+    const one = await PersistentInterviewFixture.createReplicaFixture(conn, required, { ...provider, generate });
+    const two = await PersistentInterviewFixture.createReplicaFixture(other, required, { ...provider, generate });
+    const answer = { questionId: q.questionId, answerText: 'Synthetic simultaneous answer', revision: 1, expectedSequence: active.publicSequence };
+    const finals = await Promise.allSettled([one.finalize(ctx(f.claims), id, q.turnId, answer), two.finalize(ctx(f.claims), id, q.turnId, answer)]);
+    expect(finals.some(x => x.status === 'fulfilled')).toBe(true);
+    expect(await conn.db!.collection('responses').countDocuments({ interviewId: id })).toBe(1);
+    const closed = await controller.get(f.claims, id), next = { expectedSequence: closed.publicSequence };
+    await Promise.allSettled([one.advance(ctx(f.claims), id, q.turnId, next), two.advance(ctx(f.claims), id, q.turnId, next)]);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(2);
+    expect((await controller.get(f.claims, id)).status).toBe('ACTIVE');
+    expect((await controller.get(f.claims, id)).recovery).toBeUndefined();
+  });
+  it('expired previous-period slot releases once and new month can reserve atomically', async () => {
+    const f = await fixture(), id = randomUUID();
+    const past = new Date(Date.now() - 40 * 86400000), period = freePeriod(past);
+    const oldQuota = new EntitlementService(conn, () => past), store = new InterviewStore(conn);
+    await oldQuota.initialize(); await store.initialize();
+    await runAuthTransaction(conn, async tx => {
+      const reservation = await oldQuota.reserve(f.claims, tx, id, required);
+      const row: InterviewRecord = { userId: new Types.ObjectId(f.claims.sub), interviewId: id, config,
+        planSnapshot: null, reservationId: id, periodKey: reservation.periodKey, periodEndAt: period.endAt,
+        slotActive: true, status: 'PREFLIGHT', createdAt: past,
+        reservationExpiresAt: new Date(Math.min(past.getTime() + 300000, period.endAt.getTime())),
+        readyExpiresAt: null, startedAt: null, effectiveDeadlineAt: null, hardExpiryAt: null,
+        stateVersion: 0, publicSequence: 0, generationEpoch: 0, mainQuestions: 0, followUps: 0,
+        finalizedAnswers: 0, attemptsUsedTotal: 0, generationNeeded: null, claim: null, currentQuestionId: null };
+      await store.insert(row, tx);
+      await store.appendEvent({ userId: row.userId, interviewId: id, publicSequence: 0, type: 'PREFLIGHT', at: past, data: {} }, tx);
+    });
+    const created = await controller.create(ctx(f.claims), config);
+    expect(created.interview.interviewId).not.toBe(id);
+    expect((await controller.get(f.claims, id)).status).toBe('ABORTED_PREFLIGHT');
+    expect(await usageModels(conn).periods.findOne({ userId: f.user._id, periodKey: period.key }).lean()).toMatchObject({ reserved: 0, consumed: 0 });
+    expect(await usageModels(conn).ledger.countDocuments({ userId: f.user._id, periodKey: period.key, kind: 'RELEASE' })).toBe(1);
+    expect(await service.lookup(f.claims)).toMatchObject({ reserved: 1, consumed: 0 });
+    expect(await conn.db!.collection('interviews').countDocuments({ userId: f.user._id, slotActive: true })).toBe(1);
+  });
+  it('expired active interview rejects finalize and settles slot even when the next CREATE is quota-denied', async () => {
+    const f = await fixture(), pre = await ready(f.claims), id = pre.interview.interviewId;
+    const active = (await controller.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
+    const now = Date.now(), startedAt = new Date(now - 901000), createdAt = new Date(now - 902000);
+    const deadline = new Date(startedAt.getTime() + 900000);
+    await conn.db!.collection('interviews').updateOne({ interviewId: id }, { $set: {
+      createdAt, startedAt, effectiveDeadlineAt: deadline, hardExpiryAt: deadline,
+      reservationExpiresAt: new Date(createdAt.getTime() + 300000),
+      readyExpiresAt: new Date(createdAt.getTime() + 180000),
+    } });
+    const q = active.currentQuestion!;
+    await expect(controller.finalize(ctx(f.claims), id, q.turnId, { questionId: q.questionId,
+      answerText: 'Too late', revision: 1, expectedSequence: active.publicSequence })).rejects.toMatchObject({ code: 'INTERVIEW_EXPIRED' });
+    expect(await conn.db!.collection('responses').countDocuments({ interviewId: id })).toBe(0);
+    await expect(controller.create(ctx(f.claims), config)).rejects.toMatchObject({ code: 'QUOTA_EXHAUSTED' });
+    expect((await controller.get(f.claims, id)).status).toBe('EXPIRED');
+    expect(await conn.db!.collection('interviews').countDocuments({ userId: f.user._id, slotActive: true })).toBe(0);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 0 });
+  });
+  it('expired generation reclaimed on another connection rejects stale publication', async () => {
+    const f = await fixture(), pre = await ready(f.claims), id = pre.interview.interviewId;
+    let entered!: () => void, release!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const delayed = await PersistentInterviewFixture.createReplicaFixture(other, required, {
+      ...provider, generate: async input => { entered(); await hold; return input.expected; },
+    });
+    const pending = delayed.start(ctx(f.claims), id, { expectedVersion: pre.interview.version }).then(
+      value => ({ ok: true, value }), error => ({ ok: false, error }));
+    await waiting;
+    try {
+      const state = await controller.get(f.claims, id);
+      await conn.db!.collection('interviews').updateOne({ interviewId: id }, { $set: {
+        'claim.leaseUntil': new Date(Date.now() - 1), 'claim.deadlineAt': new Date(Date.now() - 1),
+      } });
+      expect((await controller.start(ctx(f.claims), id, { expectedVersion: state.version })).interview.status).toBe('ACTIVE');
+    } finally { release(); }
+    expect((await pending).ok).toBe(false);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(1);
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 2, status: 'ACTIVE' });
+  });
+
 });

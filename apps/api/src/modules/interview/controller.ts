@@ -295,6 +295,9 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       }
       const prepared = prepareFixtureGeneration(row, await this.store.questions(owner(ctx), id, tx),
         await this.store.responses(owner(ctx), id, tx), Date.now());
+      // Reconstruct sources independently from persisted rows before reserving
+      // the single authoritative interview attempt.
+      await this.store.loadSourceResolver(owner(ctx), id, prepared.intent, tx);
       const admitted = await this.store.fenceInterviewClaim(await this.store.loadClaim(owner(ctx), id, operationId, tx), tx);
       row = { ...row, stateVersion: admitted.stateVersion, attemptsUsedTotal: admitted.attemptsUsed };
       return { kind: 'WORK', work: { row, receipt, prepared } };
@@ -305,7 +308,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     // rejects above and cannot dispatch. This callback is test-only, not a permit.
     let proposal: FixtureQuestion;
     try { proposal = prepared.validate(await this.provider.generate({ history: prepared.history,
-      expected: prepared.expected, operationId: receipt.operationId }), Date.now()); }
+      expected: prepared.expected, operationId: receipt.operationId, intent: prepared.intent }), Date.now()); }
     catch { unavailable(); }
     return this.tx(async tx => {
       await this.fence(ctx, tx);
