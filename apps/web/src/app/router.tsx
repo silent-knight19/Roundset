@@ -8,6 +8,7 @@ import { InterviewResultPage } from '../pages/InterviewResultPage';
 import { DashboardPage } from '../pages/DashboardPage';
 import { PricingPage } from '../pages/PricingPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
+import { AccountSettingsPage } from '../pages/AccountSettingsPage';
 import { IdentityManagementPage } from '../pages/IdentityManagementPage';
 import { LoginPage } from '../pages/LoginPage';
 import { RegisterPage } from '../pages/RegisterPage';
@@ -66,6 +67,10 @@ export const routes: RouteObject[] = [
             <DashboardPage />
           </ProtectedRoute>
         ),
+      },
+      {
+        path: 'account/settings',
+        element: <ProtectedRoute routeLabel="Account settings"><AccountSettingsPage /></ProtectedRoute>,
       },
       {
         path: 'account/identities',

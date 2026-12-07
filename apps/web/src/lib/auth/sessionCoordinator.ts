@@ -349,7 +349,7 @@ export class SessionCoordinator {
   /** Only a validated, explicitly requested session mutation can clear a
    * prior uncertainty marker. Never retry an ambiguous cookie write. */
   public async explicitMutation<T>(
-    fence: SessionFence, kind: 'login' | 'unlink',
+    fence: SessionFence, kind: 'login' | 'unlink' | 'terminate',
     request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal,
   ): Promise<{ result: IdentityMutationResult<T>; fence: SessionFence | null }> {
     this.ensureChannel();
@@ -358,10 +358,10 @@ export class SessionCoordinator {
     this.explicitInFlight = true;
     try {
       return await this.withCookieLock(async () => {
-        if (signal?.aborted || !this.isFenceCurrent(fence) || (kind === 'unlink' && !this.identityChangesAvailable())) return blocked;
+        if (signal?.aborted || !this.isFenceCurrent(fence) || (kind !== 'login' && !this.identityChangesAvailable())) return blocked;
         const prior = readCrossTabSyncMarker();
         if (!prior.ok || !writeCrossTabSyncMarker({ status: 'in_progress', at: Date.now() })) return blocked;
-        if (kind === 'unlink') {
+        if (kind !== 'login') {
           try { localStorage.setItem(AUTH_IDENTITY_PENDING_KEY, 'pending'); }
           catch {
             if (prior.marker) writeCrossTabSyncMarker(prior.marker); else clearCrossTabSyncMarker();
@@ -372,7 +372,7 @@ export class SessionCoordinator {
         try { result = await request(); }
         catch { result = { kind: 'uncertain', reason: 'network' }; }
 
-        if (kind === 'unlink' && result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
+        if (kind !== 'login' && result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
           try { localStorage.removeItem(AUTH_IDENTITY_PENDING_KEY); }
           catch { result = { kind: 'uncertain', reason: 'invalid_response' }; }
         }

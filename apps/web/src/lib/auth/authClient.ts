@@ -1,5 +1,11 @@
 import {
   ApiErrorResponseSchema,
+  PatchMeRequestSchema, PostConsentRequestSchema, PostConsentResponseSchema,
+  GetSessionsResponseSchema, RevokeSessionRequestSchema, DataExportResponseSchema,
+  DeleteAccountRequestSchema, DeleteAccountResponseSchema,
+  type PatchMeRequest, type PostConsentRequest, type RevokeSessionRequest,
+  type DeleteAccountRequest, type GetSessionsResponseData, type DataExportResponseData,
+  type PostConsentResponseData, type DeleteAccountResponseData,
   AuthMetaResponseSchema,
   SessionResponseSchema,
   AuthErrorCodeSchema, AuthProviderSchema, GoogleExchangeRequestSchema, LoginRequestSchema, GetMeResponseSchema,
@@ -526,6 +532,7 @@ async function identityMutation<I, O>(
   path: string, input: unknown, requestSchema: SafeParser<I>,
   expectedStatus: number, responseSchema: SafeParser<{ data: O }> | null,
   options: AuthRequestOptions | undefined, authorization: { bearer: string } | null,
+  method: 'POST' | 'PATCH' = 'POST',
 ): Promise<IdentityMutationResult<O>> {
   const parsedInput = requestSchema.safeParse(input);
   if (!parsedInput.success || (authorization && (
@@ -533,8 +540,8 @@ async function identityMutation<I, O>(
   ))) return { kind: 'invalid_input' };
   const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
   if (authorization) headers.Authorization = 'Bearer ' + authorization.bearer;
-  const response = await fetchAuthWithDeadline('/api/v1/auth' + path, {
-    method: 'POST', headers, body: JSON.stringify(parsedInput.data), redirect: 'error', cache: 'no-store',
+  const response = await fetchAuthWithDeadline((path === '/me' || path.startsWith('/me/') ? '/api/v1' : '/api/v1/auth') + path, {
+    method, headers, body: JSON.stringify(parsedInput.data), redirect: 'error', cache: 'no-store',
   }, options);
   // Sensitive mutations are deliberately not retried. A network or server
   // failure may happen after commit; callers must reconcile, not replay proof.
@@ -552,11 +559,14 @@ async function identityMutation<I, O>(
       '/login': ['INVALID_CREDENTIALS', 'ACCOUNT_SUSPENDED', 'EMAIL_UNVERIFIED'],
       '/google/exchange': ['CONSENT_REQUIRED', 'REGISTRATION_RESTRICTED', 'IDENTITY_LINK_REQUIRED', 'ACCOUNT_SUSPENDED'],
       '/reauth': ['REAUTH_REQUIRED', 'INVALID_CREDENTIALS'],
+      '/me': ['STATE_CONFLICT'],
+      '/me/consent': ['CONSENT_REQUIRED', 'STATE_CONFLICT'],
+      '/me/account/delete': ['REAUTH_REQUIRED', 'STATE_CONFLICT'],
       '/identities/link-google': ['REAUTH_REQUIRED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
       '/identities/link-password/start': ['REAUTH_REQUIRED', 'OTP_RATE_LIMITED', 'STATE_CONFLICT'],
       '/identities/link-password': ['REAUTH_REQUIRED', 'OTP_INVALID', 'OTP_RATE_LIMITED', 'IDENTITY_ALREADY_LINKED', 'STATE_CONFLICT'],
     };
-    const allowed = path.endsWith('/unlink') ? ['REAUTH_REQUIRED', 'STATE_CONFLICT'] : specific[path] ?? [];
+    const allowed = path.endsWith('/unlink') || (path.startsWith('/sessions/') && path.endsWith('/revoke')) ? ['REAUTH_REQUIRED', 'STATE_CONFLICT'] : specific[path] ?? [];
     if (!code || (!common.includes(code) && !allowed.includes(code))) return { kind: 'uncertain', reason: 'invalid_response' };
     return { kind: 'rejected', status, code,
       ...(status === 429 && response.retryAfterSeconds !== undefined ? { retryAfterSeconds: response.retryAfterSeconds } : {}) };
@@ -654,4 +664,45 @@ export async function getIdentityProfile(
   }
   const parsed = GetMeResponseSchema.safeParse(result.json);
   return parsed.success ? { kind: 'success', data: parsed.data.data } : { kind: 'uncertain', reason: 'invalid_response' };
+}
+
+/** P2-FE-04: existing auth.v1 self-only endpoints; no new API contract. */
+export function patchAccountProfile(bearer: string, input: PatchMeRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<GetMeResponse['data']>> {
+  return identityMutation('/me', input, PatchMeRequestSchema, 200, GetMeResponseSchema, options, { bearer }, 'PATCH');
+}
+
+export function acceptAccountConsent(bearer: string, input: PostConsentRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<PostConsentResponseData>> {
+  return identityMutation('/me/consent', input, PostConsentRequestSchema, 200, PostConsentResponseSchema, options, { bearer });
+}
+
+async function readAccount<T>(path: string, bearer: string, schema: SafeParser<{ data: T }>, options?: AuthRequestOptions): Promise<IdentityMutationResult<T>> {
+  if (!bearer || bearer.length > 16384 || /\s/.test(bearer)) return { kind: 'invalid_input' };
+  const response = await fetchAuthWithDeadline(path, { method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer ' + bearer }, redirect: 'error', cache: 'no-store' }, options);
+  if (response.kind === 'aborted') return { kind: 'aborted' };
+  if (response.kind === 'timeout') return { kind: 'uncertain', reason: 'timeout' };
+  if (response.kind === 'offline') return { kind: 'uncertain', reason: 'network' };
+  const status = response.status ?? 0;
+  if (status !== 200) {
+    const code = definitiveRejection(status, response.json);
+    return { kind: 'rejected', status, ...(code ? { code } : {}), ...(status === 429 && response.retryAfterSeconds !== undefined ? { retryAfterSeconds: response.retryAfterSeconds } : {}) };
+  }
+  const parsed = schema.safeParse(response.json);
+  return parsed.success ? { kind: 'success', data: parsed.data.data } : { kind: 'uncertain', reason: 'invalid_response' };
+}
+
+export function listAccountSessions(bearer: string, options?: AuthRequestOptions): Promise<IdentityMutationResult<GetSessionsResponseData>> {
+  return readAccount('/api/v1/auth/sessions', bearer, GetSessionsResponseSchema, options);
+}
+
+export function revokeAccountSession(bearer: string, id: string, input: RevokeSessionRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<void>> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return Promise.resolve({ kind: 'invalid_input' });
+  return identityMutation('/sessions/' + encodeURIComponent(id) + '/revoke', input, RevokeSessionRequestSchema, 204, null, options, { bearer });
+}
+
+export function exportAccountData(bearer: string, options?: AuthRequestOptions): Promise<IdentityMutationResult<DataExportResponseData>> {
+  return readAccount('/api/v1/me/data-export', bearer, DataExportResponseSchema, options);
+}
+
+export function requestAccountDeletion(bearer: string, input: DeleteAccountRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<DeleteAccountResponseData>> {
+  return identityMutation('/me/account/delete', input, DeleteAccountRequestSchema, 202, DeleteAccountResponseSchema, options, { bearer });
 }
