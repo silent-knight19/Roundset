@@ -148,8 +148,8 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     const candidate = input(now, ['USER_TRANSCRIPT']);
     const synthetic = input(now);
     const results = await Promise.allSettled([
-      runAuthTransaction(a, session => x.reserveInTransaction(candidate, session)),
-      runAuthTransaction(b, session => y.reserveInTransaction(synthetic, session)),
+      x.admit(async () => candidate),
+      y.admit(async () => synthetic),
     ]);
     expect(results.filter(v => v.status === 'fulfilled')).toHaveLength(1);
     const p = results.find(v => v.status === 'fulfilled');
@@ -165,12 +165,21 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
   it('runtime unknown send retains concurrency after lease; late overage freezes further admission', async () => {
     let now = Date.now(); const c = runtimeConfig(config({ concurrency: 1, syntheticConcurrency: 1 }), now);
     const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
-    const p = await runAuthTransaction(a, session => x.reserveInTransaction(input(now), session));
+    const p = await x.admit(async () => input(now));
+    await expect(x.claimSyntheticSend({ ...p })).rejects.toThrow();
     await x.claimSyntheticSend(p); await x.markUnknown(p);
     now += 91000;
     await expect(runAuthTransaction(a, session => x.reserveInTransaction(input(now), session))).rejects.toThrow();
     await x.settleKnown(p, 101); await x.settleKnown(p, 101);
     await expect(runAuthTransaction(a, session => x.reserveInTransaction(input(now), session))).rejects.toThrow();
+  }, 20000);
+
+  it('raw committed provisional reservation is not a confirmed dispatch handle', async () => {
+    const now = Date.now(); const c = runtimeConfig(config(), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const p = await runAuthTransaction(a, session => x.reserveInTransaction(input(now), session));
+    await expect(x.claimSyntheticSend(p)).rejects.toThrow();
+    await x.cancelBeforeSend(p);
   }, 20000);
 
   it('runtime factory refuses ordinary CI and mismatched/expired evidence', async () => {

@@ -289,13 +289,16 @@ export function validateRuntimeBudgetConfig(raw: unknown, now: number): RuntimeP
  * until the accepted P2/interview/consent composition exists. The only send
  * claim currently exposed is synthetic. A precommit reservation is NOT a
  * dispatch authorization; claim must run in a new confirmed transaction. */
+const confirmedAdmissions = new WeakMap<BudgetPermit, { fixture: boolean; policyVersion: string }>();
+
 export class RuntimeProviderBudgetLedger {
   #repository: ProviderBudgetRepository;
+  #connection: Connection;
   #config: RuntimeProviderBudgetConfig;
   #now: () => number;
   #fixture: boolean;
-  private constructor(repository: ProviderBudgetRepository, config: RuntimeProviderBudgetConfig, now: () => number, fixture: boolean) {
-    this.#repository = repository; this.#config = config; this.#now = now; this.#fixture = fixture;
+  private constructor(connection: Connection, repository: ProviderBudgetRepository, config: RuntimeProviderBudgetConfig, now: () => number, fixture: boolean) {
+    this.#connection = connection; this.#repository = repository; this.#config = config; this.#now = now; this.#fixture = fixture;
   }
   static async create(connection: Connection, raw: unknown) {
     if (process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
@@ -303,13 +306,13 @@ export class RuntimeProviderBudgetLedger {
     const config = validateRuntimeBudgetConfig(raw, Date.now());
     const hello = await connection.db?.admin().command({ hello: 1 });
     if (!hello?.setName || !hello.isWritablePrimary) throw invalid();
-    return new RuntimeProviderBudgetLedger(await ProviderBudgetRepository.initialize(connection, config.budget, Date.now, 'RUNTIME'), config, Date.now, false);
+    return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, Date.now, 'RUNTIME'), config, Date.now, false);
   }
   static async createReplicaFixture(connection: Connection, raw: unknown, now = Date.now) {
     // Reuse the existing exact loopback/rs0 isolation guard.
     const config = validateRuntimeBudgetConfig(raw, now());
     await ProviderBudgetRepository.fixture(connection, config.budget, now);
-    return new RuntimeProviderBudgetLedger(await ProviderBudgetRepository.initialize(connection, config.budget, now, 'RUNTIME'), config, now, true);
+    return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, now, 'RUNTIME'), config, now, true);
   }
   get accountId() { return this.#config.budget.accountId; }
   get policyVersion() { return this.#config.budget.policyVersion; }
@@ -325,12 +328,31 @@ export class RuntimeProviderBudgetLedger {
     this.#check();
     return this.#repository.reserveInTransaction(input, session);
   }
-  claimSyntheticSend(binding: PermitBinding) {
+  /** Composes the caller's authoritative writes and account reservation in one
+   * transaction. Only the successful commit path mints a process-local handle;
+   * a lost/ambiguous commit or a raw provisional reservation cannot authorize send. */
+  async admit(prepare: (session: ClientSession) => Promise<BudgetAdmission>): Promise<BudgetPermit> {
     this.#check();
+    const committed = await runAuthTransaction(this.#connection, async session => {
+      const input = await prepare(session);
+      return this.reserveInTransaction(input, session);
+    });
+    Object.freeze(committed);
+    confirmedAdmissions.set(committed, { fixture: this.#fixture, policyVersion: this.policyVersion });
+    return committed;
+  }
+  async claimSyntheticSend(binding: BudgetPermit) {
+    this.#check();
+    const confirmed = confirmedAdmissions.get(binding);
+    if (!confirmed || confirmed.fixture !== this.#fixture || confirmed.policyVersion !== this.policyVersion ||
+        binding.accountId !== this.accountId) throw denied();
     return this.#repository.claimSend(binding, true);
   }
   // Settlement must remain possible after evidence expiry or activation switch-off.
-  markUnknown(binding: PermitBinding) { return this.#repository.markUnknown(binding); }
-  cancelBeforeSend(binding: PermitBinding) { return this.#repository.cancelBeforeSend(binding); }
-  settleKnown(binding: PermitBinding, tokens: number) { return this.#repository.settleKnown(binding, tokens); }
+  #settlementContext() {
+    if (this.#fixture !== (process.env.NODE_ENV === 'test')) throw invalid();
+  }
+  markUnknown(binding: PermitBinding) { this.#settlementContext(); return this.#repository.markUnknown(binding); }
+  cancelBeforeSend(binding: PermitBinding) { this.#settlementContext(); return this.#repository.cancelBeforeSend(binding); }
+  settleKnown(binding: PermitBinding, tokens: number) { this.#settlementContext(); return this.#repository.settleKnown(binding, tokens); }
 }
