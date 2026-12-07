@@ -2,8 +2,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import mongoose, { type Connection } from 'mongoose';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MockProviderBudgetLedger, type BudgetAdmission, type ProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { MockProviderBudgetLedger, RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig, type BudgetAdmission, type ProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
+
+import { runAuthTransaction } from '../src/modules/auth/transaction.js';
+import { SyntheticGroqRuntime } from '../src/modules/ai/providers/groqRuntime.js';
+import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
+import { restrictedQuestion, restrictedFollowUp } from '../src/modules/ai/rubrics/restricted.js';
 
 const exec = promisify(execFile);
 const ci = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY === 'silent-knight19/Roundset';
@@ -125,5 +130,141 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     await x.reserveMock(input(now, ['USER_TRANSCRIPT']));
     now += 90000;
     await expect(x.reserveMock(input(now, ['USER_TRANSCRIPT']))).rejects.toThrow();
+  }, 20000);
+  const runtimeConfig = (budget: ProviderBudgetConfig, now: number): RuntimeProviderBudgetConfig => ({
+    budget, evidence: { accountId: budget.accountId, policyVersion: budget.policyVersion,
+      modelId: 'qwen/qwen3.8-27b', evidenceReference: 'fixture-only', freeTierVerified: true,
+      sharedAccountLimitsVerified: true, paidInferenceDisabled: true, syntheticApproved: true,
+      verifiedAt: now - 1, validUntil: now + 172800000 },
+  });
+
+  it('runtime repository shares capacity, rolls back caller writes, and refuses private send', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ rpm: 1, syntheticRpm: 1 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const y = await RuntimeProviderBudgetLedger.createReplicaFixture(b, c, () => now);
+    const rolledBack = input(now);
+    await expect(runAuthTransaction(a, async session => {
+      await x.reserveInTransaction(rolledBack, session);
+      throw new Error('force rollback');
+    })).rejects.toThrow();
+    expect(await a.db!.collection('generationAttempts').countDocuments({ _id: rolledBack.attemptId })).toBe(0);
+    const candidate = input(now, ['USER_TRANSCRIPT']);
+    const synthetic = input(now);
+    const results = await Promise.allSettled([
+      x.admit(async () => candidate),
+      y.admit(async () => synthetic),
+    ]);
+    expect(results.filter(v => v.status === 'fulfilled')).toHaveLength(1);
+    const p = results.find(v => v.status === 'fulfilled');
+    if (!p || p.status !== 'fulfilled') throw Error('missing committed permit');
+    if (p.value.attemptId === candidate.attemptId) {
+      await expect(x.claimSyntheticSend(p.value)).rejects.toThrow();
+    } else {
+      const claims = await Promise.allSettled([x.claimSyntheticSend(p.value), y.claimSyntheticSend(p.value)]);
+      expect(claims.filter(v => v.status === 'fulfilled')).toHaveLength(1);
+    }
+  }, 20000);
+
+  it('runtime unknown send retains concurrency after lease; late overage freezes further admission', async () => {
+    let now = Date.now(); const c = runtimeConfig(config({ concurrency: 1, syntheticConcurrency: 1 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const p = await x.admit(async () => input(now));
+    await expect(x.claimSyntheticSend({ ...p })).rejects.toThrow();
+    await x.claimSyntheticSend(p); await x.markUnknown(p);
+    now += 91000;
+    await expect(runAuthTransaction(a, session => x.reserveInTransaction(input(now), session))).rejects.toThrow();
+    await x.settleKnown(p, 101); await x.settleKnown(p, 101);
+    await expect(runAuthTransaction(a, session => x.reserveInTransaction(input(now), session))).rejects.toThrow();
+  }, 20000);
+
+  it('raw committed provisional reservation is not a confirmed dispatch handle', async () => {
+    const now = Date.now(); const c = runtimeConfig(config(), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const p = await runAuthTransaction(a, session => x.reserveInTransaction(input(now), session));
+    await expect(x.claimSyntheticSend(p)).rejects.toThrow();
+    await x.cancelBeforeSend(p);
+  }, 20000);
+
+  it('runtime factory refuses ordinary CI and mismatched/expired evidence', async () => {
+    const now = Date.now(); const c = runtimeConfig(config(), now);
+    await expect(RuntimeProviderBudgetLedger.create(a, c)).rejects.toThrow();
+    await expect(RuntimeProviderBudgetLedger.createReplicaFixture(a, { ...c, evidence: { ...c.evidence, accountId: 'wrong' } }, () => now)).rejects.toThrow();
+    await expect(RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => c.evidence.validUntil)).rejects.toThrow();
+  });
+  it('does not mint a send handle after a real commit with injected lost acknowledgement', async () => {
+    const now = Date.now(); const c = runtimeConfig(config(), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const req = input(now);
+    const session = await a.startSession();
+    const originalCommit = session.commitTransaction.bind(session);
+    let committed = false;
+    vi.spyOn(session, 'commitTransaction').mockImplementation(async () => {
+      if (!committed) { await originalCommit(); committed = true; }
+      throw Object.assign(new Error('injected acknowledgement loss'), { errorLabels: ['UnknownTransactionCommitResult'] });
+    });
+    const spy = vi.spyOn(a, 'startSession').mockResolvedValueOnce(session);
+    try { await expect(x.admit(async () => req)).rejects.toThrow(); }
+    finally { spy.mockRestore(); }
+    const row = await a.db!.collection('generationAttempts').findOne({ _id: req.attemptId });
+    expect(row?.state).toBe('ADMITTED');
+    await expect(x.claimSyntheticSend({
+      attemptId: req.attemptId, accountId: c.budget.accountId, requestIdentity: req.requestIdentity,
+      permitId: row?.permitId, permitNotAfter: row?.permitNotAfter, leaseUntil: row?.leaseUntil,
+    })).rejects.toThrow();
+  }, 20000);
+
+  it('runs compiled synthetic questions only after durable send claim and settles known usage', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const protocol = { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 };
+    const cfg = { protocol, endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const questionConfig = { role: 'backend_engineer', track: 'node_ts', topic: 'api_design',
+      difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: 15 };
+    let calls = 0;
+    const transport = vi.fn(async ({ body }: { body: string }) => {
+      expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'SEND_CLAIMED' })).toBe(1);
+      expect(JSON.parse(body).model).toBe(GROQ_MODEL_ID);
+      const proposal = calls++ === 0 ? restrictedQuestion(questionConfig, 0) : restrictedFollowUp(questionConfig, 0, 'synthetic-q1');
+      return new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
+        message: { content: JSON.stringify(proposal) } }], usage: { prompt_tokens: 50, completion_tokens: 50, total_tokens: 100 } }));
+    });
+    expect(() => SyntheticGroqRuntime.create(x, cfg)).toThrow();
+    const gateway = SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now);
+    const results = await gateway.run();
+    expect(results.map(v => v.outcome)).toEqual(['SUCCESS', 'SUCCESS']);
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(2);
+  }, 20000);
+
+  it('stops synthetic benchmark on 429 and preserves unknown charge without fallback', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
+      endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const transport = vi.fn(async () => new Response('private fixture error', { status: 429 }));
+    const gateway = SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now);
+    expect((await gateway.run()).map(v => v.outcome)).toEqual(['AI_RATE_LIMITED']);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'UNKNOWN' })).toBe(1);
+  }, 20000);
+  it('never sends after cancellation while a durable send claim is pending', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
+      endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const transport = vi.fn(async () => new Response('not sent'));
+    const abort = new AbortController();
+    const claim = x.claimSyntheticSend.bind(x);
+    const spy = vi.spyOn(x, 'claimSyntheticSend').mockImplementationOnce(async p => {
+      const result = await claim(p); abort.abort(); return result;
+    });
+    try {
+      expect((await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run(abort.signal)).map(v => v.outcome))
+        .toEqual(['AI_ABORTED']);
+      expect(transport).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
   }, 20000);
 });
