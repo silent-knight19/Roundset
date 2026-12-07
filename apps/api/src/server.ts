@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { Logger } from 'pino';
 import { createApp } from './app.js';
 import { EntitlementService } from './modules/entitlements/service.js';
-import { loadEnv, isIsolatedMockAuthConfig, type AppConfig } from './config/env.js';
+import { loadEnv, isIsolatedMockAuthConfig, isRestrictedLocalInterviewConfig, type AppConfig } from './config/env.js';
 import { createLogger } from './core/logging.js';
 import { MongoManager } from './integrations/mongodb.js';
 import { MockReadinessProvider, type ReadinessProvider } from './core/readiness.js';
@@ -13,6 +13,14 @@ import { SessionKeyring, SessionService } from './modules/auth/session/index.js'
 import { createPasswordAuthRuntime } from './modules/auth/password/runtime.js';
 import { MockEmailSender } from './modules/auth/email/mock-email.sender.js';
 import { createGoogleAuthRuntime } from './modules/auth/google/runtime.js';
+import { RestrictedLocalInterviewCapability } from './modules/interview/localCapability.js';
+import { PersistentInterviewFixture } from './modules/interview/controller.js';
+import { StepUpService } from './modules/auth/step-up/step-up.service.js';
+import { createPasswordService } from './modules/auth/password/password.service.js';
+import { AuthRateLimitService } from './modules/auth/rate-limit/rate-limit.service.js';
+import { OtpChallengeService } from './modules/auth/otp/otp.service.js';
+import { getAuthRateLimitModel, getVerificationChallengeModel } from './modules/identity/models/index.js';
+import { ServiceUnavailableError } from './core/errors.js';
 
 export const ALLOWLISTED_ERROR_CODES = new Set([
   'EADDRINUSE',
@@ -76,6 +84,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     throw new Error('Unsafe mock authentication configuration');
   }
 
+  const localMode = isRestrictedLocalInterviewConfig(config);
+  if (config.ROUNDSET_LOCAL_INTERVIEW_ENABLED && (!localMode || options.mongoManager || options.readinessProvider)) {
+    throw new Error('Unsafe restricted local runtime configuration');
+  }
   let mongoManager = options.mongoManager ?? null;
   let readinessProvider: ReadinessProvider;
 
@@ -106,16 +118,46 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     catch (error) { passwordAuth.dispose(); throw error; }
   }
 
+  let localCapability: RestrictedLocalInterviewCapability | undefined;
+  let localInterview: PersistentInterviewFixture | undefined;
+  let localQuota: EntitlementService | undefined;
+  let localStepUp: StepUpService | undefined;
+  if (localMode) {
+    try {
+      if (!mongoManager || !config.MONGODB_URI || !await mongoManager.connect(config.MONGODB_URI)) {
+        throw new ServiceUnavailableError('Local database unavailable');
+      }
+      localCapability = await RestrictedLocalInterviewCapability.create(mongoose.connection, config);
+      localInterview = await PersistentInterviewFixture.createRestrictedLocal(localCapability,
+        { policyId: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION });
+      localQuota = new EntitlementService(mongoose.connection);
+      await localQuota.initialize();
+      // Profile-only composition. No password, mail, OTP or reauth endpoints.
+      const hmacSecret = config.AUTH_CHALLENGE_HMAC_KEY!;
+      localStepUp = new StepUpService({ connection: mongoose.connection, keyring,
+        passwords: createPasswordService(), hmacSecret,
+        rateLimits: new AuthRateLimitService({ rateLimitModel: getAuthRateLimitModel(mongoose.connection), hmacSecret }),
+        otp: new OtpChallengeService({ challengeModel: getVerificationChallengeModel(mongoose.connection), hmacSecret }),
+        emailSender: null,
+      });
+    } catch (error) { sessionService.dispose(); await mongoManager?.disconnect(); throw error; }
+  }
   let googleAuth: ReturnType<typeof createGoogleAuthRuntime> | undefined;
   if (config.AUTH_DEV_GOOGLE_ENABLED) {
     try {
-      if (!passwordAuth) throw new Error('Google auth requires isolated database readiness');
-      googleAuth = createGoogleAuthRuntime({ config, connection: mongoose.connection, keyring,
-        assertReady: passwordAuth.assertReady });
-    } catch (err) { passwordAuth?.dispose(); throw err; }
+      const ready = localCapability ? localCapability.assertReady.bind(localCapability) : passwordAuth?.assertReady;
+      if (!ready) throw new Error('Google auth requires isolated database readiness');
+      googleAuth = createGoogleAuthRuntime({ config, connection: mongoose.connection, keyring, assertReady: ready });
+    } catch (err) { passwordAuth?.dispose(); sessionService.dispose(); if (localMode) await mongoManager?.disconnect(); throw err; }
   }
 
   const stepUp = passwordAuth?.createStepUp(googleAuth?.verifier);
+  const local = localCapability && localInterview && localQuota && localStepUp ? {
+    capability: localCapability, service: localInterview,
+    assertReady: localCapability.assertReady.bind(localCapability),
+    authenticate: localCapability.authenticate.bind(localCapability, keyring),
+    lookup: localQuota.lookup.bind(localQuota), profile: localStepUp,
+  } : undefined;
   const entitlements = passwordAuth ? new EntitlementService(mongoose.connection) : undefined;
 
   // 4. Create Express application
@@ -126,8 +168,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     sessionService,
     passwordAuth,
     googleAuth,
-    stepUp: passwordAuth && stepUp ? { service: stepUp, assertReady: passwordAuth.assertReady } : undefined,
-    entitlements: passwordAuth && stepUp && entitlements ? {
+    stepUp: local ? { service: local.profile, assertReady: local.assertReady } :
+      passwordAuth && stepUp ? { service: stepUp, assertReady: passwordAuth.assertReady } : undefined,
+    interviewLocal: local,
+    entitlements: local ? { assertReady: local.assertReady, authenticate: local.authenticate, lookup: local.lookup } :
+      passwordAuth && stepUp && entitlements ? {
       assertReady: passwordAuth.assertReady,
       authenticate: stepUp.authenticate.bind(stepUp),
       lookup: entitlements.lookup.bind(entitlements),
@@ -146,6 +191,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       sessionService.dispose();
       passwordAuth?.dispose();
       void googleAuth?.dispose().catch(() => undefined);
+      if (localMode) void mongoManager?.disconnect();
 
       // R3-02: Release manager-owned connection listeners when HTTP startup fails
       if (
@@ -187,7 +233,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   // 5. Initiate bounded MongoDB connection attempt without blocking HTTP startup
   // (Only executed if HTTP listener succeeded; skipped on listen error)
-  if (mongoManager && config.MONGODB_URI) {
+  if (!localMode && mongoManager && config.MONGODB_URI) {
     mongoManager.connect(config.MONGODB_URI).catch(() => {
       // Handled internally in mongoManager without throwing
     });
