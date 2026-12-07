@@ -365,12 +365,13 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
         await store.replace(current, { ...current, stateVersion: current.stateVersion + 1 }, tx);
         return { ...expected, stateVersion: expected.stateVersion + 1 };
       },
-      async closeEvaluation(expected, operationId, scope, reason, tx) {
+      async closeEvaluation(expected, operationId, scope, _reason, tx) {
         const current = await store.get(expected.userId, expected.interviewId, tx);
+        if (!expected.claim && scope.generationEpoch !== expected.generationEpoch + 1) throw Error('invalid closure epoch');
         if (current.stateVersion !== expected.stateVersion ||
             (current.generationNeeded && current.generationNeeded.operationId !== operationId)) throw Error('stale eval closure');
         await store.replace(current, { ...current, stateVersion: current.stateVersion + 1,
-          generationEpoch: reason === 'NO_ATTEMPT' ? scope.generationEpoch : current.generationEpoch,
+          generationEpoch: !expected.claim ? scope.generationEpoch : current.generationEpoch,
           generationNeeded: null, claim: null }, tx);
       },
     };
@@ -492,6 +493,38 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
     expect(await conn.db!.collection('evaluations').countDocuments({ interviewId: f.row.interviewId })).toBe(0);
     expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it('reconciles a lost evaluation publication acknowledgement without a second dispatch', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => e.response());
+    const close = e.ports.closeEvaluation.bind(e.ports);
+    const hook = vi.spyOn(e.ports, 'closeEvaluation').mockImplementationOnce(async (...args) => {
+      await close(...args);
+      const tx = args[4], commit = tx.commitTransaction.bind(tx);
+      let committed = false;
+      vi.spyOn(tx, 'commitTransaction').mockImplementation(async () => {
+        if (!committed) { await commit(); committed = true; }
+        throw Object.assign(new Error('injected lost commit acknowledgement'), { errorLabels: ['UnknownTransactionCommitResult'] });
+      });
+    });
+    try {
+      const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+      expect(result).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+      expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+      expect(await f.read()).toMatchObject({ attemptsUsedTotal: 2, claim: null });
+      expect(f.transport).toHaveBeenCalledTimes(2);
+    } finally { hook.mockRestore(); }
+  }, 30000);
+
+  it('does not publish a score after provider consent withdrawal during evaluation', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => { f.withdraw(); return e.response(); });
+    const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    expect(result).toMatchObject({ generationStatus: 'PENDING' });
+    expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 2 });
+    expect(f.transport).toHaveBeenCalledTimes(2);
   }, 30000);
 
 });

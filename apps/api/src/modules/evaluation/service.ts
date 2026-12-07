@@ -130,7 +130,7 @@ export function buildEvaluationRecoveryBoundary(connection: Connection, store: D
       if (Date.now() < receipt.deadlineAt || (state.claim && state.claim.operationId !== receipt.operationId)) throw conflict();
       const scope = state.claim ? scopeOf(state.claim) : {
         userId: state.userId, interviewId: id, completedAt: state.completedAt, stateVersion: state.stateVersion,
-        generationEpoch: state.generationEpoch, claimNonce: randomUUID(),
+        generationEpoch: state.generationEpoch + 1, claimNonce: randomUUID(),
       };
       await ports.closeEvaluation(state, receipt.operationId, scope, 'EXPIRED', tx);
       await store.expirePendingInTransaction(state.userId, id, state.completedAt, receipt.operationId, tx);
@@ -252,7 +252,7 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
         const resolved = resolvePrivateAdmissionProof(authority, claim, prepared.intent, source.resolver, Date.now(), access.policyRevision);
         if (resolved.binding.requestIdentity !== prepared.requestIdentity) throw conflict();
         const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: resolved.flattenedMessages,
-          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
         if (Buffer.byteLength(body) > access.protocol.maxRequestBytes) throw unavailable();
         await store.bindAttemptInTransaction(scope, scopeOf(claim), receipt.operationId, attemptId, tx);
         work = { claim, prepared, proof: resolved.binding, body, cutoff: resolved.binding.deadlineAt };

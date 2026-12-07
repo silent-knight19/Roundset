@@ -180,7 +180,7 @@ export class PrivateGroqQuestionRuntime {
         const resolved = this.#proof(authority, claim, prepared.intent, sources.resolver);
         if (resolved.binding.requestIdentity !== prepared.requestIdentity) throw denied();
         const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: resolved.flattenedMessages,
-          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
         if (Buffer.byteLength(body) > this.#config.protocol.maxRequestBytes || cancellation?.aborted) throw denied();
         const updated = await this.#ports.fenceInterviewClaim(claim, tx);
         if (!sameClaim(claim, updated, 1, 1)) throw denied();
