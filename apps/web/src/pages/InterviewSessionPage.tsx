@@ -8,5 +8,5 @@ export function InterviewSessionPage() {
   const { client, scope, access } = useInterviewClient();
   const parsed = InterviewResourceIdSchema.safeParse(id);
   if (!parsed.success) return <Notice error>Invalid interview reference.</Notice>;
-  return <InterviewSession key={scope + ':' + parsed.data} client={client} id={parsed.data} processingApproved={access.allowed('interview')} loadVoiceRuntime={access.allowed('voice') ? access.loadVoiceRuntime : undefined} />;
+  return <InterviewSession key={scope + ':' + parsed.data} client={client} id={parsed.data} processingApproved={access.allowed('interview')} loadVoiceRuntime={access.allowed('voice') ? access.loadVoiceRuntime : undefined} integrityEnabled />;
 }
