@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import mongoose, { Types, type Connection } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { InterviewStore } from '../src/modules/interview/store.js';
+import { allocateRestrictedPlan, restrictedQuestion } from '../src/modules/ai/rubrics/restricted.js';
 import type { InterviewRecord, IdempotencyRecord } from '../src/modules/interview/storageSchemas.js';
 import { runAuthTransaction } from '../src/modules/auth/transaction.js';
 
@@ -136,6 +137,75 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-03 D-01 real replica-set storage', () =>
     await insert(fixture(a.userId));
     await expect(runAuthTransaction(conn, tx => service.replace(terminal, { ...ready, stateVersion: 3, publicSequence: 3 }, tx)))
       .rejects.toMatchObject({ statusCode: 409 });
+  });
+  it('real claim CAS increments attempt and internal version only, rollback preserves authority', async () => {
+    const a = fixture();
+    await insert(a);
+    const ready: InterviewRecord = { ...a, status: 'READY',
+      readyExpiresAt: new Date(a.createdAt.getTime() + 180_000),
+      stateVersion: 1, publicSequence: 1, generationEpoch: 1,
+      generationNeeded: { operationId: 'start', closedTurnId: null, slotVersion: 1, purpose: 'QUESTION' },
+      claim: { nonce: 'nonce', leaseUntil: new Date(a.createdAt.getTime() + 60_000),
+        deadlineAt: new Date(a.createdAt.getTime() + 90_000) } };
+    await runAuthTransaction(conn, tx => service.replace(a, ready, tx));
+    const expected = await runAuthTransaction(conn, tx => service.loadClaim(String(a.userId), a.interviewId, 'start', tx));
+    await expect(runAuthTransaction(conn, async tx => {
+      await service.fenceInterviewClaim(expected, tx);
+      throw new Error('account permit reservation rejected');
+    })).rejects.toMatchObject({ statusCode: 503 });
+    expect((await read(a)).attemptsUsedTotal).toBe(0);
+    const [first, secondResult] = await Promise.allSettled([
+      runAuthTransaction(conn, tx => service.fenceInterviewClaim(expected, tx)),
+      runAuthTransaction(other, tx => second.fenceInterviewClaim(expected, tx)),
+    ]);
+    expect([first, secondResult].filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect(await read(a)).toMatchObject({ attemptsUsedTotal: 1, stateVersion: 2, publicSequence: 1 });
+    await expect(runAuthTransaction(conn, tx => service.loadClaim(String(new Types.ObjectId()), a.interviewId, 'start', tx)))
+      .rejects.toMatchObject({ statusCode: 404 });
+    for (let i = 1; i < 5; i++) {
+      await runAuthTransaction(conn, async tx => {
+        const current = await service.loadClaim(String(a.userId), a.interviewId, 'start', tx);
+        await service.fenceInterviewClaim(current, tx);
+      });
+    }
+    await expect(runAuthTransaction(conn, async tx => service.fenceInterviewClaim(
+      await service.loadClaim(String(a.userId), a.interviewId, 'start', tx), tx))).rejects.toMatchObject({ statusCode: 409 });
+    expect(await read(a)).toMatchObject({ attemptsUsedTotal: 5, publicSequence: 1 });
+  });
+  it('persisted questions and finalized answers bind exact turn/owner; duplicate writes roll back', async () => {
+    const a = fixture();
+    await insert(a);
+    const ready: InterviewRecord = { ...a, status: 'READY', readyExpiresAt: new Date(a.createdAt.getTime() + 180_000),
+      stateVersion: 1, publicSequence: 1 };
+    await runAuthTransaction(conn, tx => service.replace(a, ready, tx));
+    const question = { userId: a.userId, interviewId: a.interviewId, questionId: 'q', turnId: 'turn',
+      operationId: 'start', proposal: restrictedQuestion(a.config, 0), provider: 'MOCK' as const,
+      modelId: 'test-only', version: 1, createdAt: new Date() };
+    const active: InterviewRecord = { ...ready, status: 'ACTIVE', planSnapshot: allocateRestrictedPlan(a.config),
+      startedAt: question.createdAt, effectiveDeadlineAt: new Date(question.createdAt.getTime() + 900_000),
+      hardExpiryAt: new Date(question.createdAt.getTime() + 900_000), stateVersion: 2, publicSequence: 2,
+      mainQuestions: 1, currentQuestionId: question.questionId };
+    await runAuthTransaction(conn, async tx => {
+      await service.replace(ready, active, tx);
+      await service.appendQuestion(question, tx);
+    });
+    await expect(runAuthTransaction(conn, tx => service.appendQuestion(question, tx))).rejects.toMatchObject({ statusCode: 409 });
+    const closed: InterviewRecord = { ...active, stateVersion: 3, publicSequence: 3, currentQuestionId: null,
+      finalizedAnswers: 1, generationNeeded: { operationId: 'advance', closedTurnId: 'turn', slotVersion: 3, purpose: 'QUESTION' } };
+    const response = { userId: a.userId, interviewId: a.interviewId, questionId: 'q', turnId: 'turn',
+      answerText: 'Synthetic answer', revision: 1, finalizedAt: new Date(), publicSequence: 3 };
+    await runAuthTransaction(conn, async tx => {
+      await service.replace(active, closed, tx);
+      await service.appendResponse(response, tx);
+    });
+    expect(await runAuthTransaction(other, tx => second.getFinalizedResponse(String(a.userId), a.interviewId, 'turn', tx)))
+      .toMatchObject({ answerText: response.answerText, revision: 1 });
+    await expect(runAuthTransaction(conn, tx => service.appendResponse({ ...response, answerText: 'altered' }, tx)))
+      .rejects.toMatchObject({ statusCode: 409 });
+    await expect(runAuthTransaction(conn, tx => service.appendResponse({ ...response, turnId: 'wrong' }, tx)))
+      .rejects.toMatchObject({ statusCode: 409 });
+    await expect(runAuthTransaction(conn, tx => service.getFinalizedResponse(String(new Types.ObjectId()), a.interviewId, 'turn', tx)))
+      .rejects.toMatchObject({ statusCode: 404 });
   });
   it('rejects invalid state, uninitialized access, and TTL index drift', async () => {
     const a = fixture();

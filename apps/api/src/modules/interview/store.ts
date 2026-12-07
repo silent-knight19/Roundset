@@ -1,5 +1,6 @@
 import { Types, type ClientSession, type Connection } from 'mongoose';
-import { InterviewResourceIdSchema } from '@roundset/contracts';
+import { InterviewResourceIdSchema, INTERVIEW_MVP_POLICY as P } from '@roundset/contracts';
+import type { InterviewClaimSnapshot, PrivateAdmissionTransactionPorts } from '../ai/privateAdmission.js';
 import { HttpError, ServiceUnavailableError } from '../../core/errors.js';
 import { InterviewRecordSchema, QuestionRecordSchema, ResponseRecordSchema, InterviewEventSchema,
   IdempotencyRecordSchema, type InterviewRecord, type QuestionRecord, type ResponseRecord,
@@ -128,6 +129,57 @@ export class InterviewStore {
     }, after, { session: tx });
     if (result.modifiedCount !== 1) conflict();
   }
+  /** Storage-level port, test only. Caller must apply P2 and provider consent
+   * fences and account permit admission in the same transaction. */
+  readonly loadClaim: PrivateAdmissionTransactionPorts['loadClaim'] = async (userId, interviewId, operationId, tx) => {
+    const row = await this.get(userId, interviewId, tx);
+    const intent = row.generationNeeded, claim = row.claim;
+    const now = Date.now();
+    if ((row.status !== 'READY' && row.status !== 'ACTIVE') || !intent || !claim ||
+        intent.operationId !== operationId || intent.purpose === 'EVALUATION' ||
+        now >= claim.leaseUntil.getTime() || now >= claim.deadlineAt.getTime()) conflict();
+    const cutoff = row.status === 'READY' ?
+      Math.min(row.reservationExpiresAt.getTime(), row.periodEndAt.getTime(), row.readyExpiresAt?.getTime() ?? 0) :
+      Math.min(row.hardExpiryAt?.getTime() ?? 0, row.effectiveDeadlineAt?.getTime() ?? 0);
+    if (claim.deadlineAt.getTime() > cutoff || now >= cutoff) conflict();
+    if (row.status === 'READY' && !['PLAN', 'QUESTION', 'START_BUNDLE'].includes(intent.purpose)) conflict();
+    return { userId, interviewId, operationId, status: row.status, generationEpoch: row.generationEpoch,
+      claimNonce: claim.nonce, stateVersion: row.stateVersion, leaseUntil: claim.leaseUntil.getTime(),
+      deadlineAt: claim.deadlineAt.getTime(), purpose: intent.purpose, attemptsUsed: row.attemptsUsedTotal };
+  };
+
+  readonly fenceInterviewClaim: PrivateAdmissionTransactionPorts['fenceInterviewClaim'] = async (expected, tx) => {
+    const actual = await this.loadClaim(expected.userId, expected.interviewId, expected.operationId, tx);
+    const keys: (keyof InterviewClaimSnapshot)[] = ['userId', 'interviewId', 'operationId', 'status',
+      'generationEpoch', 'claimNonce', 'stateVersion', 'leaseUntil', 'deadlineAt', 'purpose', 'attemptsUsed'];
+    if (keys.some(key => expected[key] !== actual[key]) ||
+        actual.attemptsUsed >= P.maxProviderAttempts - 1) conflict();
+    const now = new Date();
+    const result = await this.collection<InterviewRecord>('interviews').updateOne({
+      ...scope(actual.userId, actual.interviewId), slotActive: true, status: actual.status,
+      stateVersion: actual.stateVersion, generationEpoch: actual.generationEpoch,
+      attemptsUsedTotal: actual.attemptsUsed, 'generationNeeded.operationId': actual.operationId,
+      'generationNeeded.purpose': actual.purpose, 'claim.nonce': actual.claimNonce,
+      'claim.leaseUntil': { $eq: new Date(actual.leaseUntil), $gt: now },
+      'claim.deadlineAt': { $eq: new Date(actual.deadlineAt), $gt: now },
+    }, { $inc: { stateVersion: 1, attemptsUsedTotal: 1 } }, { session: tx });
+    if (result.modifiedCount !== 1) conflict();
+    return { ...actual, stateVersion: actual.stateVersion + 1, attemptsUsed: actual.attemptsUsed + 1 };
+  };
+
+  /** Bounded immutable response source lookup; exact version mapping remains
+   * the admitted resolver's responsibility. No transcript is logged. */
+  async getFinalizedResponse(userId: string, interviewId: string, turnId: string, tx: ClientSession): Promise<ResponseRecord> {
+    this.transaction(tx);
+    if (typeof turnId !== 'string' || !InterviewResourceIdSchema.safeParse(turnId).success) missing();
+    await this.get(userId, interviewId, tx);
+    const row = await this.collection<ResponseRecord>('responses').findOne({
+      ...scope(userId, interviewId), turnId,
+    }, { session: tx });
+    if (!row) missing();
+    return ResponseRecordSchema.parse(withoutMongoId(row));
+  }
+
   async appendQuestion(row: QuestionRecord, tx: ClientSession): Promise<void> {
     this.transaction(tx);
     const q = QuestionRecordSchema.parse(row);
