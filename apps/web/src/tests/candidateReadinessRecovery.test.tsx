@@ -51,4 +51,19 @@ describe('candidate readiness and evaluation recovery', () => {
     expect(screen.queryByText(/Evaluation outcome is unconfirmed/)).toBeNull();
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+
+  it('reconciles expired evaluation work without requesting new inference', async () => {
+    const { client, fetcher } = fixture();
+    const fresh = { ...completed, version: 5 };
+    const reconciled = { ...fresh, version: 6 };
+    fetcher.mockResolvedValueOnce(response(completed)).mockResolvedValueOnce(response({ status: 'PENDING', overallScore: null }))
+      .mockResolvedValueOnce(response(fresh))
+      .mockResolvedValueOnce(response({ interview: reconciled, reconciliationAction: 'TERMINAL' }))
+      .mockResolvedValueOnce(response({ status: 'UNAVAILABLE', overallScore: null }));
+    render(<MemoryRouter><InterviewResult client={client} id="fixture" processingApproved={false} /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Reconcile evaluation' }));
+    await screen.findByText(/Evaluation is unavailable. No score has been assigned/);
+    expect(fetcher.mock.calls.filter(call => call[1]?.method === 'POST').map(call => call[0])).toEqual(['/api/v1/interviews/fixture/reconcile']);
+    expect(JSON.parse(String(fetcher.mock.calls[3]?.[1]?.body))).toEqual({ expectedVersion: 5 });
+  });
 });
