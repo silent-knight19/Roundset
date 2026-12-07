@@ -18,6 +18,9 @@ type MainInput = Parameters<typeof prepareMainQuestion>[1];
 type FollowInput = Parameters<typeof prepareFollowUp>[1];
 type Metadata = MainInput['metadata'];
 type Proposal = QuestionProposalV1 | FollowUpProposalV1;
+export interface PrivateGenerationCommand {
+  interviewId: string; operationId: string; generationEpoch: number; claimNonce: string; expectedStateVersion: number;
+}
 type GenerationSources =
   | { kind: 'QUESTION'; history: AuthoritativeGenerationHistory;
       input: Omit<MainInput, 'metadata' | 'now'>; resolver: AuthoritativeSourceResolver }
@@ -134,9 +137,11 @@ export class PrivateGroqQuestionRuntime {
   /** Called with already authenticated server claims and durable operation ID.
    * Returns only after the authoritative publication transaction commits. No
    * model proposal is returned on stale/uncertain publication. */
-  async generateAndPublish(claimsRaw: AccessTokenPayload, interviewId: string, operationId: string, cancellation?: AbortSignal): Promise<void> {
+  async generateAndPublish(claimsRaw: AccessTokenPayload, commandRaw: PrivateGenerationCommand, cancellation?: AbortSignal): Promise<void> {
     this.#check();
     const claims = structuredClone(claimsRaw);
+    const command = structuredClone(commandRaw);
+    const { interviewId, operationId } = command;
     const attemptId = randomUUID();
     const started = Date.now();
     let admission: Admission | undefined;
@@ -153,7 +158,8 @@ export class PrivateGroqQuestionRuntime {
         const authority = await this.#authority(claims, tx);
         const claim = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);
         if (claim.userId !== claims.sub || claim.interviewId !== interviewId || claim.operationId !== operationId ||
-            claim.attemptsUsed >= P.maxProviderAttempts - 1 ||
+            claim.generationEpoch !== command.generationEpoch || claim.claimNonce !== command.claimNonce ||
+            claim.stateVersion !== command.expectedStateVersion || claim.attemptsUsed >= P.maxProviderAttempts - 1 ||
             !['QUESTION', 'FOLLOW_UP', 'START_BUNDLE'].includes(claim.purpose)) throw denied();
         const cutoff = Math.min(claim.deadlineAt, claim.leaseUntil, started + this.#config.protocol.timeoutMs);
         const metadata: Metadata = { authenticatedUserId: claims.sub, interviewId, operationId,
