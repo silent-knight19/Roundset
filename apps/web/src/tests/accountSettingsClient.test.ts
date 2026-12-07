@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { acceptAccountConsent, exportAccountData, listAccountSessions, patchAccountProfile, requestAccountDeletion, revokeAccountSession } from '../lib/auth/authClient';
+import { acceptAccountConsent, changeAccountPassword, exportAccountData, listAccountSessions, patchAccountProfile, requestAccountDeletion, revokeAccountSession } from '../lib/auth/authClient';
 const original = globalThis.fetch;
 const meta = { requestId: '00000000-0000-4000-8000-000000000001' };
 const token = 'test.access.token';
@@ -37,6 +37,23 @@ describe('P2-FE-04 account transport', () => {
     expect((await revokeAccountSession(token, 'sess-other', { reauthTicket: 'test-ticket' })).kind).toBe('success');
     expect(mock).toHaveBeenCalledTimes(1);
     expect(mock).toHaveBeenCalledWith('/api/v1/auth/sessions/sess-other/revoke', expect.objectContaining({ body: JSON.stringify({ reauthTicket: 'test-ticket' }) }));
+  });
+  it('validates password change and sends only approved proof and new password', async () => {
+    const mock = response(204, {});
+    expect((await changeAccountPassword(token, { newPassword: 'short', reauthTicket: 'test-ticket' })).kind).toBe('invalid_input');
+    expect(mock).not.toHaveBeenCalled();
+    const input = { newPassword: 'synthetic-new-password', reauthTicket: 'test-ticket' };
+    expect((await changeAccountPassword(token, input)).kind).toBe('success');
+    expect(mock).toHaveBeenCalledTimes(1);
+    expect(mock).toHaveBeenCalledWith('/api/v1/auth/password/change', expect.objectContaining({
+      method: 'POST', body: JSON.stringify(input), cache: 'no-store', credentials: 'same-origin',
+      headers: expect.objectContaining({ Authorization: 'Bearer ' + token }),
+    }));
+  });
+  it('does not accept a different success status for password change', async () => {
+    const mock = response(200, {});
+    expect((await changeAccountPassword(token, { newPassword: 'synthetic-new-password', reauthTicket: 'test-ticket' })).kind).toBe('uncertain');
+    expect(mock).toHaveBeenCalledTimes(1);
   });
   it('does not accept malformed or completed deletion receipts', async () => {
     const mock = response(202, { status: 'DELETED', requestedAt: '2026-12-07T00:00:00.000Z' });

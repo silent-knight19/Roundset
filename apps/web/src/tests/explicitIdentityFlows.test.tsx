@@ -538,6 +538,49 @@ describe('P2-FE-04 account management UI', () => {
     expect(screen.queryByText('Email: ' + user.email + ' · Verified')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Request account deletion' })).toBeNull();
   });
+  function fillPasswordChange(confirmation = 'synthetic-new-password') {
+    fireEvent.change(screen.getByLabelText('Current password'), { target: { value: 'synthetic-current-password' } });
+    fireEvent.change(screen.getByLabelText('New password', { exact: true }), { target: { value: 'synthetic-new-password' } });
+    fireEvent.change(screen.getByLabelText('Confirm new password'), { target: { value: confirmation } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm request' }));
+  }
+  it('requires matching new passwords before proof and uses terminal action-bound flow once', async () => {
+    const fetch = settingsFetch(url => url === '/api/v1/auth/reauth' ? response(200, ticketData()) :
+      url === '/api/v1/auth/password/change' ? response(204) : rejection(503, 'SERVICE_UNAVAILABLE'));
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Change password' }));
+    fillPasswordChange('not-matching');
+    await screen.findByText('Passwords do not match.');
+    expect(fetch.mock.calls.some(([url]) => url === '/api/v1/auth/reauth')).toBe(false);
+    fillPasswordChange();
+    await screen.findByText('Password changed. All sessions were revoked. Sign in again.');
+    expect(requestBody(fetch.mock.calls.find(([url]) => url === '/api/v1/auth/reauth')!)).toEqual({ action: 'CHANGE_PASSWORD', method: 'PASSWORD', password: 'synthetic-current-password' });
+    expect(requestBody(fetch.mock.calls.find(([url]) => url === '/api/v1/auth/password/change')!)).toEqual({ reauthTicket: ticket, newPassword: 'synthetic-new-password' });
+    expect(fetch.mock.calls.filter(([url]) => url === '/api/v1/auth/password/change')).toHaveLength(1);
+    assertNoPersistedSecrets();
+  });
+  it('does not change password if recent password proof is rejected', async () => {
+    const fetch = settingsFetch(url => url === '/api/v1/auth/reauth' ? rejection(401, 'INVALID_CREDENTIALS') : rejection(503, 'SERVICE_UNAVAILABLE'));
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Change password' }));
+    fillPasswordChange();
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => url === '/api/v1/auth/reauth')).toBe(true));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Change password' }).hasAttribute('disabled')).toBe(false));
+    expect(fetch.mock.calls.some(([url]) => url === '/api/v1/auth/password/change')).toBe(false);
+    expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBeNull();
+    assertNoPersistedSecrets();
+  });
+  it('keeps an unresolved password change blocked after a lost response', async () => {
+    const fetch = settingsFetch(url => url === '/api/v1/auth/reauth' ? response(200, ticketData()) :
+      url === '/api/v1/auth/password/change' ? Promise.reject(new Error('simulated lost response')) : rejection(503, 'SERVICE_UNAVAILABLE'));
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Change password' }));
+    fillPasswordChange();
+    await screen.findByText('Account operation outcome is unconfirmed. Do not retry the same proof.');
+    expect(fetch.mock.calls.filter(([url]) => url === '/api/v1/auth/password/change')).toHaveLength(1);
+    expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBe('pending');
+    assertNoPersistedSecrets();
+  });
   it('requires action-bound recent proof for another device', async () => {
     const fetch = settingsFetch(url => url === '/api/v1/auth/reauth' ? response(200, ticketData()) :
       url === '/api/v1/auth/sessions/session-other/revoke' ? response(204) : rejection(503, 'SERVICE_UNAVAILABLE'));
