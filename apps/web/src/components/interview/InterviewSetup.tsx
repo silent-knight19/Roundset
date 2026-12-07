@@ -27,6 +27,7 @@ export function InterviewSetup({ client, processingApproved, voiceRuntimeAvailab
   const [uncertainRevision, setUncertainRevision] = useState(0);
   const pendingCreate = useRef<InterviewOperation<CreateInterviewResponse['data']> | null>(null);
   const [recoveryId, setRecoveryId] = useState<string | null>(null);
+  const [cooldownUntil, setCooldownUntil] = useState<string | null>(null);
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => { operation.current?.abort(); operation.current = null; pendingCreate.current = null; }, []);
   const load = useCallback(async (signal: AbortSignal) => {
@@ -36,8 +37,9 @@ export function InterviewSetup({ client, processingApproved, voiceRuntimeAvailab
   const readiness = useCandidateLoad(client, load, revision);
   const active = readiness.kind === 'ready' ? readiness.data.history.items.find(item => recoverable(item.status)) : undefined;
   const activeId = recoveryId ?? active?.interviewId;
+  const cooldownActive = cooldownUntil !== null && Date.parse(cooldownUntil) > Date.now();
   const approved = processingApproved && (config.mode === 'TEXT' || voiceRuntimeAvailable);
-  const allowed = approved && !busy && !uncertain && !activeId && readiness.kind === 'ready' &&
+  const allowed = approved && !busy && !uncertain && !activeId && !cooldownActive && readiness.kind === 'ready' &&
     readiness.data.entitlement.available > 0 && InterviewConfigSchema.safeParse(config).success;
   const canRetry = approved && uncertain && revision > uncertainRevision && !busy && !activeId &&
     readiness.kind === 'ready' && readiness.data.entitlement.available > 0 && pendingCreate.current !== null;
@@ -65,6 +67,7 @@ export function InterviewSetup({ client, processingApproved, voiceRuntimeAvailab
           pendingCreate.current = null;
         }
         if (failure.details && 'activeInterviewId' in failure.details) setRecoveryId(failure.details.activeInterviewId);
+        if (failure.details && 'cooldownUntil' in failure.details) setCooldownUntil(failure.details.cooldownUntil);
       }
     } finally {
       if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
@@ -86,6 +89,7 @@ export function InterviewSetup({ client, processingApproved, voiceRuntimeAvailab
           <div className="grid gap-3 sm:grid-cols-2">{(['TEXT', 'VOICE'] as const).map(mode => <label key={mode} className="flex items-start gap-3 rounded-lg border border-slate-200 p-4"><input type="radio" name="answer-mode" checked={config.mode === mode} onChange={() => setConfig(previous => ({ ...previous, mode }))} className="mt-1" /><span><span className="block text-sm font-semibold">{readable(mode)}</span><span className="text-xs text-slate-600">{mode === 'TEXT' ? 'Type and explicitly submit answers.' : voiceRuntimeAvailable ? 'Speak or type; submit your corrected answer explicitly.' : 'Voice integration is not enabled.'}</span></span></label>)}</div>
         </fieldset>
         {error && <Notice error>{error}</Notice>}
+        {cooldownActive && <Notice error>Integrity cooldown is active until {new Date(cooldownUntil!).toLocaleTimeString()}.</Notice>}
         {uncertain && <Notice error>Creation outcome is unconfirmed. Refresh readiness to locate any server-owned reservation. If no reservation is visible and a credit remains, only the identical reservation request can be retried.</Notice>}
         {activeId && <Notice>Recoverable interview found. <Link className="font-semibold underline" to={'/interview/' + activeId}>Open interview</Link>.</Notice>}
         <button className={primary} disabled={!allowed} type="submit">{busy ? 'Reserving interview…' : 'Continue to preflight'}</button>

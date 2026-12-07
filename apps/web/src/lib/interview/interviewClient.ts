@@ -21,6 +21,8 @@ export class InterviewClientError extends Error {
       code === 'QUOTA_EXHAUSTED' ? 'Your monthly interview credit is exhausted.' :
       code === 'ACTIVE_INTERVIEW_EXISTS' ? 'An interview already exists. Recover it before starting another.' :
       code === 'AI_PRIVACY_INELIGIBLE' ? 'Required processing permission is unavailable.' :
+      code === 'INTEGRITY_COOLDOWN_ACTIVE' ? 'Integrity cooldown is active. Wait until the cooldown period expires before starting a new interview.' :
+      code === 'INTEGRITY_RECOVERY_REQUIRED' ? 'Restore required devices and fullscreen, then await server confirmation before continuing.' :
       code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'This interview is unavailable to your current session.' :
       code === 'AUTH_RATE_LIMITED' || code === 'AI_RATE_LIMITED' ? 'The service is temporarily rate limited. Check server state before trying again.' :
       code === 'INTERVIEW_EXPIRED' || code === 'RESERVATION_EXPIRED' ? 'This interview or reservation has expired.' :
@@ -130,9 +132,9 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       if (failure.success && reply.status >= 400 && reply.status <= 499) {
         const { code, details } = failure.data.error;
         if (reply.status === 401 && code === 'AUTH_REQUIRED') throw new InterviewClientError('auth', code);
-        if (reply.status === 403 && ['FORBIDDEN', 'AI_PRIVACY_INELIGIBLE'].includes(code)) {
+        if (reply.status === 403 && ['FORBIDDEN', 'AI_PRIVACY_INELIGIBLE', 'INTEGRITY_COOLDOWN_ACTIVE'].includes(code)) {
           if (code === 'AI_PRIVACY_INELIGIBLE') options.onPrivacyRejected?.();
-          throw new InterviewClientError('rejected', code);
+          throw new InterviewClientError('rejected', code, details);
         }
         if (mutation && ['REQUEST_IN_PROGRESS', 'RECONCILIATION_PENDING', 'REPLAY_CONFLICT', 'INTERVIEW_STATE_CONFLICT'].includes(code)) {
           throw new InterviewClientError('uncertain', code, details);
@@ -140,7 +142,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
         // Only recognized definitive rejections are surfaced as such.
         if ((reply.status === 400 && code === 'INVALID_INPUT') ||
             (reply.status === 404 && code === 'NOT_FOUND') ||
-            (reply.status === 409 && ['ACTIVE_INTERVIEW_EXISTS', 'INTERVIEW_EXPIRED', 'RESERVATION_EXPIRED', 'INTERVIEW_ALREADY_STARTED', 'QUOTA_EXHAUSTED'].includes(code)) ||
+            (reply.status === 409 && ['ACTIVE_INTERVIEW_EXISTS', 'INTERVIEW_EXPIRED', 'RESERVATION_EXPIRED', 'INTERVIEW_ALREADY_STARTED', 'QUOTA_EXHAUSTED', 'INTEGRITY_RECOVERY_REQUIRED'].includes(code)) ||
             (reply.status === 429 && ['QUOTA_EXHAUSTED', 'AUTH_RATE_LIMITED', 'AI_RATE_LIMITED'].includes(code))) {
           throw new InterviewClientError('rejected', code, details);
         }
@@ -190,6 +192,8 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
     snapshot: (id: string, signal?: AbortSignal) => get(interview(id), c.GetInterviewResponseSchema, signal),
     next: (id: string, signal?: AbortSignal) => get(interview(id) + '/next', c.GetInterviewNextResponseSchema, signal),
     result: (id: string, signal?: AbortSignal) => get(interview(id) + '/result', c.GetInterviewResultResponseSchema, signal),
+    getIntegrity: (id: string, signal?: AbortSignal) => get(interview(id) + '/integrity', c.GetIntegrityStatusResponseSchema, signal),
+    observeIntegrity: (id: string, input: c.SubmitIntegrityObservationRequest) => command(interview(id) + '/integrity', input, c.SubmitIntegrityObservationRequestSchema, [spec(200, c.SubmitIntegrityObservationResponseSchema)]),
     create: (input: c.CreateInterviewRequest) => command('/interviews', input, c.CreateInterviewRequestSchema, [spec(201, c.CreateInterviewResponseSchema)]),
     preflight: (id: string, input: c.PreflightInterviewRequest) => command(interview(id) + '/preflight', input, c.PreflightInterviewRequestSchema, [spec(200, c.PreflightInterviewResponseSchema)]),
     start: (id: string, input: c.StartInterviewRequest) => command<c.StartInterviewRequest, Start>(interview(id) + '/start', input, c.StartInterviewRequestSchema, [spec(200, c.StartInterviewResponseSchema), spec(202, c.StartInterviewPendingResponseSchema)]),
