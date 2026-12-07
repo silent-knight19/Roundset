@@ -341,6 +341,7 @@ export class RuntimeProviderBudgetLedger {
     confirmedAdmissions.set(committed, { fixture: this.#fixture, policyVersion: this.policyVersion });
     return committed;
   }
+  assertSyntheticDispatchEnabled(): void { this.#check(); }
   async claimSyntheticSend(binding: BudgetPermit) {
     this.#check();
     const confirmed = confirmedAdmissions.get(binding);

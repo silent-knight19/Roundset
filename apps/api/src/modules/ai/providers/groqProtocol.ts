@@ -4,15 +4,15 @@ import { SanitizedAiError, type GenerationIntent, type NormalizedGenerationResul
 import { resolveAndAuthorizeSourceManifest, type AuthoritativeSourceResolver } from '../provenance.js';
 
 export const GROQ_MODEL_ID = 'qwen/qwen3.8-27b';
-const endpoint = 'https://api.groq.com/openai/v1/chat/completions';
-const configSchema = z.object({
+export const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
+export const GroqProtocolConfigSchema = z.object({
   provider: z.literal('GROQ'), modelId: z.literal(GROQ_MODEL_ID),
   timeoutMs: z.number().int().min(1).max(90_000),
   maxRequestBytes: z.number().int().min(1).max(256_000),
   maxResponseBytes: z.number().int().min(1).max(256_000),
   maxOutputTokens: z.number().int().min(1).max(32_768),
 }).strict();
-export type GroqProtocolConfig = z.infer<typeof configSchema>;
+export type GroqProtocolConfig = z.infer<typeof GroqProtocolConfigSchema>;
 
 const tokenCount = z.number().int().min(0).max(1_000_000_000);
 const responseSchema = z.object({
@@ -64,7 +64,7 @@ export function parseGroqProtocolResult<T>(raw: unknown, validate: (raw: unknown
   };
 }
 
-async function readBounded(response: Response, max: number): Promise<unknown> {
+export async function readGroqResponseBounded(response: Response, max: number): Promise<unknown> {
   const declared = response.headers.get('content-length');
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) throw invalid();
   if (!response.body) throw invalid();
@@ -92,7 +92,7 @@ export async function runGroqProtocolFixture<T>(rawConfig: unknown, intent: Gene
   validate: (raw: unknown) => T, cancellation?: AbortSignal,
 ): Promise<NormalizedGenerationResult<T>> {
   if (process.env.NODE_ENV !== 'test') throw unavailable();
-  const cfg = configSchema.safeParse(rawConfig);
+  const cfg = GroqProtocolConfigSchema.safeParse(rawConfig);
   if (!cfg.success) throw unavailable();
   const c = cfg.data;
   const request = structuredClone(intent);
@@ -146,12 +146,12 @@ export async function runGroqProtocolFixture<T>(rawConfig: unknown, intent: Gene
       if (signal.aborted) throw abortError();
       await deps.claimMockSend(permit);
       if (signal.aborted || deps.now() >= cutoff || deps.now() >= permit.permitNotAfter) throw abortError();
-      const response = await deps.transport({ url: endpoint, body, signal });
+      const response = await deps.transport({ url: GROQ_ENDPOINT, body, signal });
       if (signal.aborted || deps.now() >= cutoff) throw abortError();
       const retryable = request.attemptNo < INTERVIEW_MVP_POLICY.maxProviderAttempts && deps.now() < deadline;
       if (response.status === 429) throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq fixture rate limited', retryable);
       if (!response.ok) throw new SanitizedAiError('AI_PROVIDER_UNAVAILABLE', 'Groq fixture unavailable', retryable && response.status >= 500);
-      const result = parseGroqProtocolResult(await readBounded(response, c.maxResponseBytes), validate);
+      const result = parseGroqProtocolResult(await readGroqResponseBounded(response, c.maxResponseBytes), validate);
       if (signal.aborted || deps.now() >= cutoff) throw abortError();
       return { ...result, provider: 'GROQ' as const, modelId: GROQ_MODEL_ID,
         attemptId: request.attemptId, latencyMs: Math.max(0, deps.now() - start) };
