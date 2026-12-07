@@ -14,7 +14,7 @@ type TerminalResult = FreeInterviewResultData & { status: 'AVAILABLE' | 'UNAVAIL
 interface EvaluationRecord extends CompletedEvaluationScope {
   _id: string; questionId: '__aggregate__'; version: 'restricted-grouped-v1'; operationId: string;
   idempotencyKey: string; expectedVersion: number; deadlineAt: number; claimedAt: number;
-  admittedAttemptId?: string; admittedStateVersion?: number;
+  admittedAttemptId?: string; admittedStateVersion?: number; sendStateVersion?: number;
   committedAt?: number; result: FreeInterviewResultData;
 }
 export type EvaluationClaimResult =
@@ -79,6 +79,10 @@ export class DurableEvaluationStore {
     if (!now.success) throw denied();
     return now.data;
   }
+  assertCompositionConnection(connection: Connection): void {
+    this.#check();
+    if (connection !== this.#connection) throw denied();
+  }
   private key(interviewId: string) { return 'free-evaluation-v1:' + interviewId; }
   private replay(row: EvaluationRecord, now: number): EvaluationClaimResult {
     if (row.result.status === 'PENDING') return { kind: 'PENDING', operationId: row.operationId, deadlineAt: row.deadlineAt };
@@ -132,6 +136,34 @@ export class DurableEvaluationStore {
     { $set: { admittedAttemptId: attemptId, admittedStateVersion: updated.stateVersion } }, { session });
     if (write.modifiedCount !== 1) throw conflict();
   }
+  /** Called in the SAME fresh authorization + completed-claim write fence +
+   * durable send-claim transaction. Advance only once, without a new attempt. */
+  async bindSendVersionInTransaction(originalRaw: CompletedEvaluationScope, updatedRaw: CompletedEvaluationScope,
+    operationId: string, attemptId: string, session: ClientSession): Promise<void> {
+    const now = this.#check(session); const original = parseScope(originalRaw); const updated = parseScope(updatedRaw);
+    if (updated.userId !== original.userId || updated.interviewId !== original.interviewId ||
+        updated.completedAt !== original.completedAt || updated.generationEpoch !== original.generationEpoch ||
+        updated.claimNonce !== original.claimNonce || updated.stateVersion !== original.stateVersion + 1) throw conflict();
+    const write = await this.rows.updateOne({ _id: this.key(original.interviewId), userId: original.userId,
+      operationId, completedAt: original.completedAt, generationEpoch: original.generationEpoch,
+      claimNonce: original.claimNonce, admittedStateVersion: original.stateVersion,
+      admittedAttemptId: attemptId, sendStateVersion: { $exists: false },
+      'result.status': 'PENDING', deadlineAt: { $gt: now } },
+    { $set: { sendStateVersion: updated.stateVersion } }, { session });
+    if (write.modifiedCount !== 1) throw conflict();
+  }
+
+  /** Only a fenced completed-interview reconciliation may call this. It
+   * cannot re-admit, overwrite a terminal result, or produce a score. */
+  async expirePendingInTransaction(userId: string, interviewId: string, completedAt: number,
+    operationId: string, session: ClientSession): Promise<void> {
+    const now = this.#check(session);
+    const write = await this.rows.updateOne({ _id: this.key(interviewId), userId, completedAt, operationId,
+      'result.status': 'PENDING', deadlineAt: { $lte: now } },
+    { $set: { result: { status: 'UNAVAILABLE', overallScore: null }, committedAt: now } }, { session });
+    if (write.modifiedCount !== 1) throw conflict();
+  }
+
   /** Caller performs current P2 + completed-interview publication CAS first.
    * The original claim binding is immutable. No stale/future score can publish.
    * An expired claim may only close as UNAVAILABLE. */
@@ -143,14 +175,15 @@ export class DurableEvaluationStore {
       operationId, completedAt: scope.completedAt, generationEpoch: scope.generationEpoch,
       claimNonce: scope.claimNonce }, { session });
     if (!row || now < row.claimedAt || (now >= row.deadlineAt && result.status !== 'UNAVAILABLE') ||
-        scope.stateVersion !== (row.admittedStateVersion ?? row.stateVersion) ||
+        scope.stateVersion !== (row.sendStateVersion ?? row.admittedStateVersion ?? row.stateVersion) ||
         attemptId !== row.admittedAttemptId ||
         (result.status === 'AVAILABLE' && row.admittedAttemptId === undefined)) return false;
     if (row.result.status !== 'PENDING') return JSON.stringify(terminal(row.result)) === JSON.stringify(result);
     const write = await this.rows.updateOne({ _id: row._id, operationId, userId: scope.userId,
       'result.status': 'PENDING', generationEpoch: scope.generationEpoch, claimNonce: scope.claimNonce,
       stateVersion: row.stateVersion, ...(row.admittedAttemptId === undefined ? { admittedAttemptId: { $exists: false } }
-        : { admittedAttemptId: row.admittedAttemptId, admittedStateVersion: row.admittedStateVersion }) }, { $set: { result, committedAt: now } }, { session });
+        : { admittedAttemptId: row.admittedAttemptId, admittedStateVersion: row.admittedStateVersion }),
+      ...(row.sendStateVersion === undefined ? { sendStateVersion: { $exists: false } } : { sendStateVersion: row.sendStateVersion }) }, { $set: { result, committedAt: now } }, { session });
     return write.modifiedCount === 1;
   }
   /** Owner-scoped aggregate only; caller must authorize the current completed

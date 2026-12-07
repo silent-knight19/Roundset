@@ -46,6 +46,19 @@ export interface GroqFixtureDependencies {
   now(): number;
 }
 
+/** Terminal usage is independent of question/evaluation output validity.
+ * Only an exact-model terminal envelope with internally consistent counts
+ * can establish a measured overrun. No unknown response is credited. */
+export function knownGroqTerminalTokens(raw: unknown): number | undefined {
+  const terminal = responseSchema.safeParse(raw);
+  if (!terminal.success) return undefined;
+  const choice = terminal.data.choices[0];
+  const usage = terminal.data.usage;
+  if (!choice || !['stop', 'length'].includes(choice.finish_reason) || !usage ||
+      usage.prompt_tokens + usage.completion_tokens !== usage.total_tokens) return undefined;
+  return usage.total_tokens;
+}
+
 export function parseGroqProtocolResult<T>(raw: unknown, validate: (raw: unknown) => T) {
   const parsed = responseSchema.safeParse(raw);
   if (!parsed.success) throw invalid();

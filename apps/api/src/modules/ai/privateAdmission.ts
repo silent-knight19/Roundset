@@ -25,6 +25,11 @@ export interface InterviewClaimSnapshot {
   purpose: GenerationIntent['purpose']; attemptsUsed: number;
 }
 
+export interface CompletedEvaluationClaimSnapshot extends Omit<InterviewClaimSnapshot, 'status' | 'purpose'> {
+  status: 'COMPLETED'; purpose: 'EVALUATION'; completedAt: number;
+}
+export type PrivateRuntimeClaim = InterviewClaimSnapshot | CompletedEvaluationClaimSnapshot;
+
 export interface PrivateAdmissionProof {
   userId: string; sessionId: string; sessionEpoch: number;
   consentRevision: string; policyRevision: string;
@@ -55,12 +60,12 @@ export interface PrivateAdmissionTransactionPorts {
     intent: GenerationIntent, session: ClientSession): Promise<CommittedPrivatePermit>;
 }
 
-function fixtureProof(authority: PrivateAuthoritySnapshot, claim: InterviewClaimSnapshot,
+function privateProof(authority: PrivateAuthoritySnapshot, claim: PrivateRuntimeClaim,
   intent: GenerationIntent, resolver: AuthoritativeSourceResolver, now: number,
-  policyRevision: string): PrivateAdmissionProof {
-  // Deliberately not a production authorization path.
-  if (process.env.NODE_ENV !== 'test') throw denied();
+  policyRevision: string) {
+  // Pure proof validation only; runtime must perform actual transactional fences.
   const consent = authority.providerConsent;
+  const evaluation = claim.status === 'COMPLETED' && claim.purpose === 'EVALUATION' && intent.purpose === 'EVALUATION';
   const deadline = Math.min(claim.leaseUntil, claim.deadlineAt, Date.parse(intent.absoluteDeadlineAt));
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(deadline) || now >= deadline ||
       !Number.isSafeInteger(authority.tokenExpiresAt) || !Number.isSafeInteger(authority.sessionExpiresAt) ||
@@ -69,14 +74,17 @@ function fixtureProof(authority: PrivateAuthoritySnapshot, claim: InterviewClaim
       !Number.isSafeInteger(authority.sessionEpoch) || authority.sessionEpoch < 1 ||
       authority.userId !== claim.userId || claim.interviewId !== intent.interviewId ||
       claim.operationId !== intent.operationId || claim.generationEpoch !== intent.generationEpoch ||
-      claim.purpose !== intent.purpose || !PHASE4_ALLOWED_PURPOSES.has(intent.purpose) || !claim.claimNonce ||
+      (claim.purpose !== intent.purpose && !(claim.status === 'READY' && claim.purpose === 'START_BUNDLE' && intent.purpose === 'QUESTION')) ||
+      (!evaluation && !PHASE4_ALLOWED_PURPOSES.has(intent.purpose)) || !claim.claimNonce ||
       !Number.isSafeInteger(claim.stateVersion) || claim.stateVersion < 0 ||
       !Number.isSafeInteger(claim.generationEpoch) || claim.generationEpoch < 0 ||
       !Number.isSafeInteger(claim.attemptsUsed) || claim.attemptsUsed < 0 ||
       claim.attemptsUsed > INTERVIEW_MVP_POLICY.maxProviderAttempts ||
       !Number.isSafeInteger(intent.attemptNo) || intent.attemptNo < 1 ||
       intent.attemptNo > INTERVIEW_MVP_POLICY.maxProviderAttempts || !intent.attemptId ||
-      (claim.status !== 'READY' && claim.status !== 'ACTIVE') ||
+      (claim.status !== 'READY' && claim.status !== 'ACTIVE' && !evaluation) ||
+      (claim.status === 'COMPLETED' && (!Number.isSafeInteger(claim.completedAt) || now < claim.completedAt ||
+        claim.deadlineAt > claim.completedAt + 90000)) ||
       (claim.status === 'READY' && !['PLAN', 'QUESTION', 'START_BUNDLE'].includes(intent.purpose)) ||
       consent.withdrawn || consent.provider !== 'GROQ' || consent.modelId !== modelId ||
       !policyRevision || consent.policyRevision !== policyRevision || !consent.consentRevision) throw denied();
@@ -103,19 +111,27 @@ function fixtureProof(authority: PrivateAuthoritySnapshot, claim: InterviewClaim
   }, resolver);
   if (proof.canonicalDataClasses.length !== 1 || proof.canonicalDataClasses[0] !== 'USER_TRANSCRIPT' ||
       !proof.canonicalDataClasses.every(cls => consent.allowedClasses.includes(cls))) throw denied();
-  return { userId: authority.userId, sessionId: authority.sessionId, sessionEpoch: authority.sessionEpoch,
+  const binding: PrivateAdmissionProof = { userId: authority.userId, sessionId: authority.sessionId, sessionEpoch: authority.sessionEpoch,
     consentRevision: consent.consentRevision, policyRevision, interviewId: claim.interviewId,
     operationId: claim.operationId, generationEpoch: claim.generationEpoch, claimNonce: claim.claimNonce,
     stateVersion: claim.stateVersion, attemptId: intent.attemptId, attemptNo: intent.attemptNo,
     attemptsUsed: claim.attemptsUsed, requestIdentity: proof.requestIdentity,
     canonicalDataClasses: proof.canonicalDataClasses, deadlineAt: deadline };
+  return { binding, flattenedMessages: proof.flattenedMessages };
+}
+
+/** Pure validation shared by the isolated fixture and actual fenced composition. */
+export function resolvePrivateAdmissionProof(authority: PrivateAuthoritySnapshot, claim: PrivateRuntimeClaim,
+  intent: GenerationIntent, resolver: AuthoritativeSourceResolver, now: number, policyRevision: string) {
+  return privateProof(authority, claim, intent, resolver, now, policyRevision);
 }
 
 /** Pure fixture validation only; does not write fences or issue dispatch permits. */
 export function validatePrivateAdmissionFixture(authority: PrivateAuthoritySnapshot,
   claim: InterviewClaimSnapshot, intent: GenerationIntent, resolver: AuthoritativeSourceResolver,
   now: number, policyRevision: string): PrivateAdmissionProof {
-  const proof = fixtureProof(authority, claim, intent, resolver, now, policyRevision);
+  if (process.env.NODE_ENV !== 'test') throw denied();
+  const { binding: proof } = privateProof(authority, claim, intent, resolver, now, policyRevision);
   if (proof.attemptsUsed >= INTERVIEW_MVP_POLICY.maxProviderAttempts) throw denied();
   return proof;
 }
@@ -127,7 +143,8 @@ export function validatePrivateFreshnessFixture(phase: 'PRE_SEND' | 'PUBLICATION
   permit: CommittedPrivatePermit, authority: PrivateAuthoritySnapshot,
   claim: InterviewClaimSnapshot, intent: GenerationIntent, resolver: AuthoritativeSourceResolver,
   now: number, policyRevision: string): void {
-  const current = fixtureProof(authority, claim, intent, resolver, now, policyRevision);
+  if (process.env.NODE_ENV !== 'test') throw denied();
+  const { binding: current } = privateProof(authority, claim, intent, resolver, now, policyRevision);
   if (!permit.accountId || !permit.permitId || !Number.isSafeInteger(permit.permitNotAfter) ||
       permit.permitNotAfter > permit.deadlineAt || now >= permit.deadlineAt ||
       (phase !== 'PRE_SEND' && phase !== 'PUBLICATION') ||
