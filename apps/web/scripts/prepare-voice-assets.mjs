@@ -27,7 +27,7 @@ export function parseLfsPointer(data) {
   return { sha256: match[1], bytes: size };
 }
 export function safeRelative(name) {
-  if (typeof name !== 'string' || !name || !/^[A-Za-z0-9_.\/-]+$/.test(name) ||
+  if (typeof name !== 'string' || !name || !/^[A-Za-z0-9_./-]+$/.test(name) ||
       name.split('/').some(x => !x || x === '.' || x === '..') || isAbsolute(name)) throw Error('Unsafe asset path');
   return name;
 }
@@ -64,7 +64,7 @@ function collect(hfArg) {
     const pointer = parseLfsPointer(blob);
     if ((name.endsWith('.onnx') || name.endsWith('.bin')) && !pointer) throw Error('Expected pinned LFS pointer: ' + name);
     const expected = pointer ?? { bytes: blob.length, sha256: sha256(blob) };
-    add('kokoro/' + MODEL + '/' + name, regular(hf, name), { source: MODEL, revision: REV, declaredLicense: 'Apache-2.0' }, expected);
+    add('kokoro/' + MODEL + '/' + name, regular(hf, name), { source: 'https://huggingface.co/' + MODEL + '/blob/' + REV + '/' + name, revision: REV, declaredLicense: 'Apache-2.0', runtimeConsumer: 'kokoro-js@1.2.1 / transformers@3.8.1' }, expected);
   }
   const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8'));
   for (const [pkg, version, integrity, dest] of PINS) {
@@ -73,7 +73,8 @@ function collect(hfArg) {
     const root = realpathSync(join(ROOT, pkg));
     const meta = JSON.parse(readFileSync(regular(root, 'package.json'), 'utf8'));
     if (meta.version !== version) throw Error('Installed package mismatch: ' + pkg);
-    const origin = { source: entry.resolved, revision: version, packageIntegrity: integrity, declaredLicense: meta.license };
+    const origin = { source: entry.resolved, revision: version, packageIntegrity: integrity, declaredPackageLicense: meta.license,
+      runtimeConsumer: dest === 'ort/kokoro' ? 'transformers@3.8.1' : '@ricky0123/vad-web@0.0.31' };
     const names = dest === 'vad' ? ['silero_vad_v6.onnx', 'vad.worklet.bundle.min.js'] :
       readdirSync(join(root, 'dist')).filter(n => /^ort-wasm-[A-Za-z0-9_.-]+\.(wasm|mjs)$/.test(n)).sort();
     if (dest !== 'vad') {
@@ -82,7 +83,8 @@ function collect(hfArg) {
         if (!names.includes(name.replace(/\.wasm$/, '.mjs'))) throw Error('Missing ORT JS pair: ' + name);
       }
     }
-    for (const name of names) add(dest + '/' + name, regular(root, 'dist/' + name), origin);
+    for (const name of names) add(dest + '/' + name, regular(root, 'dist/' + name), { ...origin, sourceFile: 'dist/' + name,
+      declaredAssetLicense: name === 'silero_vad_v6.onnx' ? 'MIT (upstream Silero; review packaged notice)' : meta.license });
   }
   const manifest = { schema: 'RoundsetVoiceAssets.v1', modelRevision: REV, servingPrefix: '/voice-assets/v1/',
     assets: [...files.values()].map(x => x.record).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0) };
