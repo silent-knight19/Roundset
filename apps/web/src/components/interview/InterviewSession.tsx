@@ -5,6 +5,8 @@ import { InterviewClientError, type InterviewClient, type InterviewOperation } f
 import { newerSnapshot, pollNext, remainingMs } from '../../lib/interview/recovery';
 import { Notice, field, panel, primary, secondary, readable, safeMessage } from './CandidateUi';
 
+import { PracticeObservations } from './PracticeObservations';
+
 type Generation = StartInterviewResponse['data'] | StartInterviewPendingResponse['data'] | AdvanceInterviewTurnResponse['data'] | AdvanceInterviewTurnPendingResponse['data'];
 type ClosedTurn = { id: string; sequence: number };
 type Action = 'read' | 'generation' | 'finalize' | 'preflight' | 'resume' | 'reconcile' | 'complete' | 'abort';
@@ -201,7 +203,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
   const seconds = clock === null ? null : Math.ceil(clock / 1000) % 60;
   const canAnswer = !!question && snapshot?.status === 'ACTIVE' && !expired && !busy && !uncertain && processingApproved;
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
-  return <div className="mx-auto max-w-5xl space-y-5">
+  return <div data-interview-workspace className="mx-auto max-w-5xl space-y-5">
     <header className="flex flex-wrap items-end justify-between gap-4">
       <div><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 className="mt-2 text-3xl font-bold tracking-tight">Interview Session</h1><p className="mt-1 text-sm text-slate-600">Technical practice with Ellis</p></div>
       <div className="flex items-center gap-3"><span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold">{snapshot ? readable(snapshot.status) : 'Checking session'}</span>
@@ -235,12 +237,12 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
             }}>Retry identical reconciled operation</button>}
           </div>}
       </section>
-      <aside className={panel + ' h-fit space-y-3'}><h2 className="font-semibold">Session controls</h2><p className="text-xs text-slate-600">The timer is an estimate based on the server clock. Only the server decides expiry, credits and completion.</p><button className={secondary + ' w-full'} disabled={busy} onClick={refresh}>Refresh server state</button>
+      <aside className="space-y-4"><div className={panel + ' space-y-3'}><h2 className="font-semibold">Session controls</h2><p className="text-xs text-slate-600">The timer is an estimate based on the server clock. Only the server decides expiry, credits and completion.</p><button className={secondary + ' w-full'} disabled={busy} onClick={refresh}>Refresh server state</button>
         {!terminal && <button className={secondary + ' w-full'} disabled={busy} onClick={() => transition('reconcile')}>Reconcile session</button>}
         {['PREFLIGHT', 'READY'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'abort'} onClick={() => transition('abort')}>Cancel reservation</button>}
         {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'complete'} onClick={() => transition('complete')}>End interview</button>}
-        <p className="text-xs text-slate-500">Microphone and audio are not enabled in this build. Typed answers are the supported frontend boundary.</p>
-      </aside>
+        <p className="text-xs text-slate-500">Voice playback and dictation are not enabled in this build. Typed answers remain available when processing is approved.</p>
+      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} />}</aside>
     </div>}
   </div>;
 }
