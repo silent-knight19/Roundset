@@ -681,6 +681,8 @@ describe('Phase 2 Auth Identity & Persistence Models (P2-AUTH-01)', () => {
           EmailSendBudget: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
           SecurityAuditEvent: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
           RegistrationAllowlist: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
+          AuthExportSnapshot: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
+          AuthOperation: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
         },
       } as unknown as Connection;
 
