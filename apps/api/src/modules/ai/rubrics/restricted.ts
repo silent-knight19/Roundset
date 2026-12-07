@@ -154,11 +154,12 @@ type PromptMetadata = Pick<RubricAuthoringPromptInput, 'authenticatedUserId' | '
 
 /** Offline prompt composition reuses the accepted provenance-aware main builder.
  * Its template/config/slot context must already be registered authoritative sources. */
-export function buildRestrictedMainFixturePrompt(input: {
+export function buildRestrictedMainPrompt(input: {
   config: unknown; ordinal: number; prior: readonly QuestionProposalV1[]; now: number;
   metadata: PromptMetadata; templateDescriptor: SourceDescriptor;
   candidateConfigDescriptor: SourceDescriptor; slotContextDescriptor: SourceDescriptor;
-}, resolver: AuthoritativeSourceResolver) {
+}, resolver: AuthoritativeSourceResolver, provider: 'GROQ' | 'MOCK') {
+  if (provider !== 'GROQ' && provider !== 'MOCK') throw invalid();
   const config = configFor(input.config);
   const plan = allocateRestrictedPlan(config);
   const assignedSlot = plan.slots[input.ordinal];
@@ -167,7 +168,7 @@ export function buildRestrictedMainFixturePrompt(input: {
     input.prior, Date.parse(input.metadata.absoluteDeadlineAt), input.now);
   const used = plan.slots.slice(0, input.ordinal);
   return buildRubricAuthoringPrompt({
-    ...input.metadata, provider: 'MOCK', purpose: 'QUESTION',
+    ...input.metadata, provider, purpose: 'QUESTION',
     templateDescriptor: input.templateDescriptor, templateText: restrictedMainTemplate(config, input.ordinal),
     candidateConfigDescriptor: input.candidateConfigDescriptor, slotContextDescriptor: input.slotContextDescriptor,
     candidateConfig: { role: config.role, track: config.track, topic: config.topic,
@@ -180,12 +181,13 @@ export function buildRestrictedMainFixturePrompt(input: {
 
 /** Bounded current finalized answer only; parent and rubric are fixed server
  * fixtures. Raw answer text appears exclusively in the lower-trust user message. */
-export function buildRestrictedFollowUpFixturePrompt(input: {
+export function buildRestrictedFollowUpPrompt(input: {
   config: unknown; ordinal: number; parentQuestionId: string; parent: QuestionProposalV1;
   usedFollowUps: readonly FollowUpProposalV1[]; now: number; metadata: PromptMetadata;
   templateDescriptor: SourceDescriptor; parentContextDescriptor: SourceDescriptor;
   answerDescriptor: SourceDescriptor; finalizedAnswer: string;
-}, resolver: AuthoritativeSourceResolver) {
+}, resolver: AuthoritativeSourceResolver, provider: 'GROQ' | 'MOCK') {
+  if (provider !== 'GROQ' && provider !== 'MOCK') throw invalid();
   const followUp = restrictedFollowUp(input.config, input.ordinal, input.parentQuestionId);
   validateRestrictedFollowUp(input.config, input.ordinal, input.parentQuestionId, input.parent,
     followUp, input.usedFollowUps, Date.parse(input.metadata.absoluteDeadlineAt), input.now);
@@ -196,7 +198,7 @@ export function buildRestrictedFollowUpFixturePrompt(input: {
   const templateText = restrictedFollowUpTemplate(input.config, input.ordinal);
   const parentContext = 'parentQuestionId=' + input.parentQuestionId;
   return buildLowerTrustPrompt({
-    ...input.metadata, provider: 'MOCK', purpose: 'FOLLOW_UP',
+    ...input.metadata, provider, purpose: 'FOLLOW_UP',
     templateDescriptor: input.templateDescriptor, templateText,
     contextParts: [
       { descriptor: input.parentContextDescriptor, text: parentContext },
@@ -204,4 +206,11 @@ export function buildRestrictedFollowUpFixturePrompt(input: {
     ],
     maxContextChars: templateText.length + parentContext.length + input.finalizedAnswer.length + 2,
   }, resolver);
+}
+
+export function buildRestrictedMainFixturePrompt(input: Parameters<typeof buildRestrictedMainPrompt>[0], resolver: AuthoritativeSourceResolver) {
+  return buildRestrictedMainPrompt(input, resolver, 'MOCK');
+}
+export function buildRestrictedFollowUpFixturePrompt(input: Parameters<typeof buildRestrictedFollowUpPrompt>[0], resolver: AuthoritativeSourceResolver) {
+  return buildRestrictedFollowUpPrompt(input, resolver, 'MOCK');
 }
