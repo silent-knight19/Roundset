@@ -45,7 +45,7 @@ export interface AuthContextValue extends AuthState {
   getAccessToken: () => string | null;
   identityChangesAvailable: () => boolean;
   mutateIdentity: <T>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
-  terminateAccountMutation: <T>(fence: SessionFence, action: 'revoke' | 'delete', request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
+  terminateAccountMutation: <T>(fence: SessionFence, action: 'revoke' | 'delete' | 'change-password', request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
   captureFence: () => SessionFence | null;
   isFenceCurrent: (fence: SessionFence) => boolean;
   authenticateGoogle: (fence: SessionFence, input: GoogleExchangeRequest, signal?: AbortSignal) => Promise<IdentityMutationResult<void>>;
@@ -381,7 +381,7 @@ export function AuthProvider({
     return outcome.result;
   }, [clearInMemorySession, getAccessToken]);
 
-  const terminateAccountMutation = useCallback(async <T,>(fence: SessionFence, action: 'revoke' | 'delete',
+  const terminateAccountMutation = useCallback(async <T,>(fence: SessionFence, action: 'revoke' | 'delete' | 'change-password',
     request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal): Promise<IdentityMutationResult<T>> => {
     const coordinator = coordinatorRef.current;
     const bearer = getAccessToken();
@@ -390,7 +390,8 @@ export function AuthProvider({
     // Never clear a newer sign-in's credentials on a late response.
     if (accessTokenRef.current === bearer) {
       if (outcome.result.kind === 'success') clearInMemorySession('relogin_required', null,
-        action === 'delete' ? 'Deletion request accepted. Account deletion is pending; permanent deletion is not confirmed.' : 'This session was revoked. Sign in again.');
+        action === 'delete' ? 'Deletion request accepted. Account deletion is pending; permanent deletion is not confirmed.' :
+          action === 'change-password' ? 'Password changed. All sessions were revoked. Sign in again.' : 'This session was revoked. Sign in again.');
       else if (outcome.result.kind === 'uncertain') clearInMemorySession('relogin_required', 'uncertain_refresh', 'Account operation outcome is unconfirmed. Do not retry the same proof.');
     }
     return outcome.result;

@@ -2,7 +2,7 @@ import {
   ApiErrorResponseSchema,
   PatchMeRequestSchema, PostConsentRequestSchema, PostConsentResponseSchema,
   GetSessionsResponseSchema, RevokeSessionRequestSchema, DataExportResponseSchema,
-  DeleteAccountRequestSchema, DeleteAccountResponseSchema,
+  DeleteAccountRequestSchema, DeleteAccountResponseSchema, PasswordChangeRequestSchema, type PasswordChangeRequest,
   type PatchMeRequest, type PostConsentRequest, type RevokeSessionRequest,
   type DeleteAccountRequest, type GetSessionsResponseData, type DataExportResponseData,
   type PostConsentResponseData, type DeleteAccountResponseData,
@@ -559,6 +559,7 @@ async function identityMutation<I, O>(
       '/login': ['INVALID_CREDENTIALS', 'ACCOUNT_SUSPENDED', 'EMAIL_UNVERIFIED'],
       '/google/exchange': ['CONSENT_REQUIRED', 'REGISTRATION_RESTRICTED', 'IDENTITY_LINK_REQUIRED', 'ACCOUNT_SUSPENDED'],
       '/reauth': ['REAUTH_REQUIRED', 'INVALID_CREDENTIALS'],
+      '/password/change': ['REAUTH_REQUIRED', 'STATE_CONFLICT'],
       '/me': ['STATE_CONFLICT'],
       '/me/consent': ['CONSENT_REQUIRED', 'STATE_CONFLICT'],
       '/me/account/delete': ['REAUTH_REQUIRED', 'STATE_CONFLICT'],
@@ -705,4 +706,9 @@ export function exportAccountData(bearer: string, options?: AuthRequestOptions):
 
 export function requestAccountDeletion(bearer: string, input: DeleteAccountRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<DeleteAccountResponseData>> {
   return identityMutation('/me/account/delete', input, DeleteAccountRequestSchema, 202, DeleteAccountResponseSchema, options, { bearer });
+}
+
+/** Existing auth.v1 password-change contract; successful 204 revokes all sessions. */
+export function changeAccountPassword(bearer: string, input: PasswordChangeRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<void>> {
+  return identityMutation('/password/change', input, PasswordChangeRequestSchema, 204, null, options, { bearer });
 }

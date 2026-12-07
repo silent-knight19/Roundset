@@ -2,17 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type { AuthMetaResponseData, UserIdentityProfile, SessionListItem, ReauthRequest, AuthProvider } from '@roundset/contracts';
 import { useAuth } from '../app/AuthContext';
-import { acceptAccountConsent, exportAccountData, getAuthMeta, getIdentityProfile, listAccountSessions,
+import { acceptAccountConsent, changeAccountPassword, exportAccountData, getAuthMeta, getIdentityProfile, listAccountSessions,
   patchAccountProfile, requestAccountDeletion, requestReauthTicket, revokeAccountSession,
   type IdentityMutationResult } from '../lib/auth/authClient';
 import { approvedConsentText } from '../lib/auth/consentPolicy';
 import { prepareGoogleProofClient, type GoogleProofClient } from '../lib/auth/firebaseProof';
 import { identityError } from '../components/auth/GoogleAuthButton';
+import { validateNewPassword } from '../lib/validation';
 
 const panel = 'rounded-xl border border-slate-200 bg-white p-5 space-y-3';
 const button = 'rounded-md border border-slate-300 px-3 py-2 text-sm font-semibold disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-blue-600';
 const field = 'block w-full rounded-md border border-slate-300 p-2 focus-visible:ring-2 focus-visible:ring-blue-600';
-type Action = { kind: 'revoke'; sessionId: string } | { kind: 'delete' };
+type Action = { kind: 'revoke'; sessionId: string } | { kind: 'delete' } | { kind: 'change-password' };
 function errorMessage(result: IdentityMutationResult<unknown>): string {
   if (result.kind === 'rejected' && result.status === 503) return 'This account service is unavailable. No completion was confirmed.';
   return identityError(result);
@@ -39,6 +40,8 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
   const [action, setAction] = useState<Action | null>(null);
   const [method, setMethod] = useState<AuthProvider>('PASSWORD');
   const [password, setPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
@@ -52,7 +55,7 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
     const controller = new AbortController();
     const fence = captureFence();
     const token = getAccessToken();
-    setLoading(true); setProfile(null); setSessions(null); setPolicy(null); setAccepted(false); setConsentTime(''); setAction(null); setPassword(''); setConfirmation('');
+    setLoading(true); setProfile(null); setSessions(null); setPolicy(null); setAccepted(false); setConsentTime(''); setAction(null); setPassword(''); setNewPassword(''); setConfirmPassword(''); setConfirmation('');
     void prepareGoogleProofClient().then(client => { if (!controller.signal.aborted) setGoogle(client); });
     if (fence && token) {
       void Promise.all([getIdentityProfile(token, { signal: controller.signal }), listAccountSessions(token, { signal: controller.signal }), getAuthMeta({ signal: controller.signal })]).then(([p, s, m]) => {
@@ -91,18 +94,26 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
     return result.kind === 'success';
   }
   function selectAction(next: Action) {
-    setAction(next); setPassword(''); setConfirmation('');
+    setAction(next); setPassword(''); setNewPassword(''); setConfirmPassword(''); setConfirmation('');
     setMethod(profile?.linkedProviders.includes('PASSWORD') ? 'PASSWORD' : 'FIREBASE_GOOGLE');
   }
   function performAction() {
     if (!action || (action.kind === 'delete' && confirmation !== 'DELETE MY ACCOUNT')) return;
-    const selected = action; const secret = password; setPassword('');
+    const selected = action;
+    if (selected.kind === 'change-password') {
+      if (!profile?.linkedProviders.includes('PASSWORD') || method !== 'PASSWORD' || !password) return;
+      const invalid = validateNewPassword(newPassword);
+      if (invalid || newPassword !== confirmPassword) { setNotice(invalid ?? 'Passwords do not match.'); return; }
+    }
+    const secret = password; const replacement = selected.kind === 'change-password' ? newPassword : '';
+    setPassword(''); setNewPassword(''); setConfirmPassword('');
     run(async (token, signal, fence) => {
       const self = selected.kind === 'revoke' && selected.sessionId === sessionId;
       let ticket: string | undefined;
       if (!self) {
         let proof: ReauthRequest;
-        const fields = selected.kind === 'delete' ? { action: 'DELETE_ACCOUNT' as const } : { action: 'REVOKE_OTHER_SESSION' as const, target: selected.sessionId };
+        const fields = selected.kind === 'delete' ? { action: 'DELETE_ACCOUNT' as const } :
+          selected.kind === 'change-password' ? { action: 'CHANGE_PASSWORD' as const } : { action: 'REVOKE_OTHER_SESSION' as const, target: selected.sessionId };
         if (method === 'PASSWORD') proof = { ...fields, method: 'PASSWORD', password: secret };
         else {
           const fresh = await google?.proof(true);
@@ -116,7 +127,11 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
         ticket = result.data.reauthTicket;
       }
       if (signal.aborted || !isFenceCurrent(fence)) return;
-      if (selected.kind === 'delete' && ticket) {
+      if (selected.kind === 'change-password' && ticket) {
+        const result = await auth.terminateAccountMutation(fence, 'change-password', bearer => changeAccountPassword(bearer, { reauthTicket: ticket!, newPassword: replacement }, { signal }), signal);
+        if (result.kind === 'success' && active.current && !signal.aborted) navigate('/login', { replace: true });
+        else show(result, '', signal, fence);
+      } else if (selected.kind === 'delete' && ticket) {
         const result = await auth.terminateAccountMutation(fence, 'delete', bearer => requestAccountDeletion(bearer, { reauthTicket: ticket!, confirmation: 'DELETE MY ACCOUNT' }, { signal }), signal);
         if (result.kind === 'success' && active.current && !signal.aborted) navigate('/login', { replace: true });
         else show(result, '', signal, fence);
@@ -165,6 +180,11 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
           <button className={button} disabled={!writable} type="submit">Save profile</button>
         </form>
       </section>
+      {profile.linkedProviders.includes('PASSWORD') && <section className={panel} aria-labelledby="password-title">
+        <h2 id="password-title" className="font-semibold">Password security</h2>
+        <p>Changing your password requires your current password and signs out every Roundset session.</p>
+        <button className={button} disabled={!writable} onClick={() => selectAction({ kind: 'change-password' })}>Change password</button>
+      </section>}
       <section className={panel} aria-labelledby="consent-title">
         <h2 id="consent-title" className="font-semibold">Policy and consent</h2>
         <p>Accepted version: {profile.consentVersion}</p>
@@ -216,13 +236,17 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
         <button className={button} disabled={!writable} onClick={() => selectAction({ kind: 'delete' })}>Request account deletion</button>
       </section>
       {action && <section className={panel} aria-labelledby="action-title">
-        <h2 id="action-title" className="font-semibold">{action.kind === 'delete' ? 'Confirm deletion request' : 'Confirm session revocation'}</h2>
+        <h2 id="action-title" className="font-semibold">{action.kind === 'delete' ? 'Confirm deletion request' : action.kind === 'change-password' ? 'Confirm password change' : 'Confirm session revocation'}</h2>
         {action.kind === 'delete' && <label className="block">Type DELETE MY ACCOUNT<input className={field} value={confirmation} disabled={busy} onChange={e => setConfirmation(e.target.value)} /></label>}
         {!(action.kind === 'revoke' && action.sessionId === sessionId) && <>
-          <label className="block">Reauthenticate using<select className={field} value={method} disabled={busy} onChange={e => { setMethod(e.target.value as AuthProvider); setPassword(''); }}>{profile.linkedProviders.map(p => <option key={p} value={p}>{p === 'PASSWORD' ? 'Password' : 'Google'}</option>)}</select></label>
+          {action.kind !== 'change-password' && <label className="block">Reauthenticate using<select className={field} value={method} disabled={busy} onChange={e => { setMethod(e.target.value as AuthProvider); setPassword(''); }}>{profile.linkedProviders.map(p => <option key={p} value={p}>{p === 'PASSWORD' ? 'Password' : 'Google'}</option>)}</select></label>}
           {method === 'PASSWORD' ? <label className="block">Current password<input type="password" autoComplete="current-password" className={field} value={password} disabled={busy} onChange={e => setPassword(e.target.value)} /></label> : !google && <p>Google reauthentication unavailable.</p>}
         </>}
-        <div className="flex flex-wrap gap-2"><button className={button} disabled={!writable || (action.kind === 'delete' && confirmation !== 'DELETE MY ACCOUNT') || (!(action.kind === 'revoke' && action.sessionId === sessionId) && (method === 'PASSWORD' ? !password : !google))} onClick={performAction}>Confirm request</button><button className={button} disabled={busy} onClick={() => { setAction(null); setPassword(''); setConfirmation(''); }}>Cancel</button></div>
+        {action.kind === 'change-password' && <>
+          <label className="block">New password<input type="password" autoComplete="new-password" className={field} value={newPassword} disabled={busy} onChange={e => setNewPassword(e.target.value)} /></label>
+          <label className="block">Confirm new password<input type="password" autoComplete="new-password" className={field} value={confirmPassword} disabled={busy} onChange={e => setConfirmPassword(e.target.value)} /></label>
+        </>}
+        <div className="flex flex-wrap gap-2"><button className={button} disabled={!writable || (action.kind === 'delete' && confirmation !== 'DELETE MY ACCOUNT') || (action.kind === 'change-password' && (!newPassword || !confirmPassword)) || (!(action.kind === 'revoke' && action.sessionId === sessionId) && (method === 'PASSWORD' ? !password : !google))} onClick={performAction}>Confirm request</button><button className={button} disabled={busy} onClick={() => { setAction(null); setPassword(''); setNewPassword(''); setConfirmPassword(''); setConfirmation(''); }}>Cancel</button></div>
       </section>}
     </>}
   </main>;
