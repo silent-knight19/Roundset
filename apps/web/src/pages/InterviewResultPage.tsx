@@ -13,6 +13,9 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   const [error, setError] = useState<string | null>(null);
   const [updated, setUpdated] = useState<FreeInterviewResultData | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const outcome = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
   useEffect(() => () => { operation.current?.abort(); operation.current = null; }, []);
   const fetchResult = useCallback(async (signal: AbortSignal) => {
     const snapshot = await client.snapshot(id, signal);
@@ -21,6 +24,10 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   }, [client, id]);
   const data = useCandidateLoad(client, fetchResult, revision);
   const result = updated ?? (data.kind === 'ready' ? data.data.result : null);
+  const outcomeUnknown = uncertain && (!result || result.status === 'PENDING');
+  useEffect(() => {
+    if (result && result.status !== 'PENDING') outcome.current?.focus();
+  }, [result?.status]);
   const evaluate = async () => {
     if (!processingApproved || busy || uncertain || operation.current || !client.isCurrent() || data.kind !== 'ready' || data.data.snapshot.status !== 'COMPLETED' || result?.status !== 'PENDING') return;
     const controller = new AbortController();
@@ -28,9 +35,12 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
     try {
       const op = client.evaluate(id, { expectedVersion: data.data.snapshot.version });
       const response = await op.run(controller.signal);
+      // A 202 acknowledges pending work, not a completed receipt. A failed
+      // subsequent GET must not unlock a fresh evaluation command.
+      if ('generationStatus' in response && !controller.signal.aborted && client.isCurrent()) setUncertain(true);
       const next = 'generationStatus' in response ? await pollResult(client, id, response.pollAfter, controller.signal) : response.result;
       if (!controller.signal.aborted && client.isCurrent()) {
-        setUpdated(next); if (next.status === 'PENDING') setUncertain(true);
+        setUpdated(next); setUncertain(next.status === 'PENDING');
       }
     } catch (failure) {
       if (!controller.signal.aborted && client.isCurrent()) {
@@ -51,9 +61,9 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   }
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div className="mx-auto max-w-3xl space-y-5">
-    <header><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 className="mt-3 text-3xl font-bold tracking-tight">Interview result</h1><p className="mt-2 text-sm text-slate-600">Free plan · Aggregate evaluation only</p></header>
+    <header><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 ref={heading} tabIndex={-1} className="mt-3 text-3xl font-bold tracking-tight focus:outline-none">Interview result</h1><p className="mt-2 text-sm text-slate-600">Free plan · Aggregate evaluation only</p></header>
     <section className={panel + ' space-y-5'} aria-labelledby="evaluation-heading">
-      <h2 id="evaluation-heading" className="text-lg font-semibold">Overall assessment</h2>
+      <h2 ref={outcome} tabIndex={-1} id="evaluation-heading" className="text-lg font-semibold focus:outline-none">Overall assessment</h2>
       {data.kind === 'loading' && <Notice>Checking authorized result…</Notice>}
       {data.kind === 'error' && <Notice error>{data.message}</Notice>}
       {data.kind === 'ready' && !data.data.result && <Notice error>An evaluation is available only for a server-confirmed completed interview.</Notice>}
@@ -66,7 +76,7 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
         {result.status === 'PENDING' && !processingApproved && <Notice>Evaluation processing is not enabled until the approved privacy and provider gates are satisfied.</Notice>}
       </>}
       {error && <Notice error>{error}</Notice>}
-      {uncertain && <Notice>Evaluation outcome is unconfirmed. Refresh the existing result rather than submitting another evaluation.</Notice>}
+      {outcomeUnknown && <Notice>Evaluation outcome is unconfirmed. Refresh the existing result rather than submitting another evaluation.</Notice>}
       {busy && <Notice>Waiting for evaluation… <button type="button" className="font-semibold underline" onClick={stopWaiting}>Stop waiting</button></Notice>}
       <div className="flex flex-wrap gap-3"><button className={secondary} disabled={busy} onClick={() => { setUpdated(null); setRevision(value => value + 1); }}>Refresh result</button><Link className={secondary} to="/dashboard">Return to dashboard</Link></div>
     </section>
