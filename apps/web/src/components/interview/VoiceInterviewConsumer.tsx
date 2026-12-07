@@ -9,7 +9,8 @@ import { Notice, field, panel, primary, secondary, readable } from './CandidateU
 
 type Controller = Pick<ConversationController, 'startSession' | 'submitAnswer' | 'updateDraft' | 'manualInterrupt' | 'useTypedFallback' | 'cleanup'>;
 export interface VoiceRuntime {
-  warmup(): Promise<void>;
+  warmup(options?: { signal: AbortSignal; onProgress: (message: string) => void }): Promise<void>;
+  dispose?(): void;
   create(options: { turnSource: TurnSource; canContinue: () => boolean; onStateChange: (state: VoiceControllerState) => void }): Controller;
 }
 const stageText: Record<VoiceControllerState['stage'], string> = {
@@ -28,7 +29,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   processingAllowed: () => boolean;
   activationAllowed: boolean;
   onSnapshot: (snapshot: CandidateInterviewSnapshot) => void;
-  onRecovery: (unknownOutcome?: boolean, submittedQuestionId?: string) => void;
+  onRecovery: (unknownOutcome?: boolean, submittedQuestionId?: string, submittedSequence?: number) => void;
 }) {
   const authoritative = useRef(initial);
   const observedAt = useRef(performance.now());
@@ -39,7 +40,10 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   const submitted = useRef(false);
   const unknownOutcome = useRef(false);
   const submittedQuestion = useRef<string | undefined>(undefined);
+  const submittedSequence = useRef<number | undefined>(undefined);
   const warmingRef = useRef(false);
+  const warmupAbort = useRef<AbortController | null>(null);
+  const [progress, setProgress] = useState('');
   const [state, setState] = useState<VoiceControllerState | null>(null);
   const [snapshot, setSnapshot] = useState(initial);
   const [clock, setClock] = useState(deadline.current);
@@ -55,7 +59,9 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   const currentTime = () => remainingMs(authoritative.current, observedAt.current, performance.now());
   function dispose() {
     ++lifecycle.current;
+    warmupAbort.current?.abort(); warmupAbort.current = null;
     controller.current?.cleanup();
+    runtime.dispose?.();
     controller.current = null;
     submitted.current = false;
     warmingRef.current = false;
@@ -85,11 +91,24 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
     started.current = true;
     const generation = ++lifecycle.current;
     warmingRef.current = true;
-    setWarming(true); setReason('');
+    setWarming(true); setReason(''); setProgress('Preparing local voice model…');
     const valid = () => lifecycle.current === generation && permitted() &&
       (isTerminalInterviewStatus(authoritative.current.status) || currentTime() !== 0);
     try {
-      await live.current.runtime.warmup();
+      const abort = new AbortController(); warmupAbort.current = abort;
+      let cancelled!: () => void;
+      const cancellation = new Promise<never>((_, reject) => {
+        cancelled = () => reject(new Error('Voice initialization cancelled'));
+        abort.signal.addEventListener('abort', cancelled, { once: true });
+      });
+      const timeout = setTimeout(() => abort.abort(), 90_000);
+      try {
+        await Promise.race([live.current.runtime.warmup({ signal: abort.signal, onProgress: message => { if (valid() && !abort.signal.aborted) setProgress(message); } }), cancellation]);
+      } finally {
+        clearTimeout(timeout);
+        abort.signal.removeEventListener('abort', cancelled);
+        if (warmupAbort.current === abort) warmupAbort.current = null;
+      }
       if (!valid()) {
         if (lifecycle.current === generation) halt('Voice setup is no longer authorized or the deadline has passed.');
         return;
@@ -108,7 +127,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
         turnSource: source, canContinue: valid,
         onStateChange(value) {
           if (!valid()) return;
-          if (value.stage === 'listening') { submitted.current = false; unknownOutcome.current = false; }
+          if (value.stage === 'listening' && (!unknownOutcome.current || (authoritative.current.currentQuestion && authoritative.current.currentQuestion.questionId !== submittedQuestion.current && authoritative.current.publicSequence > (submittedSequence.current ?? Infinity)))) { submitted.current = false; unknownOutcome.current = false; }
           setState(value);
           if (value.stage === 'error') setReason('Voice stopped before a new question was confirmed. Recover the authoritative server session before retrying.');
         },
@@ -125,10 +144,10 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   function recover() {
     const uncertain = unknownOutcome.current;
     halt('Voice resources released. Check server state before continuing.');
-    onRecovery(uncertain || undefined, submittedQuestion.current);
+    onRecovery(uncertain || undefined, submittedQuestion.current, submittedSequence.current);
   }
   const terminal = isTerminalInterviewStatus(snapshot.status);
-  const canAnswer = state?.stage === 'listening' && !stopped && !terminal && clock !== 0 && permitted();
+  const canAnswer = !unknownOutcome.current && state?.stage === 'listening' && !stopped && !terminal && clock !== 0 && permitted();
   const visibleQuestion = snapshot.currentQuestion;
   const draft = state?.draft ?? '';
   const seconds = clock === null ? null : Math.ceil(clock / 1000);
@@ -141,7 +160,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
     {!activationAllowed || !processingAllowed() ? <Notice>Voice activation or approved processing permission is unavailable. No microphone or model is initialized.</Notice> : null}
     <div role="status" className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
       <span aria-hidden="true" className={'h-3 w-3 rounded-full ' + (state?.stage === 'speaking' ? 'bg-blue-600 motion-safe:animate-pulse' : state?.stage === 'listening' ? 'bg-emerald-600' : 'bg-slate-400')} />
-      <div><p className="text-sm font-semibold">{terminal ? 'Interview ended' : warming ? 'Preparing local voice model…' : stopped ? 'Voice stopped' : state ? stageText[state.stage] : 'Voice not started'}</p>
+      <div><p className="text-sm font-semibold">{terminal ? 'Interview ended' : warming ? progress : stopped ? 'Voice stopped' : state ? stageText[state.stage] : 'Voice not started'}</p>
         <p className="text-xs text-slate-600">{state?.microphoneActive ? 'Microphone active' : 'Microphone inactive'} · {state?.inputMode === 'typed_only' ? 'Typed input' : 'Voice input'}</p></div>
     </div>
     {visibleQuestion && !terminal && <div className="rounded-lg border border-blue-100 bg-blue-50/50 p-4"><h3 ref={questionHeading} tabIndex={-1} className="text-xs font-semibold uppercase tracking-wider text-blue-700 focus:outline-none">Ellis · {readable(visibleQuestion.type)}</h3><p className="mt-2 whitespace-pre-wrap break-words">{visibleQuestion.text}</p></div>}
@@ -151,7 +170,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
         <p className="text-xs text-slate-600">Editing pauses dictation for this answer. Check the transcript before selecting Done answering.</p>
         <div className="flex flex-wrap gap-2"><button className={primary} type="button" disabled={!canAnswer || !draft.trim() || draft.length > INTERVIEW_MVP_POLICY.maxAnswerCharacters} onClick={() => {
           if (!canAnswer || submitted.current || !controller.current || !permitted() || currentTime() === 0) return;
-          submitted.current = true; unknownOutcome.current = true; submittedQuestion.current = authoritative.current.currentQuestion?.questionId; void controller.current.submitAnswer(draft);
+          submitted.current = true; unknownOutcome.current = true; submittedQuestion.current = authoritative.current.currentQuestion?.questionId; submittedSequence.current = authoritative.current.publicSequence; void controller.current.submitAnswer(draft);
         }}>Done answering</button>
           <button className={secondary} type="button" disabled={state?.stage !== 'speaking' && state?.stage !== 'generating'} onClick={() => controller.current?.manualInterrupt()}>Interrupt Ellis</button>
           <button className={secondary} type="button" disabled={!state || state.stage === 'setup' || state.stage === 'error' || state.stage === 'completed' || state.inputMode === 'typed_only'} onClick={() => controller.current?.useTypedFallback()}>Use typed answers</button></div>

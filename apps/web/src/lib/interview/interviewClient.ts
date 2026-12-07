@@ -49,7 +49,7 @@ export interface InterviewOperation<T> {
 type ResponseSpec<T> = { status: number; schema: Parser<Envelope<T>> };
 function spec<T>(status: number, schema: Parser<Envelope<T>>): ResponseSpec<T> { return { status, schema }; }
 
-export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fetch; timeoutMs?: number; uuid?: () => string } = {}) {
+export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fetch; timeoutMs?: number; uuid?: () => string; processingAllowed?: (kind: 'interview' | 'evaluation') => boolean; onPrivacyRejected?: () => void } = {}) {
   const fetcher = options.fetcher ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const timeoutMs = options.timeoutMs ?? 12_000;
   const uuid = options.uuid ?? (() => crypto.randomUUID());
@@ -77,6 +77,8 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       const send = async (token: string) => {
         assertCurrent();
         if (controller.signal.aborted) throw new InterviewClientError(dispatched && mutation ? 'uncertain' : 'cancelled');
+        const privateCommand = mutation && (path === '/interviews' || /\/(preflight|start|finalize|advance|evaluate)$/.test(path));
+        if (privateCommand && options.processingAllowed && !options.processingAllowed(path.endsWith('/evaluate') ? 'evaluation' : 'interview')) throw new InterviewClientError('rejected', 'AI_PRIVACY_INELIGIBLE');
         dispatched = true;
         const response = await fetcher('/api/v1' + path, {
           method: mutation ? 'POST' : 'GET',
@@ -128,7 +130,10 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       if (failure.success && reply.status >= 400 && reply.status <= 499) {
         const { code, details } = failure.data.error;
         if (reply.status === 401 && code === 'AUTH_REQUIRED') throw new InterviewClientError('auth', code);
-        if (reply.status === 403 && ['FORBIDDEN', 'AI_PRIVACY_INELIGIBLE'].includes(code)) throw new InterviewClientError('rejected', code);
+        if (reply.status === 403 && ['FORBIDDEN', 'AI_PRIVACY_INELIGIBLE'].includes(code)) {
+          if (code === 'AI_PRIVACY_INELIGIBLE') options.onPrivacyRejected?.();
+          throw new InterviewClientError('rejected', code);
+        }
         if (mutation && ['REQUEST_IN_PROGRESS', 'RECONCILIATION_PENDING', 'REPLAY_CONFLICT', 'INTERVIEW_STATE_CONFLICT'].includes(code)) {
           throw new InterviewClientError('uncertain', code, details);
         }

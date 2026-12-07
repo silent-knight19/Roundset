@@ -6,6 +6,8 @@ import { INTERVIEW_MVP_POLICY as P, EvaluateInterviewResponseDataSchema, Evaluat
 import type { EvaluationBoundary, InterviewCommandContext } from '../interview/boundary.js';
 import { InterviewBoundaryError } from '../interview/boundary.js';
 import { runAuthTransaction } from '../auth/transaction.js';
+import { runAiTransaction } from '../ai/transaction.js';
+import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authorizationFence.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import type { RuntimeProviderBudgetLedger, BudgetPermit, PrivateSendFenceReceipt } from '../ai/budget/ledger.js';
 import { resolvePrivateAdmissionProof, type CompletedEvaluationClaimSnapshot, type PrivateAuthoritySnapshot,
@@ -85,12 +87,88 @@ function checkState(state: CompletedEvaluationState, userId: string, interviewId
 }
 type Work = { claim: CompletedEvaluationClaimSnapshot; prepared: Prepared; proof: PrivateAdmissionProof; body: string; cutoff: number };
 
+/** Provider-independent recovery and read boundary. Compose this at server
+ * startup even when no active provider runtime exists. The read port must
+ * establish current owner authentication and applicable data-access policy.
+ * Expiry is the only write here: real P2 fence + authoritative completed CAS,
+ * never provider-specific consent, attempt reservation or remote dispatch. */
+export function buildEvaluationRecoveryBoundary(connection: Connection, store: DurableEvaluationStore,
+  ports: PrivateEvaluationPorts, requiredConsent: RequiredConsent, active?: EvaluationBoundary): EvaluationBoundary {
+  store.assertCompositionConnection(connection);
+  const consent = structuredClone(requiredConsent);
+  const read = async (claims: AccessTokenPayload, id: string, tx: ClientSession) => {
+    const state = await ports.readCompleted(claims, id, tx);
+    checkState(state, claims.sub, id);
+    return state;
+  };
+  const project = async (state: CompletedEvaluationState, receipt: Extract<EvaluationClaimResult, { result: unknown }>,
+    tx: ClientSession): Promise<ResponseData> => EvaluateInterviewResponseDataSchema.parse({
+    operationReceipt: { operationId: receipt.operationId, committedOutcome: receipt.result.status,
+      committedAt: new Date(receipt.committedAt).toISOString() },
+    interview: await ports.projectCompleted(state.userId, state.interviewId, tx),
+    result: receipt.result,
+  });
+  const recover = (ctx: InterviewCommandContext, id: string, expectedVersion: number) =>
+    runAuthTransaction(connection, async tx => {
+      let state = await read(ctx.claims, id, tx);
+      const lookup = () => store.lookupInTransaction(state.userId, id, state.completedAt, ctx.key, expectedVersion, tx);
+      let receipt = await lookup();
+      if (!receipt) return null;
+      if ('result' in receipt) return project(state, receipt, tx);
+      if (Date.now() < receipt.deadlineAt) {
+        if (!state.claim || state.claim.operationId !== receipt.operationId) throw conflict();
+        return EvaluateInterviewPendingResponseDataSchema.parse({
+          operationId: receipt.operationId, generationStatus: 'PENDING',
+          interview: await ports.projectCompleted(state.userId, id, tx), pollAfter: 1,
+        });
+      }
+      // A read snapshot alone is not sufficient for expiry publication.
+      await fenceAuthorizedMutation(connection, ctx.claims, tx, consent);
+      state = await read(ctx.claims, id, tx);
+      receipt = await lookup();
+      if (!receipt) throw conflict();
+      if ('result' in receipt) return project(state, receipt, tx);
+      if (Date.now() < receipt.deadlineAt || (state.claim && state.claim.operationId !== receipt.operationId)) throw conflict();
+      const scope = state.claim ? scopeOf(state.claim) : {
+        userId: state.userId, interviewId: id, completedAt: state.completedAt, stateVersion: state.stateVersion,
+        generationEpoch: state.generationEpoch + 1, claimNonce: randomUUID(),
+      };
+      await ports.closeEvaluation(state, receipt.operationId, scope, 'EXPIRED', tx);
+      await store.expirePendingInTransaction(state.userId, id, state.completedAt, receipt.operationId, tx);
+      const committed = await lookup();
+      if (!committed || !('result' in committed)) throw conflict();
+      return project(state, committed, tx);
+    });
+  return {
+    async evaluate(rawCtx, id, input) {
+      const ctx = structuredClone(rawCtx), expectedVersion = input.expectedVersion;
+      const prior = await recover(ctx, id, expectedVersion);
+      if (prior) return prior;
+      if (!active) throw unavailable();
+      try {
+        return await active.evaluate(ctx, id, { expectedVersion });
+      } catch (error) {
+        // An ambiguous commit or outage racing a successful publication can
+        // be reconciled by read; never re-enter the provider admission path.
+        const committed = await recover(ctx, id, expectedVersion);
+        if (committed) return committed;
+        throw error;
+      }
+    },
+    result(claims, id) {
+      return runAuthTransaction(connection, async tx => {
+        const state = await read(claims, id, tx);
+        return FreeInterviewResultDataSchema.parse(await store.resultForOwner(state.userId, id, tx));
+      });
+    },
+  };
+}
+
 /** Internal factory used by PrivateGroqQuestionRuntime.evaluationBoundary.
  * No exported fetch or generic egress capability. GET is read-only and
  * mutations compose the exact existing shared runtime admission. */
 export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: PrivateEvaluationPorts, access: RuntimeAccess): EvaluationBoundary {
   store.assertCompositionConnection(access.connection);
-  access.ledger.assertCompositionConnection(access.connection);
   const load = async (claims: AccessTokenPayload, id: string, tx: ClientSession) => {
     const state = await ports.loadCompleted(claims.sub, id, tx);
     checkState(state, claims.sub, id); return state;
@@ -154,10 +232,12 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           return { kind: 'NO_DISPATCH', value: await committed(state, scope, ctx, expectedVersion, tx) };
         }
         const now = Date.now(), cutoff = Math.min(receipt.deadlineAt, now + access.protocol.timeoutMs);
+        const templateScope = source.templateDescriptor.scope;
+        if (templateScope.type !== 'SERVER_TEMPLATE' || (!access.ledger.fixtureOnly && templateScope.templateVersion !== 'v2')) throw unavailable();
         const metadata: Prepared['intent'] = {
           operationId: receipt.operationId, generationEpoch: scope.generationEpoch, attemptId,
           attemptNo: state.attemptsUsedTotal + 1, interviewId, purpose: 'EVALUATION',
-          promptVersion: 'restricted-evaluation-runtime-v1', outputSchemaVersion: 'GroupedEvaluation.v1',
+          promptVersion: templateScope.templateVersion === 'v2' ? 'restricted-evaluation-runtime-v2' : 'restricted-evaluation-runtime-v1', outputSchemaVersion: 'GroupedEvaluation.v1',
           maxOutputTokens: access.protocol.maxOutputTokens,
           estimatedInputTokens: access.protocol.maxRequestBytes + access.inputOverheadTokens,
           reasoningProfile: 'NO_REASONING', absoluteDeadlineAt: new Date(cutoff).toISOString(),
@@ -175,7 +255,7 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
         const resolved = resolvePrivateAdmissionProof(authority, claim, prepared.intent, source.resolver, Date.now(), access.policyRevision);
         if (resolved.binding.requestIdentity !== prepared.requestIdentity) throw conflict();
         const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: resolved.flattenedMessages,
-          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
         if (Buffer.byteLength(body) > access.protocol.maxRequestBytes) throw unavailable();
         await store.bindAttemptInTransaction(scope, scopeOf(claim), receipt.operationId, attemptId, tx);
         work = { claim, prepared, proof: resolved.binding, body, cutoff: resolved.binding.deadlineAt };
@@ -209,7 +289,7 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           return { authorization: authorizationBinding(fresh.binding), stateVersion: fenced.stateVersion };
         });
       } catch { result = { status: 'UNAVAILABLE', overallScore: null }; }
-      return runAuthTransaction(access.connection, async tx => {
+      return runAiTransaction(access.connection, async tx => {
         const authority = await access.authorize(ctx.claims, tx);
         const state = await load(ctx.claims, interviewId, tx);
         if (!state.claim || state.claim.operationId !== job.claim.operationId ||
