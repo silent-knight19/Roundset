@@ -410,7 +410,7 @@ export interface LowerTrustPromptInput {
 export function buildLowerTrustPrompt(
   input: LowerTrustPromptInput,
   resolver: AuthoritativeSourceResolver,
-): ResolvedManifestResult {
+): BuildPromptResult {
   if (!VALID_LOWER_TRUST_PURPOSES.has(input.purpose)) {
     throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Invalid lower-trust prompt purpose');
   }
@@ -452,7 +452,7 @@ export function buildLowerTrustPrompt(
     ...(userParts.length > 0 ? [{ role: 'user' as const, parts: userParts }] : []),
   ];
 
-  return resolveAndAuthorizeSourceManifest(
+  const resolved = resolveAndAuthorizeSourceManifest(
     {
       authenticatedUserId: input.authenticatedUserId,
       interviewId: input.interviewId,
@@ -476,4 +476,5 @@ export function buildLowerTrustPrompt(
     },
     resolver,
   );
+  return { ...resolved, messages, sourceManifest: Array.from(descriptorByRef.values()), dataClasses: [...resolved.canonicalDataClasses] };
 }
