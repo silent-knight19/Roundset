@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { CandidateInterviewSnapshot, IntegrityStatusProjection } from '@roundset/contracts';
 import { InterviewSession } from '../components/interview/InterviewSession';
@@ -47,6 +47,8 @@ function makeIntegrity(overrides: Partial<IntegrityStatusProjection> = {}): Inte
     ...overrides,
   };
 }
+
+afterEach(cleanup);
 
 describe('Phase 6 frontend integrity integration', () => {
   it('renders server-authoritative recovery state, disables answer controls, and restores on server clearance', async () => {
