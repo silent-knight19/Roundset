@@ -232,10 +232,12 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           return { kind: 'NO_DISPATCH', value: await committed(state, scope, ctx, expectedVersion, tx) };
         }
         const now = Date.now(), cutoff = Math.min(receipt.deadlineAt, now + access.protocol.timeoutMs);
+        const templateScope = source.templateDescriptor.scope;
+        if (templateScope.type !== 'SERVER_TEMPLATE' || (!access.ledger.fixtureOnly && templateScope.templateVersion !== 'v2')) throw unavailable();
         const metadata: Prepared['intent'] = {
           operationId: receipt.operationId, generationEpoch: scope.generationEpoch, attemptId,
           attemptNo: state.attemptsUsedTotal + 1, interviewId, purpose: 'EVALUATION',
-          promptVersion: 'restricted-evaluation-runtime-v1', outputSchemaVersion: 'GroupedEvaluation.v1',
+          promptVersion: templateScope.templateVersion === 'v2' ? 'restricted-evaluation-runtime-v2' : 'restricted-evaluation-runtime-v1', outputSchemaVersion: 'GroupedEvaluation.v1',
           maxOutputTokens: access.protocol.maxOutputTokens,
           estimatedInputTokens: access.protocol.maxRequestBytes + access.inputOverheadTokens,
           reasoningProfile: 'NO_REASONING', absoluteDeadlineAt: new Date(cutoff).toISOString(),

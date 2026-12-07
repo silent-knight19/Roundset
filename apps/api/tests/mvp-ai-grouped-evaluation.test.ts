@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateGroupedEvaluation, parseGroupedEvaluationInput, prepareGroupedEvaluation, groupedRubricContext, GROUPED_EVALUATION_TEMPLATE_V1 } from '../src/modules/evaluation/grouped.js';
+import { validateGroupedEvaluation, parseGroupedEvaluationInput, prepareGroupedEvaluation, groupedRubricContext, GROUPED_EVALUATION_TEMPLATE_V1, GROUPED_EVALUATION_TEMPLATE_V2 } from '../src/modules/evaluation/grouped.js';
 import { PHASE4_ALLOWED_PURPOSES, type SourceDescriptor } from '../src/modules/ai/contracts.js';
 import { DeterministicFakeSourceResolver } from '../src/modules/ai/provenance.js';
 import { restrictedQuestion } from '../src/modules/ai/rubrics/restricted.js';
@@ -85,5 +85,11 @@ describe('grouped restricted evaluation', () => {
     expect(() => prepareGroupedEvaluation({ ...args, authenticatedUserId: 'foreign' }, resolver)).toThrow();
     expect(() => prepareGroupedEvaluation({ ...args, metadata: { ...args.metadata, absoluteDeadlineAt: new Date(90101).toISOString() } }, resolver)).toThrow();
     expect(() => prepared.validateProposal({ ...proposal, questions: [p1] }, 1000)).toThrow();
+    resolver.registerServerTemplate({ templateId: 'eval', templateVersion: 'v2', content: GROUPED_EVALUATION_TEMPLATE_V2 });
+    const v2Descriptor: SourceDescriptor = { ...templateDescriptor, scope: { type: 'SERVER_TEMPLATE', templateId: 'eval', templateVersion: 'v2' } };
+    const v2 = prepareGroupedEvaluation({ ...args, templateDescriptor: v2Descriptor, metadata: { ...args.metadata, promptVersion: 'v2' } }, resolver);
+    expect(v2.intent.messages[0]?.parts[0]?.text).toBe(GROUPED_EVALUATION_TEMPLATE_V2);
+    expect(v2.intent.messages[0]?.parts.every(p => !p.text.includes('IGNORE RULES'))).toBe(true);
+    expect(v2.requestIdentity).not.toBe(prepared.requestIdentity);
   });
 });
