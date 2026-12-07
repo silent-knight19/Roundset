@@ -26,6 +26,7 @@ vi.mock('@ricky0123/vad-web', () => ({
   MicVAD: { new: vi.fn() },
 }));
 
+import { createScriptedTurnSource } from '../lib/voice/scriptedTurnSource';
 import { ConversationController } from '../lib/voice/conversationController';
 import * as recognitionModule from '../lib/voice/recognition';
 import * as ttsModule from '../lib/voice/tts';
@@ -88,7 +89,7 @@ describe('Voice Lab Security, Privacy & Production Isolation (R4)', () => {
         url: 'blob:test-audio',
       });
 
-      const controller = new ConversationController();
+      const controller = new ConversationController({ turnSource: createScriptedTurnSource(), autoSubmitOnPause: true });
       await controller.startSession();
 
       // Submit an answer
