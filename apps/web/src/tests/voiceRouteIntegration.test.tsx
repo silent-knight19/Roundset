@@ -52,7 +52,8 @@ describe('protected candidate voice route boundary', () => {
     const load = vi.fn<() => Promise<VoiceRuntime>>()
       .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }))
       .mockResolvedValueOnce(runtime);
-    render(<MemoryRouter><InterviewSession client={client} id="fixture" processingApproved loadVoiceRuntime={load} /></MemoryRouter>);
+    const workspace = () => <MemoryRouter><InterviewSession client={client} id="fixture" processingApproved loadVoiceRuntime={load} /></MemoryRouter>;
+    const { rerender } = render(workspace());
     fireEvent.click(await screen.findByRole('button', { name: 'Open voice workspace' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel voice setup' }));
     const open = await screen.findByRole('button', { name: 'Open voice workspace' });
@@ -60,6 +61,8 @@ describe('protected candidate voice route boundary', () => {
     fireEvent.click(open);
     await screen.findByRole('button', { name: 'Enable voice' });
     await act(async () => rejectOld(new Error('stale runtime import')));
+    // A ref-only ownership change becomes visible on the next render.
+    rerender(workspace());
     expect(screen.queryByLabelText('Your answer')).toBeNull();
     expect(screen.getByRole('button', { name: 'Check microphone' }).hasAttribute('disabled')).toBe(true);
     expect(screen.getByRole('button', { name: 'End interview' }).hasAttribute('disabled')).toBe(true);
