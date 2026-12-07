@@ -13,6 +13,8 @@ import {
 } from './tts';
 import { createScriptedTurnSource, type TurnSource, type TurnRequest } from './turnSource';
 
+import { TERMINAL_VOICE_TURN } from './turnOutcome';
+
 export type VoiceStage =
   | 'idle'
   | 'setup'
@@ -22,6 +24,7 @@ export type VoiceStage =
   | 'processing'
   | 'requesting'
   | 'stopped'
+  | 'completed'
   | 'error';
 
 export type VoiceInputMode = 'voice' | 'typed_only';
@@ -35,6 +38,7 @@ export const VOICE_STAGE_LABELS: Record<VoiceStage, string> = {
   processing: 'Processing your answer',
   requesting: 'Waiting for interviewer question',
   stopped: 'Session stopped',
+  completed: 'Interview finished',
   error: 'Session error',
 };
 
@@ -87,6 +91,9 @@ export class ConversationController {
   private disposed = false;
   private readonly turnSource: TurnSource;
   private readonly autoSubmitOnPause: boolean;
+  private readonly canContinue: () => boolean;
+  private draftEdited = false;
+  private audioEnabled = true;
   private currentAudio: ActiveAudio | null = null;
   private finalizeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -96,15 +103,17 @@ export class ConversationController {
     onStateChange?: (state: VoiceControllerState) => void;
     turnSource?: TurnSource;
     autoSubmitOnPause?: boolean;
+    canContinue?: () => boolean;
   }) {
     this.onStateChange = options?.onStateChange;
     // Compatibility for existing laboratory callers; no implicit production source.
     this.turnSource = options?.turnSource ?? createScriptedTurnSource();
     this.autoSubmitOnPause = options?.autoSubmitOnPause ?? !options?.turnSource;
+    this.canContinue = options?.canContinue ?? (() => true);
   }
 
   private isCurrent(session: number): boolean {
-    return this.isRunning && !this.disposed && this.sessionId === session;
+    return this.isRunning && !this.disposed && this.sessionId === session && this.canContinue();
   }
 
   private prepareRecognition(): boolean {
@@ -132,7 +141,7 @@ export class ConversationController {
   }
 
   private startRecognition(): void {
-    if (!this.isRunning || this.inputMode !== 'voice') return;
+    if (!this.isCurrent(this.sessionId) || this.inputMode !== 'voice' || this.draftEdited) return;
     if (!this.recognitionAdapter && !this.prepareRecognition()) {
       this.handleRecognitionError('unavailable', true);
       return;
@@ -207,7 +216,7 @@ export class ConversationController {
   }
 
   public async startSession(): Promise<void> {
-    if (this.isRunning || this.disposed) return;
+    if (this.isRunning || this.disposed || !this.canContinue()) return;
 
     this.isRunning = true;
     const currentSession = ++this.sessionId;
@@ -218,6 +227,8 @@ export class ConversationController {
     this.turnCount = 0;
     this.answerSentAt = null;
     this.inputMode = 'voice';
+    this.draftEdited = false;
+    this.audioEnabled = true;
     this.draft = '';
     this.vadSpeech = false;
     this.microphoneActive = false;
@@ -249,7 +260,7 @@ export class ConversationController {
         const recOk = this.prepareRecognition();
         if (recOk) {
           const vadOk = await vad.initialize();
-          if (!this.isRunning || currentSession !== this.sessionId) {
+          if (!this.isCurrent(currentSession)) {
             // Obsolete or stopped session: do not touch resources owned by subsequent sessions
             return;
           }
@@ -257,7 +268,7 @@ export class ConversationController {
           if (vadOk) {
             const currentVadGen = vad.getStatus().generation;
             const started = await vad.start(currentVadGen);
-            if (!this.isRunning || currentSession !== this.sessionId) {
+            if (!this.isCurrent(currentSession)) {
               return;
             }
 
@@ -275,7 +286,7 @@ export class ConversationController {
           }
         }
       } catch {
-        if (!this.isRunning || currentSession !== this.sessionId) {
+        if (!this.isCurrent(currentSession)) {
           // Late rejection belonging to an obsolete/stopped session must not alter state
           return;
         }
@@ -285,7 +296,7 @@ export class ConversationController {
       this.logEvent('Browser SpeechRecognition unsupported; operating in typed-only mode');
     }
 
-    if (!this.isRunning || currentSession !== this.sessionId) {
+    if (!this.isCurrent(currentSession)) {
       return;
     }
 
@@ -331,7 +342,7 @@ export class ConversationController {
   }
 
   public manualInterrupt(): void {
-    if (!this.isRunning) return;
+    if (!this.isCurrent(this.sessionId)) return;
     if (this.stage === 'speaking' || this.stage === 'generating') {
       this.interruptedCount++;
       this.logEvent('Manual interruption');
@@ -367,17 +378,43 @@ export class ConversationController {
   }
 
   public updateDraft(text: string): void {
-    if (!this.isRunning || (this.stage !== 'listening' && this.stage !== 'processing')) return;
+    if (!this.isCurrent(this.sessionId) || (this.stage !== 'listening' && this.stage !== 'processing')) return;
+    // An explicitly edited candidate answer is authoritative for this turn.
+    // Never overwrite it with a late browser recognition callback.
+    if (!this.autoSubmitOnPause && this.inputMode === 'voice') {
+      this.draftEdited = true;
+      this.releaseRecognition();
+      this.setStatus('Dictation paused for this answer. Edit the transcript and submit when ready.');
+    }
     this.draft = text;
     this.emitState();
   }
 
+  /** Switch input/output to text without cancelling an already-dispatched turn. */
+  public useTypedFallback(): void {
+    if (!this.isCurrent(this.sessionId) || this.stage === 'setup') return;
+    this.audioEnabled = false;
+    this.inputMode = 'typed_only';
+    this.vadSpeech = false;
+    this.microphoneActive = false;
+    this.releaseRecognition();
+    const vad = this.vadAdapter;
+    this.vadAdapter = null;
+    if (vad) void vad.cleanup(vad.getStatus().generation);
+    this.clearTimers();
+    this.cancelPlayback();
+    if (this.stage === 'speaking' || this.stage === 'generating' || this.stage === 'processing') {
+      this.setStage('listening');
+    }
+    this.setStatus('Voice disabled. Continue with typed answers in this interview.');
+  }
+
   /** Explicit finalization: capture one immutable answer before awaiting the source. */
   public async submitAnswer(text: string): Promise<void> {
-    const answer = text.trim();
+    const answer = this.autoSubmitOnPause ? text.trim() : text;
     if (
-      !this.isRunning ||
-      !answer ||
+      !this.isCurrent(this.sessionId) ||
+      !answer.trim() ||
       this.pendingRequest ||
       (this.stage !== 'listening' && this.stage !== 'processing')
     ) {
@@ -392,6 +429,7 @@ export class ConversationController {
     this.cancelPlayback();
     this.vadSpeech = false;
     this.draft = '';
+    this.draftEdited = false;
     this.answerSentAt = performance.now();
     const turnNumber = ++this.turnCount;
     this.appendMessage('candidate', answer);
@@ -429,6 +467,13 @@ export class ConversationController {
       ]);
       if (!this.isCurrent(request.sessionId) || this.pendingRequest !== operation) return;
       if (signal.aborted) throw new Error('Turn request cancelled');
+      if (response === TERMINAL_VOICE_TURN) {
+        this.releaseSession();
+        this.draft = '';
+        this.setStage('completed');
+        this.setStatus('Interview ended. Check the server-confirmed result.');
+        return;
+      }
       if (typeof response !== 'string' || !response.trim() || response.length > 4000) {
         throw new Error('Invalid turn response');
       }
@@ -456,7 +501,12 @@ export class ConversationController {
   }
 
   private async speak(text: string, sessionGen: number): Promise<void> {
-    if (!this.isRunning || this.sessionId !== sessionGen) return;
+    if (!this.isCurrent(sessionGen)) return;
+    if (!this.audioEnabled) {
+      this.setStage('listening');
+      this.setStatus('Your turn. Type your answer and submit when ready.');
+      return;
+    }
     const currentToken = ++this.playbackToken;
 
     this.setStage('generating');
@@ -471,16 +521,15 @@ export class ConversationController {
       const output = await synthesizeKokoro(text, this.voice);
 
       if (
-        !this.isRunning ||
-        this.playbackToken !== currentToken ||
-        this.sessionId !== sessionGen
+        !this.isCurrent(sessionGen) ||
+        this.playbackToken !== currentToken
       ) {
         return;
       }
 
       const audio = playAudioBlob(output.blob, {
         onPlaying: () => {
-          if (this.playbackToken !== currentToken || this.sessionId !== sessionGen) return;
+          if (this.playbackToken !== currentToken || !this.isCurrent(sessionGen)) return;
           this.setStage('speaking');
           this.setStatus(
             this.inputMode === 'voice'
@@ -496,7 +545,7 @@ export class ConversationController {
           );
         },
         onEnded: () => {
-          if (this.playbackToken !== currentToken || this.sessionId !== sessionGen || !this.isRunning) {
+          if (this.playbackToken !== currentToken || !this.isCurrent(sessionGen)) {
             return;
           }
           this.cancelPlayback();
@@ -514,7 +563,7 @@ export class ConversationController {
           }
         },
         onError: () => {
-          if (this.playbackToken !== currentToken || this.sessionId !== sessionGen) return;
+          if (this.playbackToken !== currentToken || !this.isCurrent(sessionGen)) return;
           this.cancelPlayback();
           this.setStage('listening');
           this.setStatus(
@@ -533,8 +582,7 @@ export class ConversationController {
     } catch {
       if (
         this.playbackToken !== currentToken ||
-        this.sessionId !== sessionGen ||
-        !this.isRunning
+        !this.isCurrent(sessionGen)
       ) {
         return;
       }
@@ -547,7 +595,7 @@ export class ConversationController {
   }
 
   private handleVoiceStart(): void {
-    if (!this.isRunning || this.inputMode !== 'voice' || this.stage === 'requesting' || this.stage === 'setup') return;
+    if (!this.isCurrent(this.sessionId) || this.inputMode !== 'voice' || this.stage === 'requesting' || this.stage === 'setup') return;
     this.vadSpeech = true;
     this.emitState();
 
@@ -576,7 +624,7 @@ export class ConversationController {
   }
 
   private handleVoiceEnd(): void {
-    if (!this.isRunning || this.inputMode !== 'voice' || this.stage === 'requesting' || this.stage === 'setup') return;
+    if (!this.isCurrent(this.sessionId) || this.inputMode !== 'voice' || this.stage === 'requesting' || this.stage === 'setup') return;
     this.vadSpeech = false;
     this.emitState();
 
@@ -608,7 +656,8 @@ export class ConversationController {
 
   private handleTranscript(transcript: RecognitionTranscript): void {
     if (
-      !this.isRunning ||
+      !this.isCurrent(this.sessionId) ||
+      this.draftEdited ||
       (this.stage !== 'listening' && this.stage !== 'processing')
     ) {
       return;
@@ -618,8 +667,8 @@ export class ConversationController {
   }
 
   private handleRecognitionError(error: string, isPermissionDenied: boolean): void {
-    if (!this.isRunning || this.inputMode !== 'voice') return;
-    if (isPermissionDenied) {
+    if (!this.isCurrent(this.sessionId) || this.inputMode !== 'voice') return;
+    if (isPermissionDenied || ['audio-capture', 'network', 'service-not-allowed'].includes(error)) {
       const vad = this.vadAdapter;
       this.vadAdapter = null;
       this.inputMode = 'typed_only';
@@ -635,9 +684,9 @@ export class ConversationController {
       if (vad) void vad.destroy(vad.getStatus().generation);
 
       this.setStatus(
-        'Microphone/SpeechRecognition permission was denied. Switched to typed-answer mode.',
+        isPermissionDenied ? 'Microphone/SpeechRecognition permission was denied. Switched to typed-answer mode.' : 'Speech recognition unavailable. Switched to typed-answer mode.',
       );
-      this.logEvent('Microphone permission denied; voice pipeline disposed; switched to typed-only mode');
+      this.logEvent('Voice input unavailable; pipeline disposed; switched to typed-only mode');
       this.emitState();
     } else if (error !== 'aborted' && error !== 'no-speech') {
       this.logEvent('Speech recognition warning');

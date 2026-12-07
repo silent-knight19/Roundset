@@ -9,6 +9,7 @@ import { InterviewSession } from '../components/interview/InterviewSession';
 import { InterviewResult } from '../pages/InterviewResultPage';
 import { CandidateDashboard } from '../pages/DashboardPage';
 import { newerSnapshot, remainingMs, waitForPoll, pollNext, pollResult } from '../lib/interview/recovery';
+import { TERMINAL_VOICE_TURN } from '../lib/voice/turnOutcome';
 import { createInterviewVoiceTurnSource } from '../lib/interview/voiceTurnSource';
 
 const serverNow = '2026-12-06T00:00:00.000Z';
@@ -355,5 +356,29 @@ describe('candidate interview flow using strict synthetic responses', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh result' }));
     await screen.findByText('6.5', { exact: false });
     expect(fetcher.mock.calls.filter(call => call[1]?.method === 'POST')).toHaveLength(1);
+  });
+
+  it('returns explicit terminal voice outcome after finalization without advancing', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(active))
+      .mockResolvedValueOnce(response(receipt(completed, 'ANSWER_FINALIZED')));
+    const onSnapshot = vi.fn();
+    const source = createInterviewVoiceTurnSource({ client, interviewId: 'synthetic', processingAllowed: () => true, onSnapshot });
+    const signal = new AbortController().signal;
+    await source.request({ kind: 'initial', sessionId: 1 }, signal);
+    await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic answer' }, signal)).resolves.toBe(TERMINAL_VOICE_TURN);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(onSnapshot).toHaveBeenLastCalledWith(completed);
+  });
+  it('returns explicit terminal voice outcome after advance', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(active))
+      .mockResolvedValueOnce(response(receipt(finalized, 'ANSWER_FINALIZED')))
+      .mockResolvedValueOnce(response(receipt(completed, 'COMPLETED')));
+    const source = createInterviewVoiceTurnSource({ client, interviewId: 'synthetic', processingAllowed: () => true, onSnapshot: vi.fn() });
+    const signal = new AbortController().signal;
+    await source.request({ kind: 'initial', sessionId: 1 }, signal);
+    await expect(source.request({ kind: 'answer', sessionId: 1, turnNumber: 1, answer: 'Synthetic answer' }, signal)).resolves.toBe(TERMINAL_VOICE_TURN);
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 });
