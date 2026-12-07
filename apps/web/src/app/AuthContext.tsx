@@ -45,6 +45,7 @@ export interface AuthContextValue extends AuthState {
   getAccessToken: () => string | null;
   identityChangesAvailable: () => boolean;
   mutateIdentity: <T>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
+  terminateAccountMutation: <T>(fence: SessionFence, action: 'revoke' | 'delete', request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
   captureFence: () => SessionFence | null;
   isFenceCurrent: (fence: SessionFence) => boolean;
   authenticateGoogle: (fence: SessionFence, input: GoogleExchangeRequest, signal?: AbortSignal) => Promise<IdentityMutationResult<void>>;
@@ -380,15 +381,30 @@ export function AuthProvider({
     return outcome.result;
   }, [clearInMemorySession, getAccessToken]);
 
+  const terminateAccountMutation = useCallback(async <T,>(fence: SessionFence, action: 'revoke' | 'delete',
+    request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal): Promise<IdentityMutationResult<T>> => {
+    const coordinator = coordinatorRef.current;
+    const bearer = getAccessToken();
+    if (!coordinator || !bearer || !coordinator.isFenceCurrent(fence)) return { kind: 'aborted' };
+    const outcome = await coordinator.explicitMutation(fence, 'terminate', () => request(bearer), signal);
+    // Never clear a newer sign-in's credentials on a late response.
+    if (accessTokenRef.current === bearer) {
+      if (outcome.result.kind === 'success') clearInMemorySession('relogin_required', null,
+        action === 'delete' ? 'Deletion request accepted. Account deletion is pending; permanent deletion is not confirmed.' : 'This session was revoked. Sign in again.');
+      else if (outcome.result.kind === 'uncertain') clearInMemorySession('relogin_required', 'uncertain_refresh', 'Account operation outcome is unconfirmed. Do not retry the same proof.');
+    }
+    return outcome.result;
+  }, [clearInMemorySession, getAccessToken]);
+
   const value = useMemo<AuthContextValue>(
     () => ({
       ...state,
-      getAccessToken, identityChangesAvailable, mutateIdentity, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
+      getAccessToken, identityChangesAvailable, mutateIdentity, terminateAccountMutation, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
       refresh,
       logout,
       logoutAll,
     }),
-    [state, getAccessToken, identityChangesAvailable, mutateIdentity, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
+    [state, getAccessToken, identityChangesAvailable, mutateIdentity, terminateAccountMutation, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

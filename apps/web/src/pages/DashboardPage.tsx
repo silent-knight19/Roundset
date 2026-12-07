@@ -53,6 +53,7 @@ export function CandidateDashboard({ client }: { client: InterviewClient }) {
         <button className={secondary} disabled={history.kind !== 'ready' || !history.data.nextCursor || cursors.length >= 10 || cursors.includes(history.data.nextCursor)} onClick={() => { if (history.kind === 'ready' && history.data.nextCursor && !cursors.includes(history.data.nextCursor) && cursors.length < 10) { pageChanged.current = true; setCursors(values => [...values, history.data.nextCursor!]); } }}>Next</button>
       </div>
     </section>
+    <Link to="/account/settings" className="text-sm font-medium text-blue-700 underline">Account settings</Link>
     <Link to="/account/identities" className="text-sm font-medium text-blue-700 underline">Manage sign-in methods</Link>
   </div>;
 }
