@@ -335,13 +335,26 @@ export class RuntimeProviderBudgetLedger {
    * transaction. Only the successful commit path mints a process-local handle;
    * a lost/ambiguous commit or a raw provisional reservation cannot authorize send. */
   async admit(prepare: (session: ClientSession) => Promise<BudgetAdmission>): Promise<BudgetPermit> {
+    const result = await this.admitOrReturn<never>(async session => ({ kind: 'ADMIT', input: await prepare(session) }));
+    if (result.kind !== 'ADMITTED') throw invalid();
+    return result.permit;
+  }
+  /** Evaluation may commit a replay, pending or terminal no-inference outcome
+   * without consuming a provider attempt. A new admission uses the same
+   * transaction engine and confirmed handle as question generation. */
+  async admitOrReturn<T>(prepare: (session: ClientSession) => Promise<
+    { kind: 'ADMIT'; input: BudgetAdmission } | { kind: 'NO_DISPATCH'; value: T }>,
+  ): Promise<{ kind: 'ADMITTED'; permit: BudgetPermit } | { kind: 'NO_DISPATCH'; value: T }> {
     this.#check();
     const committed = await runAuthTransaction(this.#connection, async session => {
-      const input = await prepare(session);
-      return this.reserveInTransaction(input, session);
+      const decision = await prepare(session);
+      if (decision.kind === 'NO_DISPATCH') return decision;
+      return { kind: 'ADMITTED' as const, permit: await this.reserveInTransaction(decision.input, session) };
     });
-    Object.freeze(committed);
-    confirmedAdmissions.set(committed, { fixture: this.#fixture, policyVersion: this.policyVersion, connection: this.#connection });
+    if (committed.kind === 'ADMITTED') {
+      Object.freeze(committed.permit);
+      confirmedAdmissions.set(committed.permit, { fixture: this.#fixture, policyVersion: this.policyVersion, connection: this.#connection });
+    }
     return committed;
   }
   assertSyntheticDispatchEnabled(): void { this.#check(); }

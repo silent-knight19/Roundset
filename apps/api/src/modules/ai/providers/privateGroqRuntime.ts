@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import type { ClientSession, Connection } from 'mongoose';
 import { z } from 'zod';
 import { INTERVIEW_MVP_POLICY as P } from '@roundset/contracts';
+import type { EvaluationBoundary } from '../../interview/boundary.js';
+import type { DurableEvaluationStore } from '../../evaluation/store.js';
+import { buildEvaluationBoundary, type PrivateEvaluationPorts } from '../../evaluation/service.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../../auth/authorizationFence.js';
 import { runAuthTransaction } from '../../auth/transaction.js';
 import type { AccessTokenPayload } from '../../auth/session/types.js';
@@ -9,7 +12,7 @@ import { RuntimeProviderBudgetLedger, type BudgetPermit } from '../budget/ledger
 import { SanitizedAiError, type GenerationIntent } from '../contracts.js';
 import { prepareMainQuestion, prepareFollowUp, type AuthoritativeGenerationHistory } from '../generation.js';
 import { resolvePrivateAdmissionProof, type PrivateAdmissionProof, type InterviewClaimSnapshot,
-  type PrivateAdmissionTransactionPorts, type PrivateAuthoritySnapshot } from '../privateAdmission.js';
+  type PrivateAdmissionTransactionPorts, type PrivateAuthoritySnapshot, type PrivateRuntimeClaim } from '../privateAdmission.js';
 import type { AuthoritativeSourceResolver } from '../provenance.js';
 import type { QuestionProposalV1, FollowUpProposalV1 } from '../schemas/proposals.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
@@ -131,7 +134,7 @@ export class PrivateGroqQuestionRuntime {
         authority.sessionEpoch !== claims.epoch || authority.tokenExpiresAt !== claims.exp * 1000) throw denied();
     return authority;
   }
-  #proof(authority: PrivateAuthoritySnapshot, claim: InterviewClaimSnapshot, intent: GenerationIntent, resolver: AuthoritativeSourceResolver) {
+  #proof(authority: PrivateAuthoritySnapshot, claim: PrivateRuntimeClaim, intent: GenerationIntent, resolver: AuthoritativeSourceResolver) {
     return resolvePrivateAdmissionProof(authority, claim, intent, resolver, Date.now(), this.#config.providerPolicyRevision);
   }
   /** Called with already authenticated server claims and durable operation ID.
@@ -146,14 +149,8 @@ export class PrivateGroqQuestionRuntime {
     const started = Date.now();
     let admission: Admission | undefined;
     let permit: BudgetPermit | undefined;
-    let sendClaimed = false;
-    const controller = new AbortController();
-    const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
-    const aborted = () => new SanitizedAiError(cancellation?.aborted ? 'AI_ABORTED' : 'AI_TIMEOUT', 'Private generation interrupted');
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let listener: (() => void) | undefined;
     try {
-      if (signal.aborted) throw aborted();
+      if (cancellation?.aborted) throw denied();
       permit = await this.#ledger.admit(async tx => {
         const authority = await this.#authority(claims, tx);
         const claim = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);
@@ -180,7 +177,7 @@ export class PrivateGroqQuestionRuntime {
         if (resolved.binding.requestIdentity !== prepared.requestIdentity) throw denied();
         const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: resolved.flattenedMessages,
           max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
-        if (Buffer.byteLength(body) > this.#config.protocol.maxRequestBytes || signal.aborted) throw denied();
+        if (Buffer.byteLength(body) > this.#config.protocol.maxRequestBytes || cancellation?.aborted) throw denied();
         const updated = await this.#ports.fenceInterviewClaim(claim, tx);
         if (!sameClaim(claim, updated, 1, 1)) throw denied();
         admission = { proof: resolved.binding, claim: updated, prepared, body };
@@ -193,11 +190,9 @@ export class PrivateGroqQuestionRuntime {
       const committed = admission as Admission | undefined;
       if (!committed || permit.attemptId !== attemptId || permit.requestIdentity !== committed.proof.requestIdentity) throw denied();
       const cutoff = Math.min(committed.proof.deadlineAt, permit.leaseUntil);
-      if (signal.aborted || Date.now() >= cutoff || Date.now() >= permit.permitNotAfter) throw aborted();
-      timer = setTimeout(() => controller.abort(), cutoff - Date.now());
       let sendClaim: InterviewClaimSnapshot | undefined;
-      const receipt = await this.#ledger.claimPrivateSend(permit, async tx => {
-        if (signal.aborted) throw aborted();
+      const result = await this.#dispatchAdmitted(permit, committed.prepared, committed.body, cutoff, async tx => {
+        if (cancellation?.aborted) throw denied();
         const authority = await this.#authority(claims, tx);
         const current = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);
         const resolver = await this.#ports.loadSourceResolver(claims.sub, interviewId, committed.prepared.intent, tx);
@@ -206,21 +201,62 @@ export class PrivateGroqQuestionRuntime {
         const fenced = await this.#ports.fenceCurrentClaim(current, tx);
         if (!sameClaim(current, fenced, 0, 1)) throw denied();
         sendClaim = fenced;
+      }, cancellation);
+      const sent = sendClaim as InterviewClaimSnapshot | undefined;
+      if (!sent) throw denied();
+      await runAuthTransaction(this.#connection, async tx => {
+        if (cancellation?.aborted || Date.now() >= cutoff) throw denied();
+        const authority = await this.#authority(claims, tx);
+        const current = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);
+        const resolver = await this.#ports.loadSourceResolver(claims.sub, interviewId, committed.prepared.intent, tx);
+        if (!sameClaim(sent, current, 0, 0) ||
+            !sameProof(committed.proof, this.#proof(authority, current, committed.prepared.intent, resolver).binding)) throw denied();
+        // Chat 2 publication performs the actual guarded domain write, including P3/Q1 if applicable.
+        await this.#ports.publishQuestion(current, { attemptId, proposal: result, provider: 'GROQ', modelId: GROQ_MODEL_ID }, tx);
+      });
+    } catch (error) {
+      if (permit) {
+        try { await this.#ledger.cancelBeforeSend(permit); }
+        catch { /* already claimed/settled/ambiguous: never release uncertain work */ }
+      }
+      if (error instanceof SanitizedAiError) throw new SanitizedAiError(error.code, 'Private generation failed');
+      throw unavailable();
+    }
+  }
+
+  /** Both private question generation and evaluation use this exact Groq
+   * dispatcher. No arbitrary public body, credential or transport entrypoint. */
+  async #dispatchAdmitted<T>(permit: BudgetPermit,
+    prepared: { intent: GenerationIntent; validateProposal(raw: unknown, now: number): T },
+    body: string, cutoff: number, freshFence: (tx: ClientSession) => Promise<void>, cancellation?: AbortSignal): Promise<T> {
+    let sendClaimed = false;
+    const controller = new AbortController();
+    const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
+    const aborted = () => new SanitizedAiError(cancellation?.aborted ? 'AI_ABORTED' : 'AI_TIMEOUT', 'Private generation interrupted');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let listener: (() => void) | undefined;
+    try {
+      this.#check();
+      if (signal.aborted || Date.now() >= cutoff || Date.now() >= permit.permitNotAfter ||
+          Buffer.byteLength(body) > this.#config.protocol.maxRequestBytes) throw aborted();
+      timer = setTimeout(() => controller.abort(), Math.max(1, cutoff - Date.now()));
+      const receipt = await this.#ledger.claimPrivateSend(permit, async tx => {
+        if (signal.aborted) throw aborted();
+        await freshFence(tx);
+        if (signal.aborted) throw aborted();
       });
       sendClaimed = true;
-      const sent = sendClaim as InterviewClaimSnapshot | undefined;
       this.#check();
-      if (!sent || signal.aborted || Date.now() >= cutoff || Date.now() >= receipt.permitNotAfter ||
-          receipt.maxOutputTokens !== committed.prepared.intent.maxOutputTokens ||
-          receipt.inputTokenUpperBound !== committed.prepared.intent.estimatedInputTokens) throw aborted();
+      if (signal.aborted || Date.now() >= cutoff || Date.now() >= receipt.permitNotAfter ||
+          receipt.maxOutputTokens !== prepared.intent.maxOutputTokens ||
+          receipt.inputTokenUpperBound !== prepared.intent.estimatedInputTokens) throw aborted();
       const interrupted = new Promise<never>((_, reject) => {
         listener = () => reject(aborted()); signal.addEventListener('abort', listener, { once: true });
       });
       const work = async () => {
-        const response = this.#fixture ? await this.#fixture(committed.body, signal) :
+        const response = this.#fixture ? await this.#fixture(body, signal) :
           await fetch(GROQ_ENDPOINT, { method: 'POST', redirect: 'error', signal,
-            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + this.#credential },
-            body: committed.body });
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + this.#credential }, body });
         if (signal.aborted || Date.now() >= cutoff) throw aborted();
         if (!response.ok) {
           void response.body?.cancel().catch(() => undefined);
@@ -228,27 +264,16 @@ export class PrivateGroqQuestionRuntime {
           throw unavailable();
         }
         return parseGroqProtocolResult(await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes),
-          raw => committed.prepared.validateProposal(raw, Date.now()));
+          raw => prepared.validateProposal(raw, Date.now()));
       };
       const result = await Promise.race([work(), interrupted]);
       if (result.usage.estimated || result.usage.totalTokens === undefined) throw unavailable();
       await this.#ledger.settleKnown(permit, result.usage.totalTokens);
       if (result.usage.totalTokens > receipt.reservedTokens || signal.aborted || Date.now() >= cutoff) throw unavailable();
-      await runAuthTransaction(this.#connection, async tx => {
-        if (signal.aborted || Date.now() >= cutoff) throw aborted();
-        const authority = await this.#authority(claims, tx);
-        const current = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);
-        const resolver = await this.#ports.loadSourceResolver(claims.sub, interviewId, committed.prepared.intent, tx);
-        if (!sameClaim(sent, current, 0, 0) ||
-            !sameProof(committed.proof, this.#proof(authority, current, committed.prepared.intent, resolver).binding)) throw denied();
-        // Chat 2 publication performs the actual guarded domain write, including P3/Q1 if applicable.
-        await this.#ports.publishQuestion(current, { attemptId, proposal: result.value, provider: 'GROQ', modelId: GROQ_MODEL_ID }, tx);
-      });
+      return result.value;
     } catch (error) {
-      if (permit) {
-        try { if (sendClaimed) await this.#ledger.markUnknown(permit); else await this.#ledger.cancelBeforeSend(permit); }
-        catch { /* ambiguity or settled: no retry, no release of uncertain remote work */ }
-      }
+      try { if (sendClaimed) await this.#ledger.markUnknown(permit); else await this.#ledger.cancelBeforeSend(permit); }
+      catch { /* ambiguous/settled: retain charges, never retry */ }
       if (signal.aborted) throw aborted();
       if (error instanceof SanitizedAiError) throw new SanitizedAiError(error.code, 'Private generation failed');
       throw unavailable();
@@ -257,5 +282,21 @@ export class PrivateGroqQuestionRuntime {
       if (listener) signal.removeEventListener('abort', listener);
       controller.abort();
     }
+  }
+
+  /** Actual HTTP-facing business service; mounting and authoritative completed
+   * claim ports remain Chat 2's responsibility. */
+  evaluationBoundary(store: DurableEvaluationStore, ports: PrivateEvaluationPorts): EvaluationBoundary {
+    this.#check();
+    store.assertCompositionConnection(this.#connection);
+    return buildEvaluationBoundary(store, ports, {
+      connection: this.#connection, ledger: this.#ledger, protocol: this.#config.protocol,
+      inputOverheadTokens: this.#config.verifiedInputOverheadTokens,
+      policyRevision: this.#config.providerPolicyRevision,
+      check: () => this.#check(),
+      authorize: (claims, tx) => this.#authority(claims, tx),
+      dispatch: (permit, prepared, body, cutoff, freshFence) =>
+        this.#dispatchAdmitted(permit, prepared, body, cutoff, freshFence),
+    });
   }
 }
