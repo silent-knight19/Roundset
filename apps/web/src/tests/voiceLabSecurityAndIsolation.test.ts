@@ -168,6 +168,10 @@ describe('Voice Lab Security, Privacy & Production Isolation (R4)', () => {
         const content = fs.readFileSync(path.join(distDir, jsFile), 'utf-8');
         expect(content).not.toContain('dev/voice-lab');
         expect(content).not.toContain('VoiceLabPage');
+        expect(content).not.toContain('onnx-community/Kokoro-82M-v1.0-ONNX');
+        expect(content).not.toContain('cdn.jsdelivr.net/npm/@ricky0123/vad-web');
+        expect(content).not.toContain('cdn.jsdelivr.net/npm/onnxruntime-web');
+        expect(content).not.toContain('Welcome to your practice interview.');
       }
     }, 30000);
   });
