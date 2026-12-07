@@ -166,8 +166,10 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
       patch({ permission: 'granted', track: track.muted || !track.enabled ? 'muted' : 'live' });
     } catch (error) {
       if (valid()) {
-        const denied = error instanceof Error && (error.name === 'NotAllowedError' || error.name === 'SecurityError');
-        patch({ track: denied ? 'denied' : 'unavailable' });
+        // DOMException can originate in a different browser realm.
+        const name = typeof error === 'object' && error !== null && 'name' in error ? error.name : undefined;
+        const denied = name === 'NotAllowedError' || name === 'SecurityError';
+        patch({ track: denied ? 'denied' : 'unavailable', ...(denied ? { permission: 'denied' } : {}) });
         setNotice(denied ? 'Device access was denied or blocked. Check browser permissions.' : 'Device access is unavailable. Check your device and browser.');
       }
     } finally {
