@@ -48,24 +48,7 @@ function bytes(file) {
 function git(hf, args) {
   return execFileSync('git', ['--no-replace-objects', '-C', hf, ...args], { maxBuffer: 8 * 1024 * 1024 });
 }
-function collect(hfArg) {
-  const hf = realpathSync(hfArg);
-  if (git(hf, ['rev-parse', 'HEAD']).toString().trim() !== REV) throw Error('Wrong model revision');
-  if (git(hf, ['remote', 'get-url', 'origin']).toString().trim() !== 'https://huggingface.co/' + MODEL) throw Error('Wrong model origin');
-  const files = new Map();
-  function add(name, file, origin, expected) {
-    const actual = bytes(file);
-    if (expected && (expected.bytes !== actual.bytes || expected.sha256 !== actual.sha256)) throw Error('Asset digest mismatch: ' + name);
-    if (files.has(name)) throw Error('Duplicate asset path');
-    files.set(name, { file, record: { path: name, ...actual, ...origin } });
-  }
-  for (const name of MODEL_FILES) {
-    const blob = git(hf, ['show', REV + ':' + name]);
-    const pointer = parseLfsPointer(blob);
-    if ((name.endsWith('.onnx') || name.endsWith('.bin')) && !pointer) throw Error('Expected pinned LFS pointer: ' + name);
-    const expected = pointer ?? { bytes: blob.length, sha256: sha256(blob) };
-    add('kokoro/' + MODEL + '/' + name, regular(hf, name), { source: 'https://huggingface.co/' + MODEL + '/blob/' + REV + '/' + name, revision: REV, declaredLicense: 'Apache-2.0', runtimeConsumer: 'kokoro-js@1.2.1 / transformers@3.8.1' }, expected);
-  }
+function collectNpm(add) {
   const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8'));
   for (const [pkg, version, integrity, dest] of PINS) {
     const entry = lock.packages?.[pkg];
@@ -86,6 +69,32 @@ function collect(hfArg) {
     for (const name of names) add(dest + '/' + name, regular(root, 'dist/' + name), { ...origin, sourceFile: 'dist/' + name,
       declaredAssetLicense: name === 'silero_vad_v6.onnx' ? 'MIT (upstream Silero; review packaged notice)' : meta.license });
   }
+}
+/** Reviewable npm asset inventory from this exact installed lock graph. */
+export function npmAssetInventory() {
+  const assets = [];
+  collectNpm((path, file, origin) => assets.push({ path, ...bytes(file), ...origin }));
+  return assets.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+function collect(hfArg) {
+  const hf = realpathSync(hfArg);
+  if (git(hf, ['rev-parse', 'HEAD']).toString().trim() !== REV) throw Error('Wrong model revision');
+  if (git(hf, ['remote', 'get-url', 'origin']).toString().trim() !== 'https://huggingface.co/' + MODEL) throw Error('Wrong model origin');
+  const files = new Map();
+  function add(name, file, origin, expected) {
+    const actual = bytes(file);
+    if (expected && (expected.bytes !== actual.bytes || expected.sha256 !== actual.sha256)) throw Error('Asset digest mismatch: ' + name);
+    if (files.has(name)) throw Error('Duplicate asset path');
+    files.set(name, { file, record: { path: name, ...actual, ...origin } });
+  }
+  for (const name of MODEL_FILES) {
+    const blob = git(hf, ['show', REV + ':' + name]);
+    const pointer = parseLfsPointer(blob);
+    if ((name.endsWith('.onnx') || name.endsWith('.bin')) && !pointer) throw Error('Expected pinned LFS pointer: ' + name);
+    const expected = pointer ?? { bytes: blob.length, sha256: sha256(blob) };
+    add('kokoro/' + MODEL + '/' + name, regular(hf, name), { source: 'https://huggingface.co/' + MODEL + '/blob/' + REV + '/' + name, revision: REV, declaredLicense: 'Apache-2.0', runtimeConsumer: 'kokoro-js@1.2.1 / transformers@3.8.1' }, expected);
+  }
+  collectNpm(add);
   const manifest = { schema: 'RoundsetVoiceAssets.v1', modelRevision: REV, servingPrefix: '/voice-assets/v1/',
     assets: [...files.values()].map(x => x.record).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0) };
   return { files, encoded: JSON.stringify(manifest, null, 2) + '\n' };
@@ -126,6 +135,7 @@ function verifyTree(root, files) {
 }
 function main() {
   const [mode, hf, manifest, digest, out] = process.argv.slice(2);
+  if (mode === 'npm-inventory') { process.stdout.write(JSON.stringify(npmAssetInventory(), null, 2) + '\n'); return; }
   if (!['inventory', 'provision', 'verify'].includes(mode) || !hf || (mode !== 'inventory' && (!manifest || !digest || !out))) {
     throw Error('Usage: prepare-voice-assets.mjs inventory <model-checkout> | provision/verify <model-checkout> <reviewed-manifest> <sha256> <external-dir>');
   }
