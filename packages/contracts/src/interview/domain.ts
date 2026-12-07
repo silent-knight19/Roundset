@@ -92,6 +92,15 @@ export function isTerminalInterviewStatus(status: InterviewStatus): boolean {
     status === 'ABORTED_PREFLIGHT' || status === 'ABORTED_SYSTEM' || status === 'EXPIRED';
 }
 
+// Additive v1 recovery extension; absent on older servers. A client must not
+// invent an operation or closed turn when the extension is absent.
+export const InterviewRecoveryV1Schema = z.discriminatedUnion('kind', [
+  z.object({ version: z.literal(1), kind: z.literal('START'), operationId: InterviewResourceIdSchema }).strict(),
+  z.object({ version: z.literal(1), kind: z.literal('ADVANCE'), operationId: InterviewResourceIdSchema,
+    closedTurnId: InterviewResourceIdSchema, revision: InterviewVersionSchema }).strict(),
+]);
+export type InterviewRecoveryV1 = z.infer<typeof InterviewRecoveryV1Schema>;
+
 const snapshotFields = {
   interviewId: InterviewResourceIdSchema,
   status: InterviewStatusSchema,
@@ -118,7 +127,15 @@ function validSnapshotClock(value: {
 export const CandidateInterviewSnapshotSchema = z.object({
   ...snapshotFields,
   currentQuestion: CandidateQuestionSchema.nullable(),
+  recovery: InterviewRecoveryV1Schema.optional(),
 }).strict().superRefine((snapshot, ctx) => {
+  if (snapshot.recovery !== undefined) {
+    const eligible = snapshot.currentQuestion === null &&
+      (snapshot.recovery.kind === 'START' ? snapshot.status === 'READY' :
+        ['ACTIVE', 'RECOVERING'].includes(snapshot.status) && snapshot.effectiveDeadlineAt !== null &&
+        Date.parse(snapshot.serverNow) < Date.parse(snapshot.effectiveDeadlineAt));
+    if (!eligible) ctx.addIssue({ code: 'custom', path: ['recovery'], message: 'Recovery is not currently eligible' });
+  }
   if (!validSnapshotClock(snapshot)) {
     ctx.addIssue({ code: 'custom', path: ['effectiveDeadlineAt'], message: 'Invalid interview clock' });
   }
