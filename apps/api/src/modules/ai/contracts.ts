@@ -8,10 +8,11 @@ export type Purpose =
   | 'PLAN'
   | 'QUESTION'
   | 'FOLLOW_UP'
-  | 'CONTEXT_SUMMARY';
+  | 'CONTEXT_SUMMARY'
+  | 'EVALUATION';
 
-/** Reserved for Phase 7; not callable as a Phase 4 feature. */
-export type ReservedPurpose = 'EVALUATION' | 'REPORT';
+/** REPORT remains reserved; EVALUATION is internal Phase 7 only. */
+export type ReservedPurpose = 'REPORT';
 
 export type ProviderId = 'GROQ' | 'CLOUDFLARE' | 'MOCK';
 

@@ -4,6 +4,8 @@ import { InterviewConfigSchema, InterviewRoleSchema, InterviewRoleTracks, Interv
 import { InterviewClientError, type InterviewClient, type InterviewOperation } from '../../lib/interview/interviewClient';
 import { Notice, field, panel, primary, secondary, readable, recoverable, safeMessage, useCandidateLoad } from './CandidateUi';
 
+import { PracticeObservations } from './PracticeObservations';
+
 export const initialConfig: InterviewConfig = {
   role: 'backend_engineer', track: 'node_ts', topic: 'api_design', difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: INTERVIEW_MVP_POLICY.durationMinutes,
 };
@@ -68,7 +70,7 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
       if (operation.current === controller) { operation.current = null; if (!controller.signal.aborted) setBusy(false); }
     }
   };
-  return <div className="mx-auto max-w-5xl space-y-6">
+  return <div data-interview-workspace className="mx-auto max-w-5xl space-y-6">
     <header><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 className="mt-3 text-3xl font-bold tracking-tight">Interview Session</h1><p className="mt-2 text-sm text-slate-600">Choose your technical practice with Ellis.</p></header>
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
       <form className={panel + ' space-y-5'} onSubmit={event => { event.preventDefault(); void submit(); }}>
@@ -95,6 +97,7 @@ export function InterviewSetup({ client, processingApproved }: { client: Intervi
           <button type="button" className={secondary} disabled={busy} onClick={() => setRevision(value => value + 1)}>Refresh readiness</button>
           {config.mode === 'VOICE' && <Notice>Microphone permission not requested. Voice activation and browser readiness validation are pending approval. Choose text mode for typed practice.</Notice>}
         </section>
+        <PracticeObservations isCurrent={client.isCurrent} />
         <section className={panel + ' space-y-3'}><h2 className="font-semibold">Privacy and processing</h2><p className="text-sm text-slate-600">No practice answers are stored in browser storage by this page. The server controls processing eligibility, credit reservations and interview access.</p>{!processingApproved && <Notice error>Approved interview processing policy is not available. Starting a new interview is disabled.</Notice>}</section>
       </aside>
     </div>
