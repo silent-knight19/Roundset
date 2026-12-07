@@ -12,6 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "1.3.0",
     "@ricky0123/vad-web": "0.0.31",
     "@roundset/contracts": "*",
     "firebase": "12.19.0",

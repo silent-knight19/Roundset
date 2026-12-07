@@ -4,7 +4,7 @@ import { InterviewStatusSchema } from '../domain.js';
 import {
   CandidateInterviewSnapshotSchema, InterviewOperationReceiptSchema, InterviewResourceIdSchema,
   InterviewHistoryItemSchema, InterviewHistoryCursorSchema, InterviewOverallScoreSchema,
-  InterviewPollAfterSchema, INTERVIEW_HISTORY_MAX_LIMIT, isTerminalInterviewStatus,
+  InterviewPollAfterSchema, InterviewUtcTimestampSchema, INTERVIEW_HISTORY_MAX_LIMIT, isTerminalInterviewStatus,
 } from './domain.js';
 import {
   NextGenerationStatusSchema, ReconciliationActionSchema, InterviewRecoveryActionSchema, EvaluationStatusSchema,
@@ -152,7 +152,8 @@ export const InterviewErrorCodeSchema = z.enum([
   'INTERVIEW_ALREADY_STARTED', 'ACTIVE_INTERVIEW_EXISTS', 'RECONCILIATION_PENDING', 'RESERVATION_EXPIRED',
   'AUTH_RATE_LIMITED', 'AI_RATE_LIMITED', 'AI_CAPACITY_UNAVAILABLE', 'AI_PROVIDER_UNAVAILABLE',
   'AI_SCHEMA_INVALID', 'AI_PRIVACY_INELIGIBLE', 'AI_TIMEOUT', 'AI_ABORTED', 'AI_OUTPUT_TRUNCATED',
-  'AI_CONFIGURATION_INVALID', 'AI_OUTPUT_UNSAFE', 'SERVICE_UNAVAILABLE', 'INTERNAL_SERVER_ERROR',
+  'AI_CONFIGURATION_INVALID', 'AI_OUTPUT_UNSAFE', 'INTEGRITY_COOLDOWN_ACTIVE', 'INTEGRITY_RECOVERY_REQUIRED',
+  'SERVICE_UNAVAILABLE', 'INTERNAL_SERVER_ERROR',
 ]);
 const activeInterviewDetails = z.object({
   activeInterviewId: InterviewResourceIdSchema,
@@ -161,17 +162,20 @@ const activeInterviewDetails = z.object({
 }).strict().refine(data => ['PREFLIGHT', 'READY', 'ACTIVE', 'RECOVERING'].includes(data.currentStatus),
   { path: ['currentStatus'], message: 'Active slot must be nonterminal' });
 const retryDetails = z.object({ pollAfter: InterviewPollAfterSchema }).strict();
+const cooldownDetails = z.object({ cooldownUntil: InterviewUtcTimestampSchema }).strict();
 export const InterviewErrorResponseSchema = z.object({
   error: z.object({
     code: InterviewErrorCodeSchema,
     message: z.string().min(1).max(300),
     requestId: RequestIdSchema,
-    details: z.union([activeInterviewDetails, retryDetails]).optional(),
+    details: z.union([activeInterviewDetails, retryDetails, cooldownDetails]).optional(),
   }).strict(),
 }).strict().superRefine(({ error }, ctx) => {
   const active = error.details !== undefined && 'activeInterviewId' in error.details;
   const retry = error.details !== undefined && 'pollAfter' in error.details;
+  const cooldown = error.details !== undefined && 'cooldownUntil' in error.details;
   if ((error.code === 'ACTIVE_INTERVIEW_EXISTS') !== active ||
+      (cooldown && error.code !== 'INTEGRITY_COOLDOWN_ACTIVE') ||
       (retry && !['REQUEST_IN_PROGRESS', 'RECONCILIATION_PENDING', 'AUTH_RATE_LIMITED',
         'AI_RATE_LIMITED', 'AI_CAPACITY_UNAVAILABLE', 'AI_PROVIDER_UNAVAILABLE', 'AI_TIMEOUT'].includes(error.code))) {
     ctx.addIssue({ code: 'custom', path: ['error', 'details'], message: 'Details are not permitted for this error' });
