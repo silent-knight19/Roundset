@@ -160,6 +160,19 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     return { row, claims, ledger, c, ports, runtime, command, transport, response, user,
       withdraw: () => { withdrawn = true; }, read: () => runAuthTransaction(conn, tx => store.get(claims.sub, row.interviewId, tx)) };
   }
+  it('single-tenant index rejects a second account alias on the same deployment database', async () => {
+    const c = budgetConfig();
+    try {
+      const x = await RuntimeProviderBudgetLedger.createReplicaFixture(conn, c, Date.now, true);
+      expect(x.accountId).toBe(c.budget.accountId);
+      await expect(RuntimeProviderBudgetLedger.createReplicaFixture(other, budgetConfig(), Date.now, true)).rejects.toThrow();
+      expect(await conn.db!.collection('providerBudgets').countDocuments({ 'config.provider': 'GROQ' })).toBe(1);
+    } finally {
+      // Only this disposable fixture DB is reset for the later multi-account tests.
+      await conn.db!.collection('providerBudgets').dropIndex('config.provider_1');
+      await conn.db!.collection('providerBudgets').deleteMany({});
+    }
+  }, 30000);
   it('commits real P2 and interview write fences with budget, then publishes only after one-use send', async () => {
     const f = await setup();
     f.transport.mockImplementationOnce(async () => {
@@ -171,6 +184,9 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(f.transport).toHaveBeenCalledTimes(1);
     expect(await f.read()).toMatchObject({ status: 'ACTIVE', stateVersion: 4, attemptsUsedTotal: 1, publicSequence: 2 });
     expect(await conn.db!.collection('providerUsage').countDocuments({ accountId: f.c.budget.accountId })).toBe(1);
+    const persisted = await conn.db!.collection('generationAttempts').findOne({ accountId: f.c.budget.accountId });
+    expect(persisted?.privateAuthorization).toEqual({ userId: f.claims.sub, sessionId: f.claims.sid,
+      sessionEpoch: f.claims.epoch, consentRevision: 'fixture-v1', policyRevision });
     await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
@@ -240,7 +256,7 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
       operationId: randomUUID(), attemptNo: 1, interviewId: f.row.interviewId, generationEpoch: 1,
       claimNonce: f.command.claimNonce, stateVersion: 1, requestIdentity: 'b'.repeat(32),
       dataClasses: ['USER_TRANSCRIPT'], inputTokenUpperBound: 100, maxOutputTokens: 100, deadlineAt: now + 60000 }));
-    const fence = vi.fn(async () => undefined);
+    const fence = vi.fn(async () => { throw Error('copied permit fence must not execute'); });
     await expect(f.ledger.claimPrivateSend({ ...permit }, fence)).rejects.toThrow();
     expect(fence).not.toHaveBeenCalled();
     await f.ledger.cancelBeforeSend(permit);
@@ -422,5 +438,15 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
     expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
     expect(f.transport).not.toHaveBeenCalled();
+  }, 30000);
+  it('operator triage is bounded, strips authorization and retains unknown capacity', async () => {
+    const f = await setup();
+    f.transport.mockImplementationOnce(async () => new Response('invalid JSON'));
+    await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
+    const rows = await f.ledger.listUnresolvedForOperator(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ state: 'UNKNOWN', accountId: f.c.budget.accountId });
+    expect(Object.keys(rows[0]!).sort()).toEqual(['accountId', 'admittedAt', 'attemptId', 'leaseUntil', 'reservedTokens', 'state']);
+    await expect(f.ledger.listUnresolvedForOperator(51)).rejects.toThrow();
   }, 30000);
 });

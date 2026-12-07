@@ -20,6 +20,16 @@ export const ProviderBudgetConfigSchema = z.object({
 }).strict();
 export type ProviderBudgetConfig = z.infer<typeof ProviderBudgetConfigSchema>;
 
+const privateAuthorizationSchema = z.object({
+  userId: z.string().regex(/^[a-f0-9]{24}$/), sessionId: z.string().uuid(),
+  sessionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  consentRevision: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/),
+  policyRevision: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/),
+}).strict();
+export type PrivateAuthorizationBinding = z.infer<typeof privateAuthorizationSchema>;
+export interface PrivateSendFenceReceipt {
+  authorization: PrivateAuthorizationBinding; stateVersion: number;
+}
 const AdmissionSchema = z.object({
   attemptId: id, operationId: id, attemptNo: z.number().int().min(1).max(6),
   interviewId: id, generationEpoch: z.number().int().nonnegative(),
@@ -27,7 +37,8 @@ const AdmissionSchema = z.object({
   requestIdentity: z.string().regex(/^[a-f0-9]{32}$/),
   dataClasses: z.union([z.tuple([z.literal('SYNTHETIC')]), z.tuple([z.literal('USER_TRANSCRIPT')])]),
   inputTokenUpperBound: positive, maxOutputTokens: positive, deadlineAt: clock,
-}).strict();
+  privateAuthorization: privateAuthorizationSchema.optional(),
+}).strict().refine(x => x.dataClasses[0] !== 'SYNTHETIC' || x.privateAuthorization === undefined);
 export type BudgetAdmission = z.infer<typeof AdmissionSchema>;
 const BindingSchema = z.object({
   attemptId: id, permitId: z.string().uuid(), requestIdentity: z.string().regex(/^[a-f0-9]{32}$/),
@@ -72,22 +83,36 @@ class ProviderBudgetRepository {
   private constructor(private readonly connection: Connection,
     private readonly config: ProviderBudgetConfig, private readonly now: () => number,
     private readonly mode: 'FIXTURE' | 'RUNTIME') {}
-  static async fixture(connection: Connection, raw: unknown, now = Date.now): Promise<ProviderBudgetRepository> {
+  static async assertFixtureConnection(connection: Connection): Promise<void> {
     if (process.env.NODE_ENV !== 'test' || connection.readyState !== 1 || !connection.db ||
       connection.name !== 'roundset_test' || connection.host !== '127.0.0.1') throw invalid();
     const hello = await connection.db.admin().command({ hello: 1 });
     if (hello.setName !== 'rs0' || !hello.isWritablePrimary ||
       !Array.isArray(hello.hosts) || hello.hosts.some((host: unknown) =>
         typeof host !== 'string' || !/^(localhost|127\.0\.0\.1):\d+$/.test(host))) throw invalid();
+  }
+  static async fixture(connection: Connection, raw: unknown, now = Date.now): Promise<ProviderBudgetRepository> {
+    await this.assertFixtureConnection(connection);
     return this.initialize(connection, raw, now, 'FIXTURE');
   }
   static async initialize(connection: Connection, raw: unknown, now: () => number,
-    mode: 'FIXTURE' | 'RUNTIME'): Promise<ProviderBudgetRepository> {
+    mode: 'FIXTURE' | 'RUNTIME', singleTenant = false): Promise<ProviderBudgetRepository> {
     if (connection.readyState !== 1 || !connection.db) throw invalid();
     const config = checked(ProviderBudgetConfigSchema, raw);
     const ledger = new ProviderBudgetRepository(connection, config, now, mode);
+    if (singleTenant) {
+      // Roundset currently deploys exactly one Groq account in this database.
+      // Alias/rotation cannot silently allocate a second independent budget.
+      // Existing duplicates or an incompatible index fail initialization.
+      await ledger.accounts.createIndex({ 'config.provider': 1 }, { unique: true });
+      const actual = await ledger.accounts.listIndexes().toArray();
+      if (!actual.some(x => JSON.stringify(x.key) === JSON.stringify({ 'config.provider': 1 }) &&
+          x.unique === true && !x.sparse && !x.partialFilterExpression && !x.collation &&
+          x.expireAfterSeconds === undefined)) throw invalid();
+    }
     await ledger.attempts.createIndex({ operationId: 1, attemptNo: 1 }, { unique: true });
     await ledger.attempts.createIndex({ permitId: 1 }, { unique: true });
+    await ledger.attempts.createIndex({ accountId: 1, state: 1, admittedAt: 1, _id: 1 });
     await ledger.accounts.updateOne({ _id: ledger.accountKey }, { $setOnInsert: {
       config, lastNow: 0, version: 0, entries: [],
     } }, { upsert: true, writeConcern: { w: 'majority' } });
@@ -178,14 +203,16 @@ class ProviderBudgetRepository {
   }
   /** Claims once, after committed admission. Unknown claim commit never authorizes send. */
   claimSend(binding: PermitBinding, syntheticOnly = false,
-    privateFence?: (session: ClientSession) => Promise<void>): Promise<BudgetPermit & { reservedTokens: number; maxOutputTokens: number; inputTokenUpperBound: number }> {
+    privateFence?: (session: ClientSession) => Promise<PrivateSendFenceReceipt>): Promise<BudgetPermit & { reservedTokens: number; maxOutputTokens: number; inputTokenUpperBound: number }> {
     return this.transaction(async session => {
-      if (privateFence) await privateFence(session);
+      const fresh = privateFence ? await privateFence(session) : undefined;
       const account = await this.loadAccount(session);
       const now = this.time();
       const attempt = await this.loadAttempt(binding, session);
       if (account.capacityFrozen || (syntheticOnly && attempt.dataClasses[0] !== 'SYNTHETIC') ||
-          (privateFence && attempt.dataClasses[0] !== 'USER_TRANSCRIPT') ||
+          (privateFence && (attempt.dataClasses[0] !== 'USER_TRANSCRIPT' || !attempt.privateAuthorization || !fresh ||
+            JSON.stringify(checked(privateAuthorizationSchema, fresh.authorization)) !== JSON.stringify(attempt.privateAuthorization) ||
+            fresh.stateVersion !== attempt.stateVersion + 1)) ||
           attempt.state !== 'ADMITTED' || now >= attempt.permitNotAfter || now >= attempt.leaseUntil) throw denied();
       const entries = this.entries(account, now);
       if (!entries.some(e => e.attemptId === attempt.attemptId && e.active)) throw denied();
@@ -198,6 +225,16 @@ class ProviderBudgetRepository {
         reservedTokens: attempt.reservedTokens, maxOutputTokens: attempt.maxOutputTokens,
         inputTokenUpperBound: attempt.inputTokenUpperBound };
     });
+  }
+  async listUnresolved(limit: number) {
+    this.assertContext();
+    const bound = checked(z.number().int().min(1).max(50), limit);
+    const rows = await this.attempts.find({ accountId: this.config.accountId,
+      state: { $in: ['SEND_CLAIMED', 'UNKNOWN'] } }, { projection: {
+        _id: 0, attemptId: 1, accountId: 1, state: 1, admittedAt: 1, leaseUntil: 1, reservedTokens: 1,
+      } }).sort({ admittedAt: 1, _id: 1 }).limit(bound).toArray();
+    return rows.map(row => ({ attemptId: row.attemptId, accountId: row.accountId, state: row.state,
+      admittedAt: row.admittedAt, leaseUntil: row.leaseUntil, reservedTokens: row.reservedTokens }));
   }
   /** Never credit uncertain or cancelled amounts. Late known settlement can
    * increase the original reservation but cannot debit a new provider window. */
@@ -292,16 +329,19 @@ export function validateRuntimeBudgetConfig(raw: unknown, now: number): RuntimeP
  * until the accepted P2/interview/consent composition exists. The only send
  * claim currently exposed is synthetic. A precommit reservation is NOT a
  * dispatch authorization; claim must run in a new confirmed transaction. */
-const confirmedAdmissions = new WeakMap<BudgetPermit, { fixture: boolean; policyVersion: string; connection: Connection }>();
+const confirmedAdmissions = new WeakMap<BudgetPermit, { fixture: boolean; policyVersion: string; connection: Connection; client: ReturnType<Connection['getClient']> }>();
 
 export class RuntimeProviderBudgetLedger {
   #repository: ProviderBudgetRepository;
   #connection: Connection;
+  #client: ReturnType<Connection['getClient']>;
+  #database: string;
   #config: RuntimeProviderBudgetConfig;
   #now: () => number;
   #fixture: boolean;
   private constructor(connection: Connection, repository: ProviderBudgetRepository, config: RuntimeProviderBudgetConfig, now: () => number, fixture: boolean) {
-    this.#connection = connection; this.#repository = repository; this.#config = config; this.#now = now; this.#fixture = fixture;
+    this.#connection = connection; this.#client = connection.getClient(); this.#database = connection.name;
+    this.#repository = repository; this.#config = config; this.#now = now; this.#fixture = fixture;
   }
   static async create(connection: Connection, raw: unknown) {
     if (process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
@@ -309,18 +349,22 @@ export class RuntimeProviderBudgetLedger {
     const config = validateRuntimeBudgetConfig(raw, Date.now());
     const hello = await connection.db?.admin().command({ hello: 1 });
     if (!hello?.setName || !hello.isWritablePrimary) throw invalid();
-    return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, Date.now, 'RUNTIME'), config, Date.now, false);
+    return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, Date.now, 'RUNTIME', true), config, Date.now, false);
   }
-  static async createReplicaFixture(connection: Connection, raw: unknown, now = Date.now) {
+  static async createReplicaFixture(connection: Connection, raw: unknown, now = Date.now, singleTenant = false) {
     // Reuse the existing exact loopback/rs0 isolation guard.
     const config = validateRuntimeBudgetConfig(raw, now());
-    await ProviderBudgetRepository.fixture(connection, config.budget, now);
-    return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, now, 'RUNTIME'), config, now, true);
+    await ProviderBudgetRepository.assertFixtureConnection(connection);
+    return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, now, 'RUNTIME', singleTenant), config, now, true);
   }
   get accountId() { return this.#config.budget.accountId; }
   get policyVersion() { return this.#config.budget.policyVersion; }
   get fixtureOnly() { return this.#fixture; }
+  #assertDatabase() {
+    if (this.#connection.readyState !== 1 || this.#connection.getClient() !== this.#client || this.#connection.name !== this.#database) throw invalid();
+  }
   #check() {
+    this.#assertDatabase();
     if (this.#fixture ? process.env.NODE_ENV !== 'test' :
         process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true') throw invalid();
     validateRuntimeBudgetConfig(this.#config, this.#now());
@@ -329,6 +373,8 @@ export class RuntimeProviderBudgetLedger {
    * An admission error must abort the entire caller-owned transaction. */
   reserveInTransaction(input: BudgetAdmission, session: ClientSession) {
     this.#check();
+    if (input.dataClasses[0] === 'USER_TRANSCRIPT' && ((!this.#fixture && !input.privateAuthorization) ||
+        (input.privateAuthorization && input.privateAuthorization.policyRevision !== this.policyVersion))) throw invalid();
     return this.#repository.reserveInTransaction(input, session);
   }
   /** Composes the caller's authoritative writes and account reservation in one
@@ -353,7 +399,7 @@ export class RuntimeProviderBudgetLedger {
     });
     if (committed.kind === 'ADMITTED') {
       Object.freeze(committed.permit);
-      confirmedAdmissions.set(committed.permit, { fixture: this.#fixture, policyVersion: this.policyVersion, connection: this.#connection });
+      confirmedAdmissions.set(committed.permit, { fixture: this.#fixture, policyVersion: this.policyVersion, connection: this.#connection, client: this.#client });
     }
     return committed;
   }
@@ -365,11 +411,11 @@ export class RuntimeProviderBudgetLedger {
   /** Only the isolated fixture or separately authorized runtime may claim a
    * transcript permit. The fresh authoritative fence runs in the SAME confirmed
    * transaction as the one-use send claim, never around HTTP. */
-  async claimPrivateSend(binding: BudgetPermit, freshFence: (session: ClientSession) => Promise<void>) {
+  async claimPrivateSend(binding: BudgetPermit, freshFence: (session: ClientSession) => Promise<PrivateSendFenceReceipt>) {
     this.#check();
     if (!this.#fixture && process.env.ROUNDSET_GROQ_PRIVATE_ENABLED !== 'true') throw invalid();
     const confirmed = confirmedAdmissions.get(binding);
-    if (!confirmed || confirmed.connection !== this.#connection || confirmed.fixture !== this.#fixture ||
+    if (!confirmed || confirmed.connection !== this.#connection || confirmed.client !== this.#client || confirmed.fixture !== this.#fixture ||
         confirmed.policyVersion !== this.policyVersion || binding.accountId !== this.accountId ||
         typeof freshFence !== 'function') throw denied();
     return this.#repository.claimSend(binding, false, freshFence);
@@ -377,13 +423,23 @@ export class RuntimeProviderBudgetLedger {
   async claimSyntheticSend(binding: BudgetPermit) {
     this.#check();
     const confirmed = confirmedAdmissions.get(binding);
-    if (!confirmed || confirmed.fixture !== this.#fixture || confirmed.policyVersion !== this.policyVersion ||
+    if (!confirmed || confirmed.connection !== this.#connection || confirmed.client !== this.#client ||
+        confirmed.fixture !== this.#fixture || confirmed.policyVersion !== this.policyVersion ||
         binding.accountId !== this.accountId) throw denied();
     return this.#repository.claimSend(binding, true);
   }
   // Settlement must remain possible after evidence expiry or activation switch-off.
   #settlementContext() {
+    this.#assertDatabase();
     if (this.#fixture !== (process.env.NODE_ENV === 'test')) throw invalid();
+  }
+  /** Read-only operator triage. No permit identity, user/session or transcript
+   * is returned. Do not settle an unresolved attempt without verified terminal
+   * provider evidence and a separately approved reconciliation action. */
+  listUnresolvedForOperator(limit = 50) {
+    this.#settlementContext();
+    if (!this.#fixture && process.env.ROUNDSET_GROQ_RECONCILIATION_READ_ENABLED !== 'true') throw invalid();
+    return this.#repository.listUnresolved(limit);
   }
   markUnknown(binding: PermitBinding) { this.#settlementContext(); return this.#repository.markUnknown(binding); }
   cancelBeforeSend(binding: PermitBinding) { this.#settlementContext(); return this.#repository.cancelBeforeSend(binding); }

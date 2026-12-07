@@ -7,7 +7,7 @@ import type { EvaluationBoundary, InterviewCommandContext } from '../interview/b
 import { InterviewBoundaryError } from '../interview/boundary.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
-import type { RuntimeProviderBudgetLedger, BudgetPermit } from '../ai/budget/ledger.js';
+import type { RuntimeProviderBudgetLedger, BudgetPermit, PrivateSendFenceReceipt } from '../ai/budget/ledger.js';
 import { resolvePrivateAdmissionProof, type CompletedEvaluationClaimSnapshot, type PrivateAuthoritySnapshot,
   type PrivateAdmissionProof } from '../ai/privateAdmission.js';
 import type { AuthoritativeSourceResolver } from '../ai/provenance.js';
@@ -50,7 +50,7 @@ interface RuntimeAccess {
   /** Actual P2 and provider-specific consent write fence, supplied only by the gated private runtime. */
   authorize(claims: AccessTokenPayload, session: ClientSession): Promise<PrivateAuthoritySnapshot>;
   dispatch(permit: BudgetPermit, prepared: Prepared, body: string, cutoff: number,
-    fence: (session: ClientSession) => Promise<void>): Promise<FreeInterviewResultData>;
+    fence: (session: ClientSession) => Promise<PrivateSendFenceReceipt>): Promise<FreeInterviewResultData>;
 }
 const conflict = () => new InterviewBoundaryError(409, 'INTERVIEW_STATE_CONFLICT');
 const unavailable = () => new InterviewBoundaryError(503, 'AI_PROVIDER_UNAVAILABLE');
@@ -63,6 +63,10 @@ function sameClaim(a: CompletedEvaluationClaimSnapshot, b: CompletedEvaluationCl
     a.operationId === b.operationId && a.generationEpoch === b.generationEpoch && a.claimNonce === b.claimNonce &&
     a.stateVersion + delta === b.stateVersion && a.attemptsUsed === b.attemptsUsed &&
     a.leaseUntil === b.leaseUntil && a.deadlineAt === b.deadlineAt && b.status === 'COMPLETED' && b.purpose === 'EVALUATION';
+}
+function authorizationBinding(proof: PrivateAdmissionProof) {
+  return { userId: proof.userId, sessionId: proof.sessionId, sessionEpoch: proof.sessionEpoch,
+    consentRevision: proof.consentRevision, policyRevision: proof.policyRevision };
 }
 function sameProof(a: PrivateAdmissionProof, b: PrivateAdmissionProof) {
   return a.requestIdentity === b.requestIdentity && a.userId === b.userId && a.sessionId === b.sessionId &&
@@ -178,6 +182,7 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
         return { kind: 'ADMIT', input: { attemptId, operationId: receipt.operationId, attemptNo: metadata.attemptNo,
           interviewId, generationEpoch: claim.generationEpoch, claimNonce: claim.claimNonce, stateVersion: claim.stateVersion,
           requestIdentity: resolved.binding.requestIdentity, dataClasses: ['USER_TRANSCRIPT'],
+          privateAuthorization: authorizationBinding(resolved.binding),
           inputTokenUpperBound: metadata.estimatedInputTokens, maxOutputTokens: metadata.maxOutputTokens,
           deadlineAt: resolved.binding.deadlineAt } };
       });
@@ -201,6 +206,7 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           if (!sameClaim(current.claim, fenced, 1)) throw conflict();
           await store.bindSendVersionInTransaction(scopeOf(current.claim), scopeOf(fenced), job.claim.operationId, attemptId, tx);
           sent = fenced;
+          return { authorization: authorizationBinding(fresh.binding), stateVersion: fenced.stateVersion };
         });
       } catch { result = { status: 'UNAVAILABLE', overallScore: null }; }
       return runAuthTransaction(access.connection, async tx => {

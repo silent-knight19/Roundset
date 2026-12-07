@@ -8,7 +8,7 @@ import { buildEvaluationBoundary, type PrivateEvaluationPorts } from '../../eval
 import { fenceAuthorizedMutation, type RequiredConsent } from '../../auth/authorizationFence.js';
 import { runAuthTransaction } from '../../auth/transaction.js';
 import type { AccessTokenPayload } from '../../auth/session/types.js';
-import { RuntimeProviderBudgetLedger, type BudgetPermit } from '../budget/ledger.js';
+import { RuntimeProviderBudgetLedger, type BudgetPermit, type PrivateSendFenceReceipt } from '../budget/ledger.js';
 import { SanitizedAiError, type GenerationIntent } from '../contracts.js';
 import { prepareMainQuestion, prepareFollowUp, type AuthoritativeGenerationHistory } from '../generation.js';
 import { resolvePrivateAdmissionProof, type PrivateAdmissionProof, type InterviewClaimSnapshot,
@@ -66,6 +66,10 @@ function sameClaim(a: InterviewClaimSnapshot, b: InterviewClaimSnapshot, attempt
     a.status === b.status && a.generationEpoch === b.generationEpoch && a.claimNonce === b.claimNonce &&
     a.leaseUntil === b.leaseUntil && a.deadlineAt === b.deadlineAt && a.purpose === b.purpose &&
     b.attemptsUsed === a.attemptsUsed + attemptsDelta && b.stateVersion === a.stateVersion + versionDelta;
+}
+function authorizationBinding(proof: PrivateAdmissionProof) {
+  return { userId: proof.userId, sessionId: proof.sessionId, sessionEpoch: proof.sessionEpoch,
+    consentRevision: proof.consentRevision, policyRevision: proof.policyRevision };
 }
 function sameProof(a: PrivateAdmissionProof, b: PrivateAdmissionProof) {
   return a.userId === b.userId && a.sessionId === b.sessionId && a.sessionEpoch === b.sessionEpoch &&
@@ -184,6 +188,7 @@ export class PrivateGroqQuestionRuntime {
         return { attemptId, operationId, attemptNo: metadata.attemptNo, interviewId,
           generationEpoch: claim.generationEpoch, claimNonce: claim.claimNonce, stateVersion: updated.stateVersion,
           requestIdentity: resolved.binding.requestIdentity, dataClasses: ['USER_TRANSCRIPT'],
+          privateAuthorization: authorizationBinding(resolved.binding),
           inputTokenUpperBound: metadata.estimatedInputTokens, maxOutputTokens: metadata.maxOutputTokens,
           deadlineAt: resolved.binding.deadlineAt };
       });
@@ -201,6 +206,7 @@ export class PrivateGroqQuestionRuntime {
         const fenced = await this.#ports.fenceCurrentClaim(current, tx);
         if (!sameClaim(current, fenced, 0, 1)) throw denied();
         sendClaim = fenced;
+        return { authorization: authorizationBinding(fresh.binding), stateVersion: fenced.stateVersion };
       }, cancellation);
       const sent = sendClaim as InterviewClaimSnapshot | undefined;
       if (!sent) throw denied();
@@ -228,7 +234,7 @@ export class PrivateGroqQuestionRuntime {
    * dispatcher. No arbitrary public body, credential or transport entrypoint. */
   async #dispatchAdmitted<T>(permit: BudgetPermit,
     prepared: { intent: GenerationIntent; validateProposal(raw: unknown, now: number): T },
-    body: string, cutoff: number, freshFence: (tx: ClientSession) => Promise<void>, cancellation?: AbortSignal): Promise<T> {
+    body: string, cutoff: number, freshFence: (tx: ClientSession) => Promise<PrivateSendFenceReceipt>, cancellation?: AbortSignal): Promise<T> {
     let sendClaimed = false;
     const controller = new AbortController();
     const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
@@ -242,8 +248,9 @@ export class PrivateGroqQuestionRuntime {
       timer = setTimeout(() => controller.abort(), Math.max(1, cutoff - Date.now()));
       const receipt = await this.#ledger.claimPrivateSend(permit, async tx => {
         if (signal.aborted) throw aborted();
-        await freshFence(tx);
+        const fresh = await freshFence(tx);
         if (signal.aborted) throw aborted();
+        return fresh;
       });
       sendClaimed = true;
       this.#check();
