@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { INTERVIEW_MVP_POLICY as P } from '@roundset/contracts';
 import type { EvaluationBoundary } from '../../interview/boundary.js';
 import type { DurableEvaluationStore } from '../../evaluation/store.js';
-import { buildEvaluationBoundary, type PrivateEvaluationPorts } from '../../evaluation/service.js';
+import { buildEvaluationBoundary, buildEvaluationRecoveryBoundary, type PrivateEvaluationPorts } from '../../evaluation/service.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../../auth/authorizationFence.js';
 import { runAuthTransaction } from '../../auth/transaction.js';
 import type { AccessTokenPayload } from '../../auth/session/types.js';
@@ -299,9 +299,8 @@ export class PrivateGroqQuestionRuntime {
   /** Actual HTTP-facing business service; mounting and authoritative completed
    * claim ports remain Chat 2's responsibility. */
   evaluationBoundary(store: DurableEvaluationStore, ports: PrivateEvaluationPorts): EvaluationBoundary {
-    this.#check();
     store.assertCompositionConnection(this.#connection);
-    return buildEvaluationBoundary(store, ports, {
+    const active = buildEvaluationBoundary(store, ports, {
       connection: this.#connection, ledger: this.#ledger, protocol: this.#config.protocol,
       inputOverheadTokens: this.#config.verifiedInputOverheadTokens,
       policyRevision: this.#config.providerPolicyRevision,
@@ -310,5 +309,6 @@ export class PrivateGroqQuestionRuntime {
       dispatch: (permit, prepared, body, cutoff, freshFence) =>
         this.#dispatchAdmitted(permit, prepared, body, cutoff, freshFence),
     });
+    return buildEvaluationRecoveryBoundary(this.#connection, store, ports, this.#config.p2Consent, active);
   }
 }

@@ -17,7 +17,7 @@ import { serializeCanonicalCandidateConfig, serializeCanonicalPromptContext } fr
 import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
 import { DurableEvaluationStore } from '../src/modules/evaluation/store.js';
 import { GROUPED_EVALUATION_TEMPLATE_V1, groupedRubricContext, type GroupedEvaluationInput } from '../src/modules/evaluation/grouped.js';
-import type { PrivateEvaluationPorts, CompletedEvaluationState } from '../src/modules/evaluation/service.js';
+import { buildEvaluationRecoveryBoundary, type PrivateEvaluationPorts, type CompletedEvaluationState } from '../src/modules/evaluation/service.js';
 import type { CompletedEvaluationClaimSnapshot } from '../src/modules/ai/privateAdmission.js';
 import { UnauthorizedError } from '../src/core/errors.js';
 
@@ -433,7 +433,8 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     const scope = { userId: f.claims.sub, interviewId: f.row.interviewId, completedAt: at,
       stateVersion: e.initial.stateVersion, generationEpoch: e.initial.generationEpoch + 1, claimNonce: randomUUID() };
     await runAuthTransaction(conn, tx => historical.claimInTransaction(scope, e.ctx.key, e.input.expectedVersion, tx));
-    const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    const offline = buildEvaluationRecoveryBoundary(conn, e.evaluationStore, e.ports, required);
+    const result = await offline.evaluate(e.ctx, f.row.interviewId, e.input);
     expect(result).toMatchObject({ result: { status: 'UNAVAILABLE', overallScore: null } });
     expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
     expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
@@ -458,6 +459,38 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(await conn.db!.collection('providerUsage').findOne({ accountId: f.c.budget.accountId })).toMatchObject({ actualTokens: 1000000 });
     expect(await conn.db!.collection('providerBudgets').findOne({ 'config.accountId': f.c.budget.accountId })).toMatchObject({ capacityFrozen: true });
     expect(await f.read()).toMatchObject({ status: 'READY' });
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it('committed replay is independent of provider activation, including withdrawn provider consent', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => e.response());
+    const original = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    expect(original).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+    f.withdraw();
+    const outage = vi.spyOn(f.ledger, 'assertCompositionConnection').mockImplementation(() => { throw Error('approval expired'); });
+    try {
+      const offline = buildEvaluationRecoveryBoundary(conn, e.evaluationStore, e.ports, required);
+      const replay = await offline.evaluate(e.ctx, f.row.interviewId, e.input);
+      expect(replay).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+      expect(await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input)).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+      await expect(offline.evaluate(e.ctx, f.row.interviewId, { expectedVersion: e.input.expectedVersion + 1 })).rejects.toThrow();
+      expect(await offline.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+      expect(outage).not.toHaveBeenCalled();
+      await getUserModel(other).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
+      await expect(offline.evaluate(e.ctx, f.row.interviewId, e.input)).rejects.toThrow();
+      await expect(offline.result(f.claims, f.row.interviewId)).rejects.toThrow();
+    } finally { outage.mockRestore(); }
+    expect(f.transport).toHaveBeenCalledTimes(2);
+  }, 30000);
+
+  it('recovery-only boundary does not create an evaluation during provider outage', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    const offline = buildEvaluationRecoveryBoundary(conn, e.evaluationStore, e.ports, required);
+    await expect(offline.evaluate(e.ctx, f.row.interviewId, e.input)).rejects.toThrow();
+    expect(await offline.result(f.claims, f.row.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
+    expect(await conn.db!.collection('evaluations').countDocuments({ interviewId: f.row.interviewId })).toBe(0);
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
 
