@@ -8,6 +8,7 @@ import {
 import { prepareGoogleProofClient, type GoogleProofClient } from '../lib/auth/firebaseProof';
 import type { SessionFence } from '../lib/auth/sessionCoordinator';
 import { identityError } from '../components/auth/GoogleAuthButton';
+import { PendingOperationRecovery } from '../components/auth/PendingOperationRecovery';
 import { validateNewPassword } from '../lib/validation';
 
 type Flow = 'link-google' | 'link-password' | 'unlink-google' | 'unlink-password';
@@ -202,13 +203,13 @@ export function IdentityManagementPage() {
         if (!live(op)) return;
         if (proof.kind !== 'success') { setMessage('Google proof was cancelled, blocked or unavailable.'); return; }
         if (Date.now() >= saved.expiry || pending.current !== saved) { await fail(op, 'Verification expired. Start again.'); return; }
-        result = await auth.mutateIdentity(op.fence, () => linkGoogleIdentity(op.token, {
+        result = await auth.mutateIdentity(op.fence, operationId => linkGoogleIdentity(op.token, {
           firebaseIdToken: proof.token, reauthTicket: saved.ticket.reauthTicket,
-        }, { signal: op.controller.signal }), op.controller.signal);
+        }, { signal: op.controller.signal, operationId }), op.controller.signal, { action: 'LINK_GOOGLE' });
       } else {
         const input = { newPassword, emailCode: code, reauthTicket: saved.ticket.reauthTicket };
         setNewPassword(''); setConfirmPassword(''); setCode('');
-        result = await auth.mutateIdentity(op.fence, () => completePasswordLink(op.token, input, { signal: op.controller.signal }), op.controller.signal);
+        result = await auth.mutateIdentity(op.fence, operationId => completePasswordLink(op.token, input, { signal: op.controller.signal, operationId }), op.controller.signal, { action: 'LINK_PASSWORD_COMPLETE' });
       }
       if (!live(op)) return;
       if (result.kind === 'uncertain') {
@@ -230,6 +231,7 @@ export function IdentityManagementPage() {
   const googleMethod = flow === 'link-password' || flow === 'unlink-password';
   return <div className="max-w-xl mx-auto space-y-4 rounded-xl bg-white border border-slate-200 p-6">
     <h1 className="text-xl font-semibold">Manage sign-in methods</h1>
+    <PendingOperationRecovery onResolved={() => { resetFlow(); const op = startOperation(); if (op) void readProfile(op.controller.signal).finally(() => finish(op)); }} />
     <p className="text-sm text-slate-600">Link an additional sign-in method using fresh proof. Accounts with matching email addresses are never merged automatically.</p>
     {loading && <p role="status">Checking linked identities…</p>}
     {profile && <div className="space-y-2">

@@ -1,5 +1,8 @@
 import {
   ApiErrorResponseSchema,
+  AccountOperationIdSchema, AccountOperationReserveSchema, AccountOperationStatusResponseSchema,
+  AccountExportDescriptorResponseSchema, AccountExportPageResponseSchema,
+  type AccountOperationReserve, type AccountOperationStatus, type AccountExportDescriptor, type AccountExportPage,
   PatchMeRequestSchema, PostConsentRequestSchema, PostConsentResponseSchema,
   GetSessionsResponseSchema, RevokeSessionRequestSchema, DataExportResponseSchema,
   DeleteAccountRequestSchema, DeleteAccountResponseSchema, PasswordChangeRequestSchema, type PasswordChangeRequest,
@@ -27,6 +30,7 @@ export const DEFAULT_AUTH_TIMEOUT_MS = 5000;
 export interface AuthRequestOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  operationId?: string;
 }
 
 export type AuthMetaClientResult =
@@ -532,7 +536,7 @@ async function identityMutation<I, O>(
   path: string, input: unknown, requestSchema: SafeParser<I>,
   expectedStatus: number, responseSchema: SafeParser<{ data: O }> | null,
   options: AuthRequestOptions | undefined, authorization: { bearer: string } | null,
-  method: 'POST' | 'PATCH' = 'POST',
+  method: 'POST' | 'PATCH' | 'DELETE' = 'POST',
 ): Promise<IdentityMutationResult<O>> {
   const parsedInput = requestSchema.safeParse(input);
   if (!parsedInput.success || (authorization && (
@@ -540,6 +544,10 @@ async function identityMutation<I, O>(
   ))) return { kind: 'invalid_input' };
   const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
   if (authorization) headers.Authorization = 'Bearer ' + authorization.bearer;
+  if (options?.operationId !== undefined) {
+    if (!authorization || !AccountOperationIdSchema.safeParse(options.operationId).success) return { kind: 'invalid_input' };
+    headers['X-Roundset-Operation-Id'] = options.operationId;
+  }
   const response = await fetchAuthWithDeadline((path === '/me' || path.startsWith('/me/') ? '/api/v1' : '/api/v1/auth') + path, {
     method, headers, body: JSON.stringify(parsedInput.data), redirect: 'error', cache: 'no-store',
   }, options);
@@ -711,4 +719,79 @@ export function requestAccountDeletion(bearer: string, input: DeleteAccountReque
 /** Existing auth.v1 password-change contract; successful 204 revokes all sessions. */
 export function changeAccountPassword(bearer: string, input: PasswordChangeRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<void>> {
   return identityMutation('/password/change', input, PasswordChangeRequestSchema, 204, null, options, { bearer });
+}
+
+const EmptyAccountRequest: SafeParser<Record<string, never>> = {
+  safeParse(value) {
+    return value !== null && typeof value === 'object' && Object.keys(value).length === 0
+      ? { success: true, data: {} } : { success: false };
+  },
+};
+
+export const operationReceiptsEnabled = () => import.meta.env.DEV && import.meta.env.VITE_AUTH_OPERATION_RECEIPTS === 'true';
+export const pagedExportEnabled = () => import.meta.env.DEV && import.meta.env.VITE_AUTH_PAGED_EXPORT === 'true';
+
+export function reserveAccountOperation(bearer: string, input: AccountOperationReserve, options?: AuthRequestOptions): Promise<IdentityMutationResult<AccountOperationStatus>> {
+  return identityMutation('/operations', input, AccountOperationReserveSchema, 201, AccountOperationStatusResponseSchema, options, { bearer });
+}
+export function readAccountOperationStatus(bearer: string, id: string, options?: AuthRequestOptions): Promise<IdentityMutationResult<AccountOperationStatus>> {
+  if (!AccountOperationIdSchema.safeParse(id).success) return Promise.resolve({ kind: 'invalid_input' });
+  return readAccount('/api/v1/auth/operations/' + id, bearer, AccountOperationStatusResponseSchema, options);
+}
+export function cancelAccountOperation(bearer: string, id: string, options?: AuthRequestOptions): Promise<IdentityMutationResult<AccountOperationStatus>> {
+  if (!AccountOperationIdSchema.safeParse(id).success) return Promise.resolve({ kind: 'invalid_input' });
+  return identityMutation('/operations/' + id + '/cancel', {}, EmptyAccountRequest, 200, AccountOperationStatusResponseSchema, options, { bearer });
+}
+
+export function startAccountExport(bearer: string, options?: AuthRequestOptions): Promise<IdentityMutationResult<AccountExportDescriptor>> {
+  return identityMutation('/me/data-export/exports', {}, EmptyAccountRequest, 201, AccountExportDescriptorResponseSchema, options, { bearer });
+}
+export function readAccountExportPage(bearer: string, id: string, cursor: string | null, options?: AuthRequestOptions): Promise<IdentityMutationResult<AccountExportPage>> {
+  if (!AccountOperationIdSchema.safeParse(id).success) return Promise.resolve({ kind: 'invalid_input' });
+  return readAccount('/api/v1/me/data-export/exports/' + id + '/pages' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), bearer, AccountExportPageResponseSchema, options);
+}
+export function cancelAccountExport(bearer: string, id: string, options?: AuthRequestOptions): Promise<IdentityMutationResult<void>> {
+  if (!AccountOperationIdSchema.safeParse(id).success) return Promise.resolve({ kind: 'invalid_input' });
+  return identityMutation('/me/data-export/exports/' + id, {}, EmptyAccountRequest, 204, null, options, { bearer }, 'DELETE');
+}
+
+/** Assemble an exact, complete, account-bound snapshot in memory only. */
+export async function downloadPagedAccountData(bearer: string, owner: string, current: () => boolean, options?: AuthRequestOptions): Promise<IdentityMutationResult<DataExportResponseData>> {
+  const live = () => !options?.signal?.aborted && current();
+  const invalid = { kind: 'uncertain', reason: 'invalid_response' } as const;
+  if (!live()) return { kind: 'aborted' };
+  const started = await startAccountExport(bearer, options);
+  if (started.kind !== 'success') return started;
+  const d = started.data;
+  if (!live() || d.identityProfile.id !== owner || d.identityProfile.accountStatus !== 'ACTIVE') return invalid;
+  const history: DataExportResponseData['consentHistory'] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  let bytes = 0;
+  try {
+    for (let i = 0; i < 100; i++) {
+      if (!live() || Date.parse(d.expiresAt) <= Date.now()) return invalid;
+      const result = await readAccountExportPage(bearer, d.exportId, cursor, options);
+      if (!live()) return { kind: 'aborted' };
+      if (result.kind !== 'success') return result;
+      const p = result.data;
+      if (p.exportId !== d.exportId || p.offset !== history.length || p.totalRecords !== d.totalRecords) return invalid;
+      for (const item of p.consentHistory) {
+        const key = JSON.stringify(item);
+        if (item.userId !== owner || seen.has(key)) return invalid;
+        seen.add(key); history.push(item); bytes += new TextEncoder().encode(key).length;
+      }
+      if (bytes > 16 * 1024 * 1024 || history.length > 10000) return invalid;
+      if (p.done) {
+        if (history.length !== d.totalRecords || !live()) return invalid;
+        const { identityProfile, linkedProviderTypes, accountStatus, exportedAt } = d;
+        return { kind: 'success', data: { identityProfile, linkedProviderTypes, accountStatus, exportedAt, consentHistory: history } };
+      }
+      if (!p.nextCursor || p.nextCursor === cursor) return invalid;
+      cursor = p.nextCursor;
+    }
+    return invalid;
+  } finally {
+    if (live()) await cancelAccountExport(bearer, d.exportId, options).catch(() => undefined);
+  }
 }
