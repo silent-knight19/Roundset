@@ -1,0 +1,5 @@
+# MVP-FE-BATCH-04 — Wave 6
+Base a898b05a094ab7aad5ae27361e6fec433e9ead0d. Owner-authorized frontend-only work. Recovery v1 START/ADVANCE identity, bounded read-only polling and explicit reconcile before domain-keyed ADVANCE. Lost START request key/payload cannot be recreated; backend explicit reclaim semantics required. No private browser storage or activation. Exact CI evidence on PR.
+
+## Chrome acceptance runbook (not executed)
+Use isolated accepted test runtime and synthetic answers. Check login, entitlement, reservation/preflight/start/finalize/advance; reload during START, after finalize and during advance; compare receipts and clock. Deny/revoke permissions, unplug/mute devices, exit fullscreen, hide tab, switch account/logout. After voice assets and consent approval, warm model, interrupt committed audio, correct transcript, submit once, drop network, recover same interview, complete and verify aggregate-only result. Inspect no raw media uploads, private storage, stale playback or competing mic acquisition. Measure cold/warm latency, peak memory, 15-minute soak and mobile layout. Native hardware unavailable here.

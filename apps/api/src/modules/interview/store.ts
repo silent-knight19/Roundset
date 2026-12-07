@@ -2,6 +2,7 @@ import { Types, type ClientSession, type Connection } from 'mongoose';
 import { InterviewResourceIdSchema, INTERVIEW_MVP_POLICY as P } from '@roundset/contracts';
 import type { InterviewClaimSnapshot, PrivateAdmissionTransactionPorts } from '../ai/privateAdmission.js';
 import { HttpError, ServiceUnavailableError } from '../../core/errors.js';
+import { resolvePersistedGenerationSources } from './fixtureGeneration.js';
 import { InterviewRecordSchema, QuestionRecordSchema, ResponseRecordSchema, InterviewEventSchema,
   IdempotencyRecordSchema, type InterviewRecord, type QuestionRecord, type ResponseRecord,
   type InterviewEvent, type IdempotencyRecord } from './storageSchemas.js';
@@ -180,6 +181,56 @@ export class InterviewStore {
     return ResponseRecordSchema.parse(withoutMongoId(row));
   }
 
+  /** Re-resolve the exact canonical source set from durable records in the
+   * caller's transaction. Still subject to the store's fixture-only gate;
+   * Chat 3 owns consent, account reservation, permit and send authorization. */
+  readonly loadSourceResolver: PrivateAdmissionTransactionPorts['loadSourceResolver'] = async (userId, interviewId, intent, tx) => {
+    await this.loadClaim(userId, interviewId, intent.operationId, tx);
+    const row = await this.get(userId, interviewId, tx);
+    return resolvePersistedGenerationSources(row, await this.questions(userId, interviewId, tx),
+      await this.responses(userId, interviewId, tx), intent, Date.now());
+  };
+
+  async questions(userId: string, interviewId: string, tx: ClientSession): Promise<QuestionRecord[]> {
+    this.transaction(tx);
+    await this.get(userId, interviewId, tx);
+    const rows = await this.collection<QuestionRecord>('questions').find(scope(userId, interviewId), { session: tx })
+      .sort({ version: 1 }).limit(P.maxFinalizedAnswers + 1).toArray();
+    if (rows.length > P.maxFinalizedAnswers) conflict();
+    return rows.map(row => QuestionRecordSchema.parse(withoutMongoId(row)));
+  }
+  async responses(userId: string, interviewId: string, tx: ClientSession): Promise<ResponseRecord[]> {
+    this.transaction(tx);
+    await this.get(userId, interviewId, tx);
+    const rows = await this.collection<ResponseRecord>('responses').find(scope(userId, interviewId), { session: tx })
+      .sort({ publicSequence: 1 }).limit(P.maxFinalizedAnswers + 1).toArray();
+    if (rows.length > P.maxFinalizedAnswers) conflict();
+    return rows.map(row => ResponseRecordSchema.parse(withoutMongoId(row)));
+  }
+  async completedAt(userId: string, interviewId: string, tx: ClientSession): Promise<Date> {
+    this.transaction(tx);
+    const row = await this.get(userId, interviewId, tx);
+    if (row.status !== 'COMPLETED') conflict();
+    const event = await this.collection<InterviewEvent>('interviewEvents').findOne({
+      ...scope(userId, interviewId), type: 'COMPLETED', publicSequence: row.publicSequence,
+    }, { session: tx });
+    if (!event) conflict();
+    return InterviewEventSchema.parse(withoutMongoId(event)).at;
+  }
+  async history(userId: string, limit: number, after: { createdAt: Date; interviewId: string } | null,
+    tx: ClientSession): Promise<InterviewRecord[]> {
+    this.transaction(tx);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 51) conflict();
+    const user = scope(userId, 'history').userId;
+    if (after && (!Number.isFinite(after.createdAt.getTime()) ||
+        !InterviewResourceIdSchema.safeParse(after.interviewId).success)) conflict();
+    const rows = await this.collection<InterviewRecord>('interviews').find({ userId: user,
+      ...(after ? { $or: [{ createdAt: { $lt: after.createdAt } },
+        { createdAt: after.createdAt, interviewId: { $lt: after.interviewId } }] } : {}),
+    }, { session: tx }).sort({ createdAt: -1, interviewId: -1 }).limit(limit).toArray();
+    return rows.map(row => InterviewRecordSchema.parse(withoutMongoId(row)));
+  }
+
   async appendQuestion(row: QuestionRecord, tx: ClientSession): Promise<void> {
     this.transaction(tx);
     const q = QuestionRecordSchema.parse(row);
@@ -221,6 +272,12 @@ export class InterviewStore {
       userId: scope(userId, 'receipt').userId, route, resource, keyHash,
     }, { session: tx });
     return row ? IdempotencyRecordSchema.parse(withoutMongoId(row)) : null;
+  }
+  async countReceipts(userId: string, route: IdempotencyRecord['route'], resource: string, tx: ClientSession) {
+    this.transaction(tx);
+    return this.collection<IdempotencyRecord>('idempotencyRecords').countDocuments({
+      userId: scope(userId, 'receipt').userId, route, resource,
+    }, { session: tx, limit: 33 });
   }
   /** Pending receipt can be completed once; the committed record is never replaced. */
   async completeReceipt(expected: IdempotencyRecord, receipt: NonNullable<IdempotencyRecord['receipt']>, tx: ClientSession) {

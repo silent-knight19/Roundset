@@ -22,6 +22,8 @@ import { createProfileRouter } from './routes/profile.js';
 import { createPhoneRouter, type PhoneRouteServices } from './routes/phone.js';
 
 import { createEntitlementRouter, type EntitlementRouteServices } from './routes/entitlements.js';
+import { createInterviewRouter } from './routes/interviews.js';
+import type { PersistentInterviewFixture } from './modules/interview/controller.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -34,6 +36,7 @@ export interface CreateAppOptions {
   stepUp?: StepUpRouteServices;
   phone?: PhoneRouteServices;
   entitlements?: EntitlementRouteServices;
+  interviewFixture?: { service: PersistentInterviewFixture; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
 }
 
 /**
@@ -113,6 +116,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
     services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.entitlements : undefined,
   }));
 
+  // Interview fixture is never mounted outside test composition.
+  if (config.NODE_ENV === 'test' && process.env.NODE_ENV === 'test' && options.interviewFixture) {
+    app.use('/api/v1', createInterviewRouter({
+      allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+      assertReady: options.interviewFixture.assertReady, authenticate: options.interviewFixture.authenticate,
+      interviews: options.interviewFixture.service, evaluation: options.interviewFixture.service,
+    }));
+  }
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes
   app.use(express.json({ limit: JSON_BODY_LIMIT_BYTES }));
 
