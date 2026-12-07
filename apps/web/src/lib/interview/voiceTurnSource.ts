@@ -1,12 +1,12 @@
-import type { CandidateInterviewSnapshot } from '@roundset/contracts';
+import { isTerminalInterviewStatus, type CandidateInterviewSnapshot } from '@roundset/contracts';
 import type { TurnSource, TurnRequest } from '../voice/turnSource';
 import { InterviewClientError, type InterviewClient } from './interviewClient';
-import { newerSnapshot, pollNext } from './recovery';
+import { TERMINAL_VOICE_TURN } from '../voice/turnOutcome';
+import { newerSnapshot, pollNext, remainingMs } from './recovery';
 
 /**
- * Offline integration boundary only. No runtime dependency on the laboratory,
- * speech recognition, VAD, or TTS. A future approved consumer owns voice
- * readiness, playback, terminal-state handling and explicit recovery.
+ * Interview source. No runtime dependency on the laboratory or media adapters.
+ * Terminal projections are an explicit local completion signal, not question text.
  */
 export function createInterviewVoiceTurnSource(options: {
   client: InterviewClient;
@@ -17,6 +17,7 @@ export function createInterviewVoiceTurnSource(options: {
   const { client, interviewId, processingAllowed, onSnapshot } = options;
   let session: number | null = null;
   let snapshot: CandidateInterviewSnapshot | null = null;
+  let observedAt = 0;
   let turnNumber = 0;
   let inFlight = false;
   let blocked = false;
@@ -28,11 +29,12 @@ export function createInterviewVoiceTurnSource(options: {
     check(request, signal);
     if (value.interviewId !== interviewId || !newerSnapshot(snapshot, value)) throw new InterviewClientError('stale');
     snapshot = value;
+    observedAt = performance.now();
     onSnapshot(value);
   }
   function playable(value: CandidateInterviewSnapshot | null) {
     if (!value || value.status !== 'ACTIVE' || !value.currentQuestion || !value.effectiveDeadlineAt ||
-      Date.parse(value.serverNow) >= Date.parse(value.effectiveDeadlineAt)) throw new InterviewClientError('rejected');
+      remainingMs(value, observedAt, performance.now()) === 0) throw new InterviewClientError('rejected');
     return value.currentQuestion;
   }
   return {
@@ -48,6 +50,7 @@ export function createInterviewVoiceTurnSource(options: {
         if (request.kind === 'initial') {
           const current = await client.snapshot(interviewId, signal);
           publish(request, current, signal);
+          if (isTerminalInterviewStatus(current.status)) return TERMINAL_VOICE_TURN;
           return playable(current).text;
         }
         if (request.turnNumber !== turnNumber + 1) throw new InterviewClientError('rejected');
@@ -57,6 +60,7 @@ export function createInterviewVoiceTurnSource(options: {
         // submit against a locally remembered question after another tab advanced it.
         const fresh = await client.snapshot(interviewId, signal);
         publish(request, fresh, signal);
+        if (isTerminalInterviewStatus(fresh.status)) return TERMINAL_VOICE_TURN;
         if (!before || fresh.currentQuestion?.questionId !== question.questionId ||
           fresh.currentQuestion.turnId !== question.turnId || fresh.publicSequence !== before.publicSequence) {
           blocked = true;
@@ -69,14 +73,17 @@ export function createInterviewVoiceTurnSource(options: {
         blocked = true; // Until a new committed question is observed, never replay automatically.
         const finalized = await finalize.run(signal);
         publish(request, finalized.interview, signal);
+        if (isTerminalInterviewStatus(finalized.interview.status)) return TERMINAL_VOICE_TURN;
         if (finalized.interview.status !== 'ACTIVE' || finalized.interview.currentQuestion !== null ||
           finalized.interview.publicSequence !== fresh.publicSequence + 1) throw new InterviewClientError('uncertain');
         check(request, signal);
+        if (remainingMs(finalized.interview, observedAt, performance.now()) === 0) throw new InterviewClientError('uncertain');
         const advanced = await client.advance(interviewId, question.turnId, { expectedSequence: finalized.interview.publicSequence }).run(signal);
         publish(request, advanced.interview, signal);
         const latest = 'generationStatus' in advanced ?
           (await pollNext(client, interviewId, advanced.pollAfter, signal, value => publish(request, value, signal)))?.interview :
           advanced.interview;
+        if (latest && isTerminalInterviewStatus(latest.status)) return TERMINAL_VOICE_TURN;
         const next = playable(latest ?? null);
         if (next.questionId === question.questionId || next.turnId === question.turnId) throw new InterviewClientError('uncertain');
         check(request, signal);

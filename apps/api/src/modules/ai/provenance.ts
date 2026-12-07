@@ -685,11 +685,16 @@ export function resolveAndAuthorizeSourceManifest(
   }
 
   const canonicalDataClasses = sortDataClasses(totalClasses);
+  // Binding identity must not depend on JS object insertion order. Preserve all
+  // enumerable keys (including unexpected ones) so no supplied field is silently
+  // dropped, and preserve message/part array order.
+  const requestBinding = input.requestBinding === undefined ? null :
+    Object.fromEntries(Object.entries(input.requestBinding).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   const bindingPayload = JSON.stringify({
     authenticatedUserId: input.authenticatedUserId,
     interviewId: input.interviewId,
     canonicalDataClasses,
-    requestBinding: input.requestBinding ?? null,
+    requestBinding,
     messageComposition,
   });
   const requestIdentity = createHmac('sha256', EPHEMERAL_PERMIT_HMAC_KEY)
