@@ -428,13 +428,19 @@ export class SessionService {
    */
   public async reconcileReplayAuditForSession(sessionId: string, requestId: string): Promise<void> {
     await this.assertReady();
-    const session = await this.sessionModel.findOne({ sessionId, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' });
+    const majority = { readConcern: { level: 'majority' as const }, readPreference: 'primary' as const };
+    const session = await this.sessionModel.findOne({
+      sessionId, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED',
+    }, null, majority).exec();
     if (!session || session.status !== 'REVOKED' || session.revokedReason !== 'SESSION_REPLAY_DETECTED' || !session.revokedAt) {
       throw new NotFoundError('Replay revocation marker not found');
     }
+    const filter = { eventType: 'SESSION_REPLAY_DETECTED', targetId: session.sessionId };
+    const persisted = () => this.auditEventModel.findOne(filter, { _id: 1 }, majority).exec();
     try {
-      // Legacy records used random event IDs. Do not duplicate existing events.
-      if (await this.auditEventModel.exists({ eventType: 'SESSION_REPLAY_DETECTED', targetId: session.sessionId })) return;
+      // Legacy records used random event IDs. Only durable visibility confirms
+      // completion, including when the deterministic insert races or times out.
+      if (await persisted()) return;
       await this.auditEventModel.create({
         eventId: this.replayAuditId(session.sessionId),
         eventType: 'SESSION_REPLAY_DETECTED',
@@ -443,10 +449,16 @@ export class SessionService {
         at: session.revokedAt,
         metadata: { currentGeneration: session.generation, reconciled: true },
       });
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) return;
-      throw new ServiceUnavailableError('Security audit reconciliation unavailable');
+    } catch {
+      // A write may have committed even when its acknowledgement was lost.
+      // Reconcile by read only, never repeat the insert here.
     }
+    try {
+      if (await persisted()) return;
+    } catch {
+      // Unconfirmed audit durability is not successful recovery.
+    }
+    throw new ServiceUnavailableError('Security audit reconciliation unavailable');
   }
 
   private async assertCookieBearerAgreement(
