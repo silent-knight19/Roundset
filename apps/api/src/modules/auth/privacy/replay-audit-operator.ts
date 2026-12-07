@@ -36,9 +36,9 @@ export async function reconcileReplayAuditBatch(
       let: { owner: { $toString: '$userId' }, revokedAt: '$revokedAt' },
       pipeline: [{ $match: { eventType: 'SESSION_REPLAY_DETECTED', outcome: 'FAILURE',
         $expr: { $and: [
-          { $eq: [{ $type: '$revokedAt' }, 'date'] },
-          { $eq: ['$actorId', '$owner'] },
-          { $eq: ['$at', '$revokedAt'] },
+          { $eq: [{ $type: '$$revokedAt' }, 'date'] },
+          { $eq: ['$actorId', '$$owner'] },
+          { $eq: ['$at', '$$revokedAt'] },
         ] },
       } }, { $limit: 1 }, { $project: { _id: 1 } }],
       as: 'existingAudit' } },
