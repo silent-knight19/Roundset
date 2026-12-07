@@ -26,6 +26,7 @@ import { OtpInvalidError } from '../src/modules/auth/otp/types.js';
 import { getReauthTicketModel } from '../src/modules/identity/models/index.js';
 import { signAccessToken } from '../src/modules/auth/session/jwt.js';
 import { bootstrapAdmin, purgePendingAccount } from '../src/modules/auth/privacy/operator.js';
+import { reconcileReplayAuditBatch } from '../src/modules/auth/privacy/replay-audit-operator.js';
 import { MockSmsSender } from '../src/modules/auth/phone/mock-sms.sender.js';
 import { computeSubjectDigest } from '../src/modules/auth/otp/crypto.js';
 
@@ -774,7 +775,30 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect(await getSessionModel(conn).exists({ sessionId: markerId })).toBeTruthy();
-      await new SessionService(f.local, keyring, conn).reconcileReplayAuditForSession(markerId, crypto.randomUUID());
+      const service = new SessionService(f.local, keyring, conn);
+      const audit = getSecurityAuditEventModel(conn);
+      const before = await reconcileReplayAuditBatch(conn, {
+        reconcileReplayAuditForSession: async (sessionId, requestId) => {
+          if (sessionId === markerId) throw new Error('Synthetic audit outage');
+          await service.reconcileReplayAuditForSession(sessionId, requestId);
+        },
+      });
+      expect(before.failed).toBeGreaterThanOrEqual(1);
+      expect(before.oldestFailedAgeMs).not.toBeNull();
+      expect(before.shortestFailedTtlMs).not.toBeNull();
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(0);
+      const recovered = await reconcileReplayAuditBatch(conn, {
+        reconcileReplayAuditForSession: async (sessionId, requestId) => {
+          await service.reconcileReplayAuditForSession(sessionId, requestId);
+          if (sessionId === markerId) throw new Error('Synthetic lost audit acknowledgement');
+        },
+      });
+      expect(recovered.confirmed).toBeGreaterThanOrEqual(1);
+      expect(recovered.failed).toBe(0);
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
+      const replay = await reconcileReplayAuditBatch(conn, service);
+      expect(replay).toMatchObject({ scanned: 0, confirmed: 0, failed: 0, more: false });
+      expect(await audit.countDocuments({ targetId: markerId, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(1);
       await expect(purgePendingAccount(conn, String(f.user._id))).rejects.toMatchObject({ statusCode: 503 });
       expect(calls).toEqual([]);
       expect((await getUserModel(conn).findById(f.user._id))?.emailNormalized).toBe(f.proof.email);
