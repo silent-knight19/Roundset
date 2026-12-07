@@ -778,12 +778,12 @@ export async function downloadPagedAccountData(bearer: string, owner: string, cu
       if (p.exportId !== d.exportId || p.offset !== history.length || p.totalRecords !== d.totalRecords) return invalid;
       for (const item of p.consentHistory) {
         const key = JSON.stringify(item);
-        if (item.userId !== owner || seen.has(key)) return invalid;
-        seen.add(key); history.push(item); bytes += new TextEncoder().encode(key).length;
+        if (item.userId !== owner || seen.has(item.eventId)) return invalid;
+        seen.add(item.eventId); history.push(item); bytes += new TextEncoder().encode(key).length;
       }
       if (bytes > 16 * 1024 * 1024 || history.length > 10000) return invalid;
       if (p.done) {
-        if (history.length !== d.totalRecords || !live()) return invalid;
+        if (history.length !== d.totalRecords || !live() || Date.parse(d.expiresAt) <= Date.now()) return invalid;
         const { identityProfile, linkedProviderTypes, accountStatus, exportedAt } = d;
         return { kind: 'success', data: { identityProfile, linkedProviderTypes, accountStatus, exportedAt, consentHistory: history } };
       }

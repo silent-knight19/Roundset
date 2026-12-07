@@ -106,7 +106,7 @@ afterEach(() => {
   if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
   else Reflect.deleteProperty(navigator, 'locks');
   globalThis.BroadcastChannel = originalChannel;
-  vi.unstubAllGlobals(); vi.useRealTimers();
+  vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers();
   localStorage.clear(); sessionStorage.clear();
 });
 
@@ -520,6 +520,45 @@ describe('P2-FE-04 account management UI', () => {
     vi.stubGlobal('fetch', fetch);
     return fetch;
   }
+  it('persists a receipt before dispatch and only clears after authoritative recovery', async () => {
+    vi.stubEnv('VITE_AUTH_OPERATION_RECEIPTS', 'true');
+    vi.stubEnv('DEV', true);
+    const operationId = '00000000-0000-4000-8000-000000000033';
+    const receipt = { operationId, action: 'PATCH_PROFILE', expiresAt: '2099-01-01T00:00:00.000Z' };
+    let writes = 0;
+    const fetch = settingsFetch((url, init) => {
+      if (url === '/api/v1/auth/operations') return response(201, { ...receipt, state: 'RESERVED' });
+      if (url === '/api/v1/me' && init.method === 'PATCH') {
+        writes++;
+        expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBe(JSON.stringify({ operationId, action: 'PATCH_PROFILE' }));
+        expect((init.headers as Record<string, string>)['X-Roundset-Operation-Id']).toBe(operationId);
+        return Promise.reject(new Error('synthetic lost response'));
+      }
+      if (url === '/api/v1/auth/operations/' + operationId) return response(200, { ...receipt, state: 'COMMITTED', resolvedAt: '2026-12-07T00:00:00.000Z' });
+      return rejection(503, 'SERVICE_UNAVAILABLE');
+    });
+    settingsView();
+    const save = await screen.findByRole('button', { name: 'Save profile' });
+    fireEvent.click(save);
+    const check = await screen.findByRole('button', { name: 'Check pending operation' });
+    await waitFor(() => expect(save.hasAttribute('disabled')).toBe(true));
+    fireEvent.click(check);
+    await waitFor(() => expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBeNull());
+    expect(writes).toBe(1);
+    expect(fetch.mock.calls.filter(([url]) => url === '/api/v1/auth/operations/' + operationId)).toHaveLength(1);
+    assertNoPersistedSecrets();
+  });
+  it('never removes a legacy uncertainty marker from a profile refresh or receipt check', async () => {
+    vi.stubEnv('VITE_AUTH_OPERATION_RECEIPTS', 'true');
+    vi.stubEnv('DEV', true);
+    localStorage.setItem(AUTH_IDENTITY_PENDING_KEY, 'pending');
+    const fetch = settingsFetch();
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Check pending operation' }));
+    await screen.findByText('No authoritative receipt confirmed. Changes remain blocked.');
+    expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBe('pending');
+    expect(fetch.mock.calls.some(([url]) => url.startsWith('/api/v1/auth/operations'))).toBe(false);
+  });
   it('disables renewal without approved text and never renders a foreign profile', async () => {
     policyFixture.text = null;
     const fetch = settingsFetch();
