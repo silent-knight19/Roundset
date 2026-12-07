@@ -65,6 +65,8 @@ describe('private admission pure fixture (never production)', () => {
       { ...intent, sourceManifest: [] }]) {
       expect(() => validatePrivateAdmissionFixture(authority, claim, bad as GenerationIntent, resolver, now, 'policy')).toThrow();
     }
+    expect(() => validatePrivateAdmissionFixture(authority, { ...claim, purpose: 'EVALUATION' },
+      { ...intent, purpose: 'EVALUATION' }, resolver, now, 'policy')).toThrow();
     expect(() => validatePrivateAdmissionFixture(authority, { ...claim, purpose: 'QUESTION' },
       { ...intent, purpose: 'QUESTION' }, resolver, now, 'policy')).toThrow();
   });

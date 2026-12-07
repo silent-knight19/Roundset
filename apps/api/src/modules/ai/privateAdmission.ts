@@ -2,7 +2,7 @@ import type { ClientSession } from 'mongoose';
 import { INTERVIEW_MVP_POLICY } from '@roundset/contracts';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import type { RequiredConsent } from '../auth/authorizationFence.js';
-import { SanitizedAiError, type DataClass, type GenerationIntent } from './contracts.js';
+import { SanitizedAiError, PHASE4_ALLOWED_PURPOSES, type DataClass, type GenerationIntent } from './contracts.js';
 import { resolveAndAuthorizeSourceManifest, type AuthoritativeSourceResolver } from './provenance.js';
 
 const modelId = 'qwen/qwen3.8-27b';
@@ -69,7 +69,7 @@ function fixtureProof(authority: PrivateAuthoritySnapshot, claim: InterviewClaim
       !Number.isSafeInteger(authority.sessionEpoch) || authority.sessionEpoch < 1 ||
       authority.userId !== claim.userId || claim.interviewId !== intent.interviewId ||
       claim.operationId !== intent.operationId || claim.generationEpoch !== intent.generationEpoch ||
-      claim.purpose !== intent.purpose || !claim.claimNonce ||
+      claim.purpose !== intent.purpose || !PHASE4_ALLOWED_PURPOSES.has(intent.purpose) || !claim.claimNonce ||
       !Number.isSafeInteger(claim.stateVersion) || claim.stateVersion < 0 ||
       !Number.isSafeInteger(claim.generationEpoch) || claim.generationEpoch < 0 ||
       !Number.isSafeInteger(claim.attemptsUsed) || claim.attemptsUsed < 0 ||
