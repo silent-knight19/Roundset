@@ -153,6 +153,7 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       expect(auditLookup).toHaveBeenCalledTimes(3);
       expect(auditLookup).toHaveBeenCalledWith({
         eventType: 'SESSION_REPLAY_DETECTED', targetId: sessionId,
+        actorId: String(userId), outcome: 'FAILURE', at: now,
       }, { _id: 1 }, majority);
       expect(auditRead).toHaveBeenCalledTimes(3);
       expect(audit).toHaveBeenCalledTimes(2);
