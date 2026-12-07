@@ -37,10 +37,12 @@ export interface BudgetPermit extends PermitBinding {
   accountId: string; permitNotAfter: number; leaseUntil: number;
 }
 interface WindowEntry {
+  sendClaimed?: boolean;
   attemptId: string; admittedAt: number; chargeThrough: number; tokens: number; synthetic: boolean;
   leaseUntil: number; active: boolean;
 }
 interface Account {
+  capacityFrozen?: boolean;
   _id: string; config: ProviderBudgetConfig; lastNow: number; version: number; entries: WindowEntry[];
 }
 interface Attempt extends BudgetAdmission, BudgetPermit {
@@ -66,18 +68,24 @@ function checked<T>(schema: z.ZodType<T>, input: unknown): T {
 /** Mock-only durable repository. The production private transaction/activation
  * bridge is deliberately absent until accepted interview and privacy fences.
  * All operations use one real account document, not one document per API key. */
-export class MockProviderBudgetLedger {
+class ProviderBudgetRepository {
   private constructor(private readonly connection: Connection,
-    private readonly config: ProviderBudgetConfig, private readonly now: () => number) {}
-  static async create(connection: Connection, raw: unknown, now = Date.now): Promise<MockProviderBudgetLedger> {
+    private readonly config: ProviderBudgetConfig, private readonly now: () => number,
+    private readonly mode: 'FIXTURE' | 'RUNTIME') {}
+  static async fixture(connection: Connection, raw: unknown, now = Date.now): Promise<ProviderBudgetRepository> {
     if (process.env.NODE_ENV !== 'test' || connection.readyState !== 1 || !connection.db ||
       connection.name !== 'roundset_test' || connection.host !== '127.0.0.1') throw invalid();
     const hello = await connection.db.admin().command({ hello: 1 });
     if (hello.setName !== 'rs0' || !hello.isWritablePrimary ||
       !Array.isArray(hello.hosts) || hello.hosts.some((host: unknown) =>
         typeof host !== 'string' || !/^(localhost|127\.0\.0\.1):\d+$/.test(host))) throw invalid();
+    return this.initialize(connection, raw, now, 'FIXTURE');
+  }
+  static async initialize(connection: Connection, raw: unknown, now: () => number,
+    mode: 'FIXTURE' | 'RUNTIME'): Promise<ProviderBudgetRepository> {
+    if (connection.readyState !== 1 || !connection.db) throw invalid();
     const config = checked(ProviderBudgetConfigSchema, raw);
-    const ledger = new MockProviderBudgetLedger(connection, config, now);
+    const ledger = new ProviderBudgetRepository(connection, config, now, mode);
     await ledger.attempts.createIndex({ operationId: 1, attemptNo: 1 }, { unique: true });
     await ledger.attempts.createIndex({ permitId: 1 }, { unique: true });
     await ledger.accounts.updateOne({ _id: ledger.accountKey }, { $setOnInsert: {
@@ -99,7 +107,8 @@ export class MockProviderBudgetLedger {
   private entries(account: Account, now: number): WindowEntry[] {
     if (now < account.lastNow) throw denied();
     // Retain charges through the latest possible send, not only admission time.
-    return account.entries.filter(e => e.chargeThrough > now - DAY);
+    return account.entries.filter(e => e.chargeThrough > now - DAY ||
+      (this.mode === 'RUNTIME' && e.active && e.sendClaimed === true));
   }
   private async writeAccount(account: Account, entries: WindowEntry[], now: number, session: ClientSession) {
     const written = await this.accounts.updateOne({ _id: this.accountKey, version: account.version },
@@ -107,15 +116,20 @@ export class MockProviderBudgetLedger {
     if (written.modifiedCount !== 1) throw denied();
   }
   private async transaction<T>(work: (session: ClientSession) => Promise<T>): Promise<T> {
-    if (process.env.NODE_ENV !== 'test') throw invalid();
+    this.assertContext();
     try { return await runAuthTransaction(this.connection, work); }
     catch { throw denied(); } // Includes unknown commit; no returned permit on ambiguity.
   }
 
+  private assertContext() {
+    if (this.mode === 'FIXTURE' && process.env.NODE_ENV !== 'test') throw invalid();
+    if (this.connection.readyState !== 1) throw denied();
+  }
   /** Must be called in the same future P2/interview/consent transaction.
    * Present implementation is test-only. Any rejection MUST abort the transaction. */
   async reserveInTransaction(raw: BudgetAdmission, session: ClientSession): Promise<BudgetPermit> {
-    if (process.env.NODE_ENV !== 'test' || !session.inTransaction()) throw invalid();
+    this.assertContext();
+    if (!session.inTransaction()) throw invalid();
     const input = checked(AdmissionSchema, raw);
     const account = await this.loadAccount(session);
     const now = this.time();
@@ -124,9 +138,11 @@ export class MockProviderBudgetLedger {
     const tokens = input.inputTokenUpperBound + input.maxOutputTokens;
     const synthetic = input.dataClasses[0] === 'SYNTHETIC';
     if (input.deadlineAt <= now || tokens > limit.tpm || tokens > limit.tpd) throw denied();
-    const minute = entries.filter(e => e.chargeThrough > now - MINUTE);
+    if (account.capacityFrozen) throw denied();
+    const unresolved = (e: WindowEntry) => this.mode === 'RUNTIME' && e.active && e.sendClaimed === true;
+    const minute = entries.filter(e => e.chargeThrough > now - MINUTE || unresolved(e));
     const sum = (items: WindowEntry[]) => items.reduce((n, e) => n + e.tokens, 0);
-    const active = (items: WindowEntry[]) => items.filter(e => e.active && e.leaseUntil > now).length;
+    const active = (items: WindowEntry[]) => items.filter(e => e.active && (e.leaseUntil > now || unresolved(e))).length;
     if (minute.length + 1 > limit.rpm || sum(minute) + tokens > limit.tpm ||
       entries.length + 1 > limit.rpd || sum(entries) + tokens > limit.tpd ||
       active(entries) + 1 > limit.concurrency) throw denied();
@@ -142,7 +158,7 @@ export class MockProviderBudgetLedger {
       accountId: this.config.accountId, permitNotAfter: Math.min(input.deadlineAt, now + limit.maxPermitMs),
       leaseUntil: Math.min(input.deadlineAt, now + limit.maxLeaseMs),
     };
-    await this.writeAccount(account, [...entries, { attemptId: input.attemptId, admittedAt: now, chargeThrough: permit.permitNotAfter,
+    await this.writeAccount(account, [...entries, { attemptId: input.attemptId, admittedAt: now, chargeThrough: this.mode === 'RUNTIME' ? permit.leaseUntil : permit.permitNotAfter,
       tokens, synthetic, leaseUntil: permit.leaseUntil, active: true }], now, session);
     await this.attempts.insertOne({ ...input, ...permit, _id: input.attemptId, admittedAt: now,
       reservedTokens: tokens, policyVersion: this.config.policyVersion, state: 'ADMITTED' }, { session });
@@ -161,18 +177,23 @@ export class MockProviderBudgetLedger {
     return attempt;
   }
   /** Claims once, after committed admission. Unknown claim commit never authorizes send. */
-  claimMockSend(binding: PermitBinding): Promise<void> {
+  claimSend(binding: PermitBinding, syntheticOnly = false): Promise<BudgetPermit & { reservedTokens: number; maxOutputTokens: number; inputTokenUpperBound: number }> {
     return this.transaction(async session => {
       const account = await this.loadAccount(session);
       const now = this.time();
       const attempt = await this.loadAttempt(binding, session);
-      if (attempt.state !== 'ADMITTED' || now >= attempt.permitNotAfter || now >= attempt.leaseUntil) throw denied();
+      if (account.capacityFrozen || (syntheticOnly && attempt.dataClasses[0] !== 'SYNTHETIC') ||
+          attempt.state !== 'ADMITTED' || now >= attempt.permitNotAfter || now >= attempt.leaseUntil) throw denied();
       const entries = this.entries(account, now);
       if (!entries.some(e => e.attemptId === attempt.attemptId && e.active)) throw denied();
-      await this.writeAccount(account, entries, now, session);
+      await this.writeAccount(account, entries.map(e => e.attemptId === attempt.attemptId ? { ...e, sendClaimed: true } : e), now, session);
       const result = await this.attempts.updateOne({ _id: attempt._id, state: 'ADMITTED' },
         { $set: { state: 'SEND_CLAIMED' } }, { session });
       if (result.modifiedCount !== 1) throw denied();
+      return { attemptId: attempt.attemptId, permitId: attempt.permitId, requestIdentity: attempt.requestIdentity,
+        accountId: attempt.accountId, permitNotAfter: attempt.permitNotAfter, leaseUntil: attempt.leaseUntil,
+        reservedTokens: attempt.reservedTokens, maxOutputTokens: attempt.maxOutputTokens,
+        inputTokenUpperBound: attempt.inputTokenUpperBound };
     });
   }
   /** Never credit uncertain or cancelled amounts. Late known settlement can
@@ -212,8 +233,13 @@ export class MockProviderBudgetLedger {
       if (attempt.state !== 'SEND_CLAIMED' && attempt.state !== 'UNKNOWN') throw denied();
       const account = await this.loadAccount(session); const now = this.time();
       const entries = this.entries(account, now).map(e => e.attemptId === attempt.attemptId
-        ? { ...e, active: false, tokens: Math.max(e.tokens, actual) } : e);
+        ? { ...e, active: false, tokens: Math.max(e.tokens, actual),
+          chargeThrough: this.mode === 'RUNTIME' ? Math.max(e.chargeThrough, now) : e.chargeThrough } : e);
       await this.writeAccount(account, entries, now, session);
+      if (this.mode === 'RUNTIME' && actual > attempt.reservedTokens) {
+        // A measured upper-bound violation is a capacity-policy fault, not free tokens.
+        await this.accounts.updateOne({ _id: this.accountKey }, { $set: { capacityFrozen: true } }, { session });
+      }
       await this.usage.insertOne({ _id: attempt.attemptId, accountId: attempt.accountId,
         admittedAt: attempt.admittedAt, reservedTokens: attempt.reservedTokens,
         actualTokens: actual, settledAt: now }, { session });
@@ -222,4 +248,89 @@ export class MockProviderBudgetLedger {
       if (result.modifiedCount !== 1) throw denied();
     });
   }
+}
+
+/** Existing fixture API; cannot be used outside the isolated test replica set. */
+export class MockProviderBudgetLedger {
+  private constructor(private readonly repository: ProviderBudgetRepository) {}
+  static async create(connection: Connection, raw: unknown, now = Date.now) {
+    return new MockProviderBudgetLedger(await ProviderBudgetRepository.fixture(connection, raw, now));
+  }
+  reserveInTransaction(input: BudgetAdmission, session: ClientSession) { return this.repository.reserveInTransaction(input, session); }
+  reserveMock(input: BudgetAdmission) { return this.repository.reserveMock(input); }
+  async claimMockSend(binding: PermitBinding): Promise<void> { await this.repository.claimSend(binding); }
+  markUnknown(binding: PermitBinding) { return this.repository.markUnknown(binding); }
+  cancelBeforeSend(binding: PermitBinding) { return this.repository.cancelBeforeSend(binding); }
+  settleKnown(binding: PermitBinding, tokens: number) { return this.repository.settleKnown(binding, tokens); }
+}
+
+const runtimeConfigSchema = z.object({
+  budget: ProviderBudgetConfigSchema,
+  evidence: z.object({
+    accountId: id, policyVersion: id, modelId: z.literal('qwen/qwen3.8-27b'),
+    evidenceReference: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.-]+$/),
+    freeTierVerified: z.literal(true), sharedAccountLimitsVerified: z.literal(true),
+    paidInferenceDisabled: z.literal(true), syntheticApproved: z.literal(true),
+    verifiedAt: clock, validUntil: clock,
+  }).strict(),
+}).strict().refine(c => c.budget.accountId === c.evidence.accountId &&
+  c.budget.policyVersion === c.evidence.policyVersion && c.evidence.verifiedAt < c.evidence.validUntil);
+export type RuntimeProviderBudgetConfig = z.infer<typeof runtimeConfigSchema>;
+
+/** Operator evidence is an explicit deployment prerequisite, not proof obtained
+ * from the provider. Never accept this object from a candidate or HTTP body. */
+export function validateRuntimeBudgetConfig(raw: unknown, now: number): RuntimeProviderBudgetConfig {
+  const config = checked(runtimeConfigSchema, raw);
+  if (!Number.isSafeInteger(now) || now < config.evidence.verifiedAt || now >= config.evidence.validUntil) throw invalid();
+  return config;
+}
+
+/** Durable runtime repository. No network capability. Candidate send is absent
+ * until the accepted P2/interview/consent composition exists. The only send
+ * claim currently exposed is synthetic. A precommit reservation is NOT a
+ * dispatch authorization; claim must run in a new confirmed transaction. */
+export class RuntimeProviderBudgetLedger {
+  #repository: ProviderBudgetRepository;
+  #config: RuntimeProviderBudgetConfig;
+  #now: () => number;
+  #fixture: boolean;
+  private constructor(repository: ProviderBudgetRepository, config: RuntimeProviderBudgetConfig, now: () => number, fixture: boolean) {
+    this.#repository = repository; this.#config = config; this.#now = now; this.#fixture = fixture;
+  }
+  static async create(connection: Connection, raw: unknown) {
+    if (process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
+        connection.name === 'roundset_test') throw invalid();
+    const config = validateRuntimeBudgetConfig(raw, Date.now());
+    const hello = await connection.db?.admin().command({ hello: 1 });
+    if (!hello?.setName || !hello.isWritablePrimary) throw invalid();
+    return new RuntimeProviderBudgetLedger(await ProviderBudgetRepository.initialize(connection, config.budget, Date.now, 'RUNTIME'), config, Date.now, false);
+  }
+  static async createReplicaFixture(connection: Connection, raw: unknown, now = Date.now) {
+    // Reuse the existing exact loopback/rs0 isolation guard.
+    const config = validateRuntimeBudgetConfig(raw, now());
+    await ProviderBudgetRepository.fixture(connection, config.budget, now);
+    return new RuntimeProviderBudgetLedger(await ProviderBudgetRepository.initialize(connection, config.budget, now, 'RUNTIME'), config, now, true);
+  }
+  get accountId() { return this.#config.budget.accountId; }
+  get policyVersion() { return this.#config.budget.policyVersion; }
+  get fixtureOnly() { return this.#fixture; }
+  #check() {
+    if (this.#fixture ? process.env.NODE_ENV !== 'test' :
+        process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true') throw invalid();
+    validateRuntimeBudgetConfig(this.#config, this.#now());
+  }
+  /** Caller owns commit/abort and all authoritative P2/interview attempt writes.
+   * An admission error must abort the entire caller-owned transaction. */
+  reserveInTransaction(input: BudgetAdmission, session: ClientSession) {
+    this.#check();
+    return this.#repository.reserveInTransaction(input, session);
+  }
+  claimSyntheticSend(binding: PermitBinding) {
+    this.#check();
+    return this.#repository.claimSend(binding, true);
+  }
+  // Settlement must remain possible after evidence expiry or activation switch-off.
+  markUnknown(binding: PermitBinding) { return this.#repository.markUnknown(binding); }
+  cancelBeforeSend(binding: PermitBinding) { return this.#repository.cancelBeforeSend(binding); }
+  settleKnown(binding: PermitBinding, tokens: number) { return this.#repository.settleKnown(binding, tokens); }
 }

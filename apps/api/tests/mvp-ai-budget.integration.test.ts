@@ -3,7 +3,9 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import mongoose, { type Connection } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MockProviderBudgetLedger, type BudgetAdmission, type ProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
+import { MockProviderBudgetLedger, RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig, type BudgetAdmission, type ProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
+
+import { runAuthTransaction } from '../src/modules/auth/transaction.js';
 
 const exec = promisify(execFile);
 const ci = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY === 'silent-knight19/Roundset';
@@ -126,4 +128,55 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     now += 90000;
     await expect(x.reserveMock(input(now, ['USER_TRANSCRIPT']))).rejects.toThrow();
   }, 20000);
+  const runtimeConfig = (budget: ProviderBudgetConfig, now: number): RuntimeProviderBudgetConfig => ({
+    budget, evidence: { accountId: budget.accountId, policyVersion: budget.policyVersion,
+      modelId: 'qwen/qwen3.8-27b', evidenceReference: 'fixture-only', freeTierVerified: true,
+      sharedAccountLimitsVerified: true, paidInferenceDisabled: true, syntheticApproved: true,
+      verifiedAt: now - 1, validUntil: now + 172800000 },
+  });
+
+  it('runtime repository shares capacity, rolls back caller writes, and refuses private send', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ rpm: 1, syntheticRpm: 1 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const y = await RuntimeProviderBudgetLedger.createReplicaFixture(b, c, () => now);
+    const rolledBack = input(now);
+    await expect(runAuthTransaction(a, async session => {
+      await x.reserveInTransaction(rolledBack, session);
+      throw new Error('force rollback');
+    })).rejects.toThrow();
+    expect(await a.db!.collection('generationAttempts').countDocuments({ _id: rolledBack.attemptId })).toBe(0);
+    const candidate = input(now, ['USER_TRANSCRIPT']);
+    const synthetic = input(now);
+    const results = await Promise.allSettled([
+      runAuthTransaction(a, session => x.reserveInTransaction(candidate, session)),
+      runAuthTransaction(b, session => y.reserveInTransaction(synthetic, session)),
+    ]);
+    expect(results.filter(v => v.status === 'fulfilled')).toHaveLength(1);
+    const p = results.find(v => v.status === 'fulfilled');
+    if (!p || p.status !== 'fulfilled') throw Error('missing committed permit');
+    if (p.value.attemptId === candidate.attemptId) {
+      await expect(x.claimSyntheticSend(p.value)).rejects.toThrow();
+    } else {
+      const claims = await Promise.allSettled([x.claimSyntheticSend(p.value), y.claimSyntheticSend(p.value)]);
+      expect(claims.filter(v => v.status === 'fulfilled')).toHaveLength(1);
+    }
+  }, 20000);
+
+  it('runtime unknown send retains concurrency after lease; late overage freezes further admission', async () => {
+    let now = Date.now(); const c = runtimeConfig(config({ concurrency: 1, syntheticConcurrency: 1 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const p = await runAuthTransaction(a, session => x.reserveInTransaction(input(now), session));
+    await x.claimSyntheticSend(p); await x.markUnknown(p);
+    now += 91000;
+    await expect(runAuthTransaction(a, session => x.reserveInTransaction(input(now), session))).rejects.toThrow();
+    await x.settleKnown(p, 101); await x.settleKnown(p, 101);
+    await expect(runAuthTransaction(a, session => x.reserveInTransaction(input(now), session))).rejects.toThrow();
+  }, 20000);
+
+  it('runtime factory refuses ordinary CI and mismatched/expired evidence', async () => {
+    const now = Date.now(); const c = runtimeConfig(config(), now);
+    await expect(RuntimeProviderBudgetLedger.create(a, c)).rejects.toThrow();
+    await expect(RuntimeProviderBudgetLedger.createReplicaFixture(a, { ...c, evidence: { ...c.evidence, accountId: 'wrong' } }, () => now)).rejects.toThrow();
+    await expect(RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => c.evidence.validUntil)).rejects.toThrow();
+  });
 });
