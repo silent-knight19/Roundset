@@ -596,6 +596,107 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect(transport).not.toHaveBeenCalled();
   });
 
+
+  it('unknown shared admission commit cannot authorize a send; fresh START reclaims without duplicate permit', async () => {
+    const { f, svc, id, pre, ledger, transport, accountId } = await privateReady();
+    const reserve = ledger.reserveInTransaction.bind(ledger);
+    const spy = vi.spyOn(ledger, 'reserveInTransaction').mockImplementationOnce(async (input, tx) => {
+      const permit = await reserve(input, tx);
+      const actual = tx.commitTransaction.bind(tx);
+      let first = true;
+      vi.spyOn(tx, 'commitTransaction').mockImplementation(async () => {
+        if (first) { first = false; await actual(); }
+        throw Object.assign(new Error('synthetic lost acknowledgement'), { errorLabels: ['UnknownTransactionCommitResult'] });
+      });
+      return permit;
+    });
+    const key = randomUUID(), input = { expectedVersion: pre.interview.version };
+    try { await expect(svc.start(ctx(f.claims, key), id, input)).rejects.toBeDefined(); }
+    finally { spy.mockRestore(); }
+    expect(transport).not.toHaveBeenCalled();
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(1);
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 1, status: 'READY' });
+    const state = await svc.get(f.claims, id);
+    await conn.db!.collection('interviews').updateOne({ interviewId: id }, { $set: {
+      'claim.leaseUntil': new Date(Date.now() - 1), 'claim.deadlineAt': new Date(Date.now() - 1),
+    } });
+    const started = await svc.start(ctx(f.claims), id, { expectedVersion: state.version });
+    expect(started.interview.status).toBe('ACTIVE');
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(2);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(1);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 0 });
+  });
+
+  it('START at Asia/Kolkata rollover releases previous reservation and never dispatches', async () => {
+    const boundary = freePeriod(new Date()).endAt;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(boundary.getTime() - 60000));
+    try {
+      const { f, svc, id, pre, transport, accountId } = await privateReady();
+      const old = freePeriod(new Date()).key;
+      vi.setSystemTime(boundary);
+      const result = await svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version });
+      expect(result.interview.status).toBe('ABORTED_PREFLIGHT');
+      expect(transport).not.toHaveBeenCalled();
+      expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(0);
+      expect(await usageModels(conn).periods.findOne({ userId: f.user._id, periodKey: old }).lean()).toMatchObject({ reserved: 0, consumed: 0 });
+      expect(await usageModels(conn).ledger.countDocuments({ userId: f.user._id, kind: 'RELEASE' })).toBe(1);
+      expect(await service.lookup(f.claims)).toMatchObject({ reserved: 0, consumed: 0, available: 1 });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('expired PENDING evaluation reconciles without re-admission or another send', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { f, svc, id, pre, transport, accountId } = await privateReady();
+      const active = (await svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
+      const q = active.currentQuestion!;
+      const closed = (await svc.finalize(ctx(f.claims), id, q.turnId, {
+        questionId: q.questionId, answerText: 'Synthetic expiry answer', revision: 1, expectedSequence: active.publicSequence,
+      })).interview;
+      const completed = (await svc.complete(ctx(f.claims), id, { expectedVersion: closed.version })).interview;
+      // The callback runs after the actual SEND_CLAIMED transaction. Advance
+      // only Date, not driver timers; reconciliation runs on the real database.
+      const actual = transport.getMockImplementation()!;
+      let entered!: () => void, release!: () => void;
+      const waiting = new Promise<void>(resolve => { entered = resolve; });
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      transport.mockImplementationOnce(async (body, signal) => { entered(); await hold; return actual(body, signal); });
+      const evaluation = svc.evaluate(ctx(f.claims), id, { expectedVersion: completed.version }).then(
+        value => ({ ok: true, value }), error => ({ ok: false, error }));
+      await Promise.race([waiting, evaluation.then(() => { throw Error('evaluation did not reach transport'); })]);
+      try {
+        const state = await svc.get(f.claims, id);
+        const pending = await conn.db!.collection('evaluations').findOne({ interviewId: id });
+        expect(pending?.result.status).toBe('PENDING');
+        vi.setSystemTime(new Date(pending!.deadlineAt + 1));
+        await svc.reconcile(ctx(f.claims), id, { expectedVersion: state.version });
+        expect(await svc.result(f.claims, id)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
+        expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(2);
+      } finally { release(); }
+      await evaluation;
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(await svc.result(f.claims, id)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
+      expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 2, claim: null });
+    } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it('deletion after shared send claim prevents private publication and leaves quota unconsumed', async () => {
+    const { f, svc, id, pre, transport, accountId } = await privateReady();
+    transport.mockImplementationOnce(async () => {
+      await getUserModel(other).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
+      return new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
+        message: { content: JSON.stringify(restrictedQuestion(config, 0)) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: 200 } }));
+    });
+    await expect(svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).rejects.toBeDefined();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(await conn.db!.collection('providerUsage').countDocuments({ accountId })).toBe(1);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(0);
+    expect(await usageModels(conn).periods.findOne({ userId: f.user._id }).lean()).toMatchObject({ consumed: 0, reserved: 1 });
+  });
+
   it.skipIf(!onCI || process.env.RUN_AUTH_REPLICA_TESTS === 'true')('restricted local capability uses separate real DB, no fixture auth and no new private processing', async () => {
     // This database is inside the disposable CI container; never run against a user's local database.
     const uri = 'mongodb://127.0.0.1:' + conn.port + '/roundset_local?replicaSet=rs0';
