@@ -45,17 +45,26 @@ describe('durable recovery v1', () => {
     expect(fetcher.mock.calls.every(call => call[1]?.method === 'GET')).toBe(true);
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
-  it('does not invent a lost START key', async () => {
+  it('reclaims the canonical START with a fresh key and latest version only after explicit reconciliation', async () => {
     const { client, fetcher } = fixture();
+    const reclaimed = { ...ready, version: 2 };
+    const committed = { ...active, version: 3 };
     fetcher.mockResolvedValueOnce(response(ready)).mockResolvedValueOnce(response({ interview: ready, generationStatus: 'LEASE_EXPIRED' }))
-      .mockResolvedValueOnce(response({ interview: ready, reconciliationAction: 'RETRY_ELIGIBLE' }));
+      .mockResolvedValueOnce(response({ interview: reclaimed, reconciliationAction: 'RETRY_ELIGIBLE' }))
+      .mockResolvedValueOnce(response({ interview: committed, operationReceipt: { operationId: 'start-op', committedOutcome: 'ACTIVE', committedAt: now } }));
     render(<MemoryRouter><InterviewSession client={client} id="fixture" processingApproved /></MemoryRouter>);
     const start = await screen.findByRole('button', { name: 'Start interview' });
+    expect(start.hasAttribute('disabled')).toBe(true);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Reconcile session' }).hasAttribute('disabled')).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: 'Reconcile session' }));
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
-    expect(start.hasAttribute('disabled')).toBe(true);
-    expect(screen.queryByRole('button', { name: 'Retry identical reconciled operation' })).toBeNull();
+    const reclaim = await screen.findByRole('button', { name: 'Reclaim start' });
+    await waitFor(() => expect(reclaim.hasAttribute('disabled')).toBe(false));
+    expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/start'))).toHaveLength(0);
+    fireEvent.click(reclaim); fireEvent.click(reclaim);
+    await screen.findByText(committed.currentQuestion!.text);
+    expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/start'))).toHaveLength(1);
+    expect(JSON.parse(String(fetcher.mock.calls[3]?.[1]?.body))).toEqual({ expectedVersion: 2 });
+    expect(fetcher.mock.calls[3]?.[1]?.headers).not.toEqual(fetcher.mock.calls[2]?.[1]?.headers);
   });
   it('rejects conflicting recovery identity at the same version', () => {
     expect(newerSnapshot(closed, { ...closed, recovery: { version: 1, kind: 'ADVANCE', operationId: 'different', closedTurnId: 't1', revision: 0 } })).toBe(false);
