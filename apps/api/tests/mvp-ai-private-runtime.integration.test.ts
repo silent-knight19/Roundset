@@ -449,4 +449,16 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(Object.keys(rows[0]!).sort()).toEqual(['accountId', 'admittedAt', 'attemptId', 'leaseUntil', 'reservedTokens', 'state']);
     await expect(f.ledger.listUnresolvedForOperator(51)).rejects.toThrow();
   }, 30000);
+  it('freezes the account for measured overage even when terminal output is truncated', async () => {
+    const f = await setup();
+    f.transport.mockImplementationOnce(async () => new Response(JSON.stringify({ model: GROQ_MODEL_ID,
+      choices: [{ finish_reason: 'length', message: { content: 'invalid JSON' } }],
+      usage: { prompt_tokens: 999999, completion_tokens: 1, total_tokens: 1000000 } })));
+    await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
+    expect(await conn.db!.collection('providerUsage').findOne({ accountId: f.c.budget.accountId })).toMatchObject({ actualTokens: 1000000 });
+    expect(await conn.db!.collection('providerBudgets').findOne({ 'config.accountId': f.c.budget.accountId })).toMatchObject({ capacityFrozen: true });
+    expect(await f.read()).toMatchObject({ status: 'READY' });
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
 });

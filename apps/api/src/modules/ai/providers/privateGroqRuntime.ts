@@ -15,7 +15,7 @@ import { resolvePrivateAdmissionProof, type PrivateAdmissionProof, type Intervie
   type PrivateAdmissionTransactionPorts, type PrivateAuthoritySnapshot, type PrivateRuntimeClaim } from '../privateAdmission.js';
 import type { AuthoritativeSourceResolver } from '../provenance.js';
 import type { QuestionProposalV1, FollowUpProposalV1 } from '../schemas/proposals.js';
-import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
+import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, knownGroqTerminalTokens, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
 
 type MainInput = Parameters<typeof prepareMainQuestion>[1];
 type FollowInput = Parameters<typeof prepareFollowUp>[1];
@@ -270,8 +270,13 @@ export class PrivateGroqQuestionRuntime {
           if (response.status === 429) throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq rate limited');
           throw unavailable();
         }
-        return parseGroqProtocolResult(await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes),
-          raw => prepared.validateProposal(raw, Date.now()));
+        const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes);
+        const terminalTokens = knownGroqTerminalTokens(raw);
+        if (terminalTokens !== undefined && terminalTokens > receipt.reservedTokens) {
+          await this.#ledger.settleKnown(permit, terminalTokens);
+          throw unavailable();
+        }
+        return parseGroqProtocolResult(raw, proposal => prepared.validateProposal(proposal, Date.now()));
       };
       const result = await Promise.race([work(), interrupted]);
       if (result.usage.estimated || result.usage.totalTokens === undefined) throw unavailable();
