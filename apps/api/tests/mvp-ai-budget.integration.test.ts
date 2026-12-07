@@ -225,16 +225,27 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     const transport = vi.fn(async ({ body }: { body: string }) => {
       expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'SEND_CLAIMED' })).toBe(1);
       expect(JSON.parse(body).model).toBe(GROQ_MODEL_ID);
-      const proposal = calls++ === 0 ? restrictedQuestion(questionConfig, 0) : restrictedFollowUp(questionConfig, 0, 'synthetic-q1');
+      const proposals = [restrictedQuestion(questionConfig, 0), restrictedFollowUp(questionConfig, 0, 'synthetic-q1'),
+        restrictedQuestion(questionConfig, 1), { schemaVersion: 'GroupedEvaluation.v1', questions: [
+          { questionId: 'synthetic-q1', criteria: [
+            { criterion: 'correctness', scoreTenths: 50, evidence: [{ turnId: 'synthetic-t1', quote: 'store the result' }] },
+            { criterion: 'edge_cases', scoreTenths: 50, evidence: [{ turnId: 'synthetic-t2', quote: 'Reject a different payload' }] },
+          ] }, { questionId: 'synthetic-q2', criteria: [
+            { criterion: 'correctness', scoreTenths: 0, evidence: [] },
+            { criterion: 'edge_cases', scoreTenths: 0, evidence: [] },
+          ] },
+        ] }];
+      const proposal = proposals[calls++];
       return new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
         message: { content: JSON.stringify(proposal) } }], usage: { prompt_tokens: 50, completion_tokens: 50, total_tokens: 100 } }));
     });
     expect(() => SyntheticGroqRuntime.create(x, cfg)).toThrow();
     const gateway = SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now);
     const results = await gateway.run();
-    expect(results.map(v => v.outcome)).toEqual(['SUCCESS', 'SUCCESS']);
-    expect(transport).toHaveBeenCalledTimes(2);
-    expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(2);
+    expect(results.map(v => v.outcome)).toEqual(['SUCCESS', 'SUCCESS', 'SUCCESS', 'SUCCESS']);
+    expect(results[3]).toMatchObject({ score: 5, qualityMatch: true });
+    expect(transport).toHaveBeenCalledTimes(4);
+    expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(4);
   }, 20000);
 
   it('stops synthetic benchmark on 429 and preserves unknown charge without fallback', async () => {
@@ -266,5 +277,46 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
         .toEqual(['AI_ABORTED']);
       expect(transport).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
+  }, 20000);
+  it.each(['malformed', 'truncated', 'unsupported', 'timeout'] as const)('stops benchmark on %s and retains uncertain charge', async kind => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
+      endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const transport = vi.fn(async () => {
+      if (kind === 'timeout') return new Promise<Response>(() => undefined);
+      if (kind === 'malformed') return new Response('bad JSON');
+      return new Response(JSON.stringify({ model: kind === 'unsupported' ? 'other' : GROQ_MODEL_ID,
+        choices: [{ finish_reason: 'length', message: { content: '{}' } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+    });
+    const result = await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run();
+    expect(result.map(v => v.outcome)).toEqual([kind === 'timeout' ? 'AI_TIMEOUT' :
+      kind === 'truncated' ? 'AI_OUTPUT_TRUNCATED' : 'AI_SCHEMA_INVALID']);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'UNKNOWN' })).toBe(1);
+  }, 20000);
+
+  it('flags unsupported positive scoring against a human-review synthetic reference band', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
+      endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const transport = vi.fn(async ({ body }: { body: string }) => {
+      const prompt = JSON.parse(body);
+      const text = JSON.parse(prompt.messages[1].content)[0].answerText as string;
+      const proposal = { schemaVersion: 'GroupedEvaluation.v1', questions: [{ questionId: 'synthetic-q1', criteria: [
+        { criterion: 'correctness', scoreTenths: 50, evidence: [{ turnId: 'synthetic-t1', quote: text }] },
+        { criterion: 'edge_cases', scoreTenths: 50, evidence: [{ turnId: 'synthetic-t1', quote: text }] },
+      ] }] };
+      return new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
+        message: { content: JSON.stringify(proposal) } }], usage: { prompt_tokens: 50, completion_tokens: 50, total_tokens: 100 } }));
+    });
+    const result = await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).runQualitySuite();
+    expect(result.map(v => v.outcome)).toEqual(['SUCCESS', 'QUALITY_MISMATCH', 'QUALITY_MISMATCH', 'QUALITY_MISMATCH', 'QUALITY_MISMATCH']);
+    expect(transport).toHaveBeenCalledTimes(5);
+    expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(5);
   }, 20000);
 });
