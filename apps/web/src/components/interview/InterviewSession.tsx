@@ -6,12 +6,22 @@ import { newerSnapshot, pollNext, remainingMs, recoveryIdentity } from '../../li
 import { Notice, field, panel, primary, secondary, readable, safeMessage } from './CandidateUi';
 
 import { PracticeObservations } from './PracticeObservations';
+import { VoiceInterviewConsumer, type VoiceRuntime } from './VoiceInterviewConsumer';
 
 type Generation = StartInterviewResponse['data'] | StartInterviewPendingResponse['data'] | AdvanceInterviewTurnResponse['data'] | AdvanceInterviewTurnPendingResponse['data'];
 type ClosedTurn = { id: string; sequence: number };
 type Action = 'read' | 'generation' | 'finalize' | 'preflight' | 'resume' | 'reconcile' | 'complete' | 'abort';
 type FinalizeAttempt = { operation: InterviewOperation<FinalizeInterviewTurnResponse['data']>; questionId: string; turnId: string; sequence: number };
-export function InterviewSession({ client, id, processingApproved }: { client: InterviewClient; id: string; processingApproved: boolean }) {
+export function InterviewSession({ client, id, processingApproved, loadVoiceRuntime }: {
+  client: InterviewClient; id: string; processingApproved: boolean; loadVoiceRuntime?: () => Promise<VoiceRuntime>;
+}) {
+  const [voiceRuntime, setVoiceRuntime] = useState<VoiceRuntime | null>(null);
+  const [voiceLoading, setVoiceLoading] = useState(false);
+  const [voiceAllowed, setVoiceAllowed] = useState(false);
+  const voiceOwnsTurn = useRef(false);
+  const voiceLoad = useRef<AbortController | null>(null);
+  const microphoneBusy = useRef(false);
+  const [microphoneCheckBusy, setMicrophoneCheckBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
   const authoritative = useRef<CandidateInterviewSnapshot | null>(null);
   const [draft, setDraft] = useState('');
@@ -110,7 +120,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
     }).finally(() => {
       if (activeOperation.current === controller) { activeOperation.current = null; if (!controller.signal.aborted) setBusy(false); }
     });
-    return () => { controller.abort(); activeOperation.current?.abort(); activeOperation.current = null; pendingGeneration.current = null; pendingFinalize.current = null; };
+    return () => { controller.abort(); activeOperation.current?.abort(); activeOperation.current = null; pendingGeneration.current = null; pendingFinalize.current = null; voiceLoad.current?.abort(); voiceLoad.current = null; voiceOwnsTurn.current = false; };
     // Each owner and interview ID mounts a new component; publish uses refs scoped to that mount.
   }, [client, id]);
 
@@ -121,7 +131,7 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
   useEffect(() => { heading.current?.focus(); }, [question?.questionId]);
 
   async function execute(action: (signal: AbortSignal) => Promise<void>, kind: Action = 'read') {
-    if (activeOperation.current || !client.isCurrent()) return;
+    if (activeOperation.current || voiceOwnsTurn.current || !client.isCurrent()) return;
     const controller = new AbortController();
     activeAction.current = kind;
     activeOperation.current = controller;
@@ -276,10 +286,61 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
     }, kind === 'start' ? 'generation' : kind);
   }
   const refresh = () => { setRetryEligible(false); void execute(async signal => { await readRecovery(await client.snapshot(id, signal), signal); }); };
+  // The snapshot has no input-mode field. Resolve only the exact owner-authorized
+  // history record; never infer VOICE from a route parameter or local storage.
+  useEffect(() => {
+    if (!loadVoiceRuntime || !processingApproved || !client.isCurrent()) return;
+    const controller = new AbortController();
+    void (async () => {
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      for (let page = 0; page < 10; page++) {
+        const result = await client.list({ limit: 50, cursor }, controller.signal);
+        if (controller.signal.aborted || !client.isCurrent()) return;
+        const item = result.items.find(value => value.interviewId === id);
+        if (item) { setVoiceAllowed(item.config.mode === 'VOICE'); return; }
+        if (!result.nextCursor || seen.has(result.nextCursor)) return;
+        seen.add(result.nextCursor); cursor = result.nextCursor;
+      }
+    })().catch(() => { /* No authoritative mode, no activation. */ });
+    return () => controller.abort();
+  }, [client, id, loadVoiceRuntime, processingApproved]);
+
+  async function enterVoice() {
+    if (!loadVoiceRuntime || !voiceAllowed || !processingApproved || voiceOwnsTurn.current ||
+        activeOperation.current || microphoneBusy.current || !client.isCurrent() || uncertain || !authoritative.current?.currentQuestion ||
+        authoritative.current.status !== 'ACTIVE' || remainingMs(authoritative.current, observedAt, performance.now()) === 0) return;
+    voiceOwnsTurn.current = true;
+    const controller = new AbortController();
+    voiceLoad.current = controller;
+    setVoiceLoading(true); setError(null); setDraft('');
+    try {
+      const runtime = await loadVoiceRuntime();
+      if (controller.signal.aborted || !client.isCurrent() || !processingApproved) return;
+      setVoiceRuntime(runtime);
+    } catch {
+      if (!controller.signal.aborted && client.isCurrent()) setError('Local voice runtime unavailable. Continue with typed answers.');
+      voiceOwnsTurn.current = false;
+    } finally {
+      if (voiceLoad.current === controller) { voiceLoad.current = null; if (!controller.signal.aborted) setVoiceLoading(false); }
+    }
+  }
+  function leaveVoice(unknownOutcome = false, submittedQuestionId?: string) {
+    voiceLoad.current?.abort(); voiceLoad.current = null;
+    voiceOwnsTurn.current = false; setVoiceRuntime(null); setVoiceLoading(false);
+    markUncertain('generation');
+    // Release media first, then read authoritative state; never launch a
+    // replacement FINALIZE/ADVANCE from the fallback transition.
+    void execute(async signal => {
+      const value = await client.snapshot(id, signal);
+      observe(value, signal);
+      if (!unknownOutcome || (submittedQuestionId && value.currentQuestion && value.currentQuestion.questionId !== submittedQuestionId)) clearUncertainty();
+    });
+  }
   const minutes = clock === null ? null : Math.floor(Math.ceil(clock / 1000) / 60);
   const seconds = clock === null ? null : Math.ceil(clock / 1000) % 60;
   const durableAdvance = snapshot?.recovery?.kind === 'ADVANCE' && durableRetry !== null && durableRetry === recoveryIdentity(snapshot);
-  const canAnswer = !!question && snapshot?.status === 'ACTIVE' && !expired && !busy && !uncertain && processingApproved;
+  const canAnswer = !!question && snapshot?.status === 'ACTIVE' && !expired && !busy && !uncertain && processingApproved && !voiceOwnsTurn.current;
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div data-interview-workspace className="mx-auto max-w-5xl space-y-5">
     <header className="flex flex-wrap items-end justify-between gap-4">
@@ -297,11 +358,12 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
       <section className={panel + ' space-y-5'} aria-labelledby="session-heading">
         <h2 ref={heading} tabIndex={-1} id="session-heading" className="text-xl font-semibold focus:outline-none">{terminal ? 'Interview finished' : question ? 'Current question' : 'Session readiness'}</h2>
         {terminal ? <div className="space-y-4"><p className="text-sm text-slate-600">Server-confirmed outcome: {readable(snapshot.status)}.</p>{snapshot.status === 'COMPLETED' && <Link to={'/interview/' + id + '/result'} className={primary}>Open evaluation</Link>}<Link to="/dashboard" className={secondary}>Return to dashboard</Link></div> :
-          question ? <>
+          voiceRuntime ? <VoiceInterviewConsumer client={client} initial={snapshot} runtime={voiceRuntime} activationAllowed={!!loadVoiceRuntime && voiceAllowed} processingAllowed={() => processingApproved && client.isCurrent()} onSnapshot={publish} onRecovery={leaveVoice} /> : voiceLoading ? <Notice>Loading local voice runtime… <button type="button" className="underline" onClick={() => leaveVoice()}>Cancel voice setup</button></Notice> : question ? <>
             <div className="rounded-xl border border-blue-100 bg-blue-50/50 p-4 sm:p-5"><p className="text-xs font-semibold uppercase tracking-widest text-blue-700">Ellis · {readable(question.type)}</p><p className="mt-3 whitespace-pre-wrap break-words text-lg leading-relaxed">{question.text}</p></div>
             <label className="block space-y-2 text-sm font-semibold">Your answer<textarea className={field + ' min-h-44 resize-y font-normal leading-relaxed'} value={draft} maxLength={INTERVIEW_MVP_POLICY.maxAnswerCharacters} onChange={event => setDraft(event.target.value)} disabled={!canAnswer} placeholder="Explain your reasoning clearly." /></label>
             <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-slate-500">{draft.length} / {INTERVIEW_MVP_POLICY.maxAnswerCharacters} characters</span><button className={primary} disabled={!canAnswer || !draft.trim()} onClick={finalize}>Done answering</button></div>
             <p className="text-xs text-slate-500">A finalized answer cannot be edited. The next question requires a separate server operation.</p>
+            {voiceAllowed && loadVoiceRuntime && <><button type="button" className={secondary} disabled={!canAnswer || microphoneCheckBusy} onClick={() => void enterVoice()}>Open voice workspace</button>{microphoneCheckBusy && <Notice>Stop the readiness microphone check and resolve any permission prompt before opening voice.</Notice>}</>}
           </> : <div className="space-y-4"><p className="text-sm text-slate-600">{snapshot.status === 'PREFLIGHT' ? 'Verify readiness before starting. No question or timer is committed yet.' : snapshot.status === 'READY' ? 'Ready for the first committed question. The server starts the timer and consumes the credit.' : snapshot.status === 'RECOVERING' ? 'The server requires recovery before continuing.' : closedTurn ? 'Your answer is finalized. Request the next question when ready.' : 'No playable question is currently committed. Check server state.'}</p>
             {snapshot.status === 'PREFLIGHT' && <button className={primary} disabled={busy || uncertain || !processingApproved} onClick={() => transition('preflight')}>Verify preflight</button>}
             {snapshot.status === 'READY' && <button className={primary} disabled={busy || uncertain || !!snapshot.recovery || !processingApproved} onClick={() => transition('start')}>Start interview</button>}
@@ -316,12 +378,12 @@ export function InterviewSession({ client, id, processingApproved }: { client: I
             }}>Retry identical reconciled operation</button>}
           </div>}
       </section>
-      <aside className="space-y-4"><div className={panel + ' space-y-3'}><h2 className="font-semibold">Session controls</h2><p className="text-xs text-slate-600">The timer is an estimate based on the server clock. Only the server decides expiry, credits and completion.</p><button className={secondary + ' w-full'} disabled={busy} onClick={refresh}>Refresh server state</button>
-        {!terminal && <button className={secondary + ' w-full'} disabled={busy} onClick={() => transition('reconcile')}>Reconcile session</button>}
+      <aside className="space-y-4"><div className={panel + ' space-y-3'}><h2 className="font-semibold">Session controls</h2><p className="text-xs text-slate-600">The timer is an estimate based on the server clock. Only the server decides expiry, credits and completion.</p><button className={secondary + ' w-full'} disabled={busy || voiceOwnsTurn.current} onClick={refresh}>Refresh server state</button>
+        {!terminal && <button className={secondary + ' w-full'} disabled={busy || voiceOwnsTurn.current} onClick={() => transition('reconcile')}>Reconcile session</button>}
         {['PREFLIGHT', 'READY'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'abort'} onClick={() => transition('abort')}>Cancel reservation</button>}
-        {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || uncertainAction.current === 'complete'} onClick={() => transition('complete')}>End interview</button>}
-        <p className="text-xs text-slate-500">Voice playback and dictation are not enabled in this build. Typed answers remain available when processing is approved.</p>
-      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} />}</aside>
+        {['ACTIVE', 'RECOVERING'].includes(snapshot.status) && <button className={secondary + ' w-full'} disabled={busy || voiceOwnsTurn.current || uncertainAction.current === 'complete'} onClick={() => transition('complete')}>End interview</button>}
+        <p className="text-xs text-slate-500">{voiceRuntime ? 'Voice owns the answer controls. Return to session recovery before switching writers.' : voiceAllowed ? 'Voice is available for this configured interview when processing is approved.' : 'Voice activation is gated or not configured for this interview. Typed answers remain available when processing is approved.'}</p>
+      </div>{!terminal && !expired && <PracticeObservations isCurrent={client.isCurrent} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
     </div>}
   </div>;
 }
