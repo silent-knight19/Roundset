@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from '../app/AuthContext';
 import { ProtectedRoute } from '../components/auth/ProtectedRoute';
 import { LoginPage } from '../pages/LoginPage';
+import { AccountSettingsPage } from '../pages/AccountSettingsPage';
 import { IdentityManagementPage } from '../pages/IdentityManagementPage';
 import {
   SessionCoordinator, AUTH_SESSION_BOUNDARY_KEY, AUTH_SYNC_MARKER_KEY, AUTH_IDENTITY_PENDING_KEY,
@@ -492,5 +493,92 @@ describe('R1 session security regressions', () => {
     expect((await c.explicitMutation(c.captureFence()!, 'login', mutation)).result.kind).toBe('aborted');
     expect(c.crossTabSupported).toBe(false);
     expect(mutation).not.toHaveBeenCalled();
+  });
+});
+
+describe('P2-FE-04 account management UI', () => {
+  function settingsView() {
+    render(<AuthProvider coordinator={coordinator()}>
+      <MemoryRouter initialEntries={['/account/settings']}><Routes>
+        <Route path="/account/settings" element={<ProtectedRoute><AccountSettingsPage /></ProtectedRoute>} />
+        <Route path="/login" element={<LoginPage />} />
+      </Routes></MemoryRouter>
+    </AuthProvider>);
+  }
+  const listed = [
+    { id: session.session.id, isCurrent: true, approxDeviceLabel: 'Current browser', createdAt: '2026-12-01T00:00:00.000Z', lastUsedAt: '2026-12-07T00:00:00.000Z' },
+    { id: 'session-other', isCurrent: false, approxDeviceLabel: 'Other browser', createdAt: '2026-12-01T00:00:00.000Z', lastUsedAt: '2026-12-07T00:00:00.000Z' },
+  ];
+  function settingsFetch(extra: (url: string, init: RequestInit) => Response | Promise<Response> = () => rejection(503, 'SERVICE_UNAVAILABLE'), owner = user.id) {
+    const fetch = vi.fn(async (url: string, init: RequestInit) => {
+      if (url === '/api/v1/auth/refresh') return response(200, session);
+      if (url === '/api/v1/me' && init.method === 'GET') return response(200, { ...profile(['PASSWORD']), id: owner });
+      if (url === '/api/v1/auth/sessions') return response(200, { sessions: listed });
+      if (url === '/api/v1/auth/meta') return response(200, { activePolicyId: 'terms-v2', activeConsentVersion: 'v2', registrationMode: 'PUBLIC' });
+      return extra(url, init);
+    });
+    vi.stubGlobal('fetch', fetch);
+    return fetch;
+  }
+  it('disables renewal without approved text and never renders a foreign profile', async () => {
+    policyFixture.text = null;
+    const fetch = settingsFetch();
+    settingsView();
+    const accept = await screen.findByRole('button', { name: 'Accept current policy' });
+    expect(accept.hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Approved policy content is unavailable. Acceptance is disabled.')).toBeTruthy();
+    fireEvent.click(accept);
+    expect(fetch.mock.calls.some(([url]) => url === '/api/v1/me/consent')).toBe(false);
+    assertNoPersistedSecrets();
+  });
+  it('does not disclose an account if the profile belongs to another principal', async () => {
+    settingsFetch(undefined, 'foreign-user');
+    settingsView();
+    await screen.findByText('Account ownership or availability could not be verified.');
+    expect(screen.queryByText('Email: ' + user.email + ' · Verified')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Request account deletion' })).toBeNull();
+  });
+  it('requires action-bound recent proof for another device', async () => {
+    const fetch = settingsFetch(url => url === '/api/v1/auth/reauth' ? response(200, ticketData()) :
+      url === '/api/v1/auth/sessions/session-other/revoke' ? response(204) : rejection(503, 'SERVICE_UNAVAILABLE'));
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Revoke device' }));
+    expect(screen.getByRole('button', { name: 'Confirm request' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.change(screen.getByLabelText('Current password'), { target: { value: 'synthetic-current-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm request' }));
+    await screen.findByText('Device session revoked.');
+    const step = fetch.mock.calls.find(([url]) => url === '/api/v1/auth/reauth')!;
+    expect(requestBody(step)).toEqual({ action: 'REVOKE_OTHER_SESSION', target: 'session-other', method: 'PASSWORD', password: 'synthetic-current-password' });
+    expect(requestBody(fetch.mock.calls.find(([url]) => url === '/api/v1/auth/sessions/session-other/revoke')!)).toEqual({ reauthTicket: ticket });
+    expect(screen.queryByText('Other browser')).toBeNull();
+    assertNoPersistedSecrets();
+  });
+  it('retains the uncertainty gate after a lost deletion response', async () => {
+    const fetch = settingsFetch(url => {
+      if (url === '/api/v1/auth/reauth') return response(200, ticketData());
+      if (url === '/api/v1/me/account/delete') return Promise.reject(new Error('simulated lost response'));
+      return rejection(503, 'SERVICE_UNAVAILABLE');
+    });
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Request account deletion' }));
+    fireEvent.change(screen.getByLabelText('Type DELETE MY ACCOUNT'), { target: { value: 'DELETE MY ACCOUNT' } });
+    fireEvent.change(screen.getByLabelText('Current password'), { target: { value: 'synthetic-current-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm request' }));
+    await screen.findByText('Account operation outcome is unconfirmed. Do not retry the same proof.');
+    expect(fetch.mock.calls.filter(([url]) => url === '/api/v1/me/account/delete')).toHaveLength(1);
+    expect(localStorage.getItem(AUTH_IDENTITY_PENDING_KEY)).toBe('pending');
+    assertNoPersistedSecrets();
+  });
+  it('redirects after accepted deletion but reports pending, not completion', async () => {
+    const fetch = settingsFetch(url => url === '/api/v1/auth/reauth' ? response(200, ticketData()) :
+      url === '/api/v1/me/account/delete' ? response(202, { status: 'PENDING_DELETION', requestedAt: '2026-12-07T00:00:00.000Z' }) : rejection(503, 'SERVICE_UNAVAILABLE'));
+    settingsView();
+    fireEvent.click(await screen.findByRole('button', { name: 'Request account deletion' }));
+    fireEvent.change(screen.getByLabelText('Type DELETE MY ACCOUNT'), { target: { value: 'DELETE MY ACCOUNT' } });
+    fireEvent.change(screen.getByLabelText('Current password'), { target: { value: 'synthetic-current-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm request' }));
+    await screen.findByText('Deletion request accepted. Account deletion is pending; permanent deletion is not confirmed.');
+    expect(fetch.mock.calls.filter(([url]) => url === '/api/v1/me/account/delete')).toHaveLength(1);
+    assertNoPersistedSecrets();
   });
 });

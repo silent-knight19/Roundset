@@ -52,12 +52,13 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
     const controller = new AbortController();
     const fence = captureFence();
     const token = getAccessToken();
-    setLoading(true); setProfile(null); setSessions(null); setPolicy(null); setAccepted(false);
+    setLoading(true); setProfile(null); setSessions(null); setPolicy(null); setAccepted(false); setConsentTime(''); setAction(null); setPassword(''); setConfirmation('');
     void prepareGoogleProofClient().then(client => { if (!controller.signal.aborted) setGoogle(client); });
     if (fence && token) {
       void Promise.all([getIdentityProfile(token, { signal: controller.signal }), listAccountSessions(token, { signal: controller.signal }), getAuthMeta({ signal: controller.signal })]).then(([p, s, m]) => {
-        if (controller.signal.aborted || !isFenceCurrent(fence)) return;
-        if (p.kind === 'success' && p.data.id === userId && p.data.accountStatus === 'ACTIVE' && p.data.emailVerified) {
+        if (controller.signal.aborted) return;
+        if (!isFenceCurrent(fence)) { setLoading(false); setNotice('Session changed. Refresh account information.'); return; }
+        if (p.kind === 'success' && p.data.id === userId && p.data.accountStatus === 'ACTIVE' && p.data.emailVerified && p.data.linkedProviders.length > 0 && new Set(p.data.linkedProviders).size === p.data.linkedProviders.length) {
           setProfile(p.data); setName(p.data.displayName); setTimezone(p.data.preferences.timezone ?? ''); setReducedMotion(p.data.preferences.reducedMotion ?? false);
         } else setNotice('Account ownership or availability could not be verified.');
         if (s.kind === 'success' && s.data.sessions.filter(item => item.isCurrent && item.id === sessionId).length === 1 &&
