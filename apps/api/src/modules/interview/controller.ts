@@ -28,6 +28,7 @@ import type { AuthoritativeSourceResolver, AuthoritativeUserInterviewRecord } fr
 import type { SourceDescriptor } from '../ai/contracts.js';
 import { SanitizedAiError } from '../ai/contracts.js';
 import { fixtureProviderAuthority } from './fixtureProviderAuthority.js';
+import { RestrictedLocalInterviewCapability } from './localCapability.js';
 
 const P = C.INTERVIEW_MVP_POLICY;
 type Route = IdempotencyRecord['route'];
@@ -51,7 +52,8 @@ type GenerationDecision = { kind: 'DONE'; data: Mutation | Pending } | { kind: '
 export class PersistentInterviewFixture implements InterviewBoundary, EvaluationBoundary {
   private constructor(private readonly db: Connection, private readonly store: InterviewStore,
     private readonly quota: EntitlementService, private readonly evaluations: DurableEvaluationStore,
-    private readonly consent: RequiredConsent, private readonly provider: InterviewFixtureProvider | null) {}
+    private readonly consent: RequiredConsent, private readonly provider: InterviewFixtureProvider | null,
+    private readonly local?: RestrictedLocalInterviewCapability) {}
   private runtime: PrivateGroqQuestionRuntime | null = null;
   private runtimeEvaluation: EvaluationBoundary | null = null;
   static async createReplicaFixture(db: Connection, consent: RequiredConsent, provider: InterviewFixtureProvider) {
@@ -84,6 +86,18 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(fixtureProviderAuthority(db, ledger.policyVersion, fixturePolicyId)), rawConfig, transport);
     controller.runtimeEvaluation = controller.runtime.evaluationBoundary(evaluation, controller.evaluationPorts());
     return controller;
+  }
+
+  static async createRestrictedLocal(local: RestrictedLocalInterviewCapability, consent: RequiredConsent) {
+    if (!(local instanceof RestrictedLocalInterviewCapability)) unavailable();
+    await local.assertReady();
+    const db = local.connection, store = new InterviewStore(db, local), quota = new EntitlementService(db);
+    await store.initialize(); await quota.initialize();
+    const evaluations = await DurableEvaluationStore.create(db);
+    return new PersistentInterviewFixture(db, store, quota, evaluations, { ...consent }, null, local);
+  }
+  private requireNewProcessing() {
+    if (this.local && !this.runtime) throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
   }
 
   private questionPorts(authority: PrivateQuestionPorts['fenceProviderAuthority']): PrivateQuestionPorts {
@@ -124,13 +138,16 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
   }
 
   private tx<T>(work: (tx: ClientSession) => Promise<T>): Promise<T> {
-    if (process.env.NODE_ENV !== 'test') unavailable();
+    if (this.local) this.local.assert();
+    else if (process.env.NODE_ENV !== 'test') unavailable();
     return runAuthTransaction(this.db, work);
   }
-  private fence(ctx: Ctx, tx: ClientSession, needsConsent = true) {
+  private async fence(ctx: Ctx, tx: ClientSession, needsConsent = true) {
+    if (this.local) await this.local.assertGoogleIdentity(ctx.claims, tx);
     return fenceAuthorizedMutation(this.db, ctx.claims, tx, needsConsent ? this.consent : null);
   }
   private async readAuth(claims: AccessTokenPayload, tx: ClientSession) {
+    if (this.local) return this.local.assertGoogleIdentity(claims, tx);
     const now = new Date();
     if (typeof claims.sub !== 'string' || !/^[a-f0-9]{24}$/.test(claims.sub) ||
         typeof claims.sid !== 'string' || !/^[a-f0-9-]{36}$/i.test(claims.sid) ||
@@ -260,6 +277,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
           activeInterviewId: current.interviewId, currentStatus: current.status, allowedNextAction: 'RECONCILE',
         });
       }
+      this.requireNewProcessing();
       const credit = await this.quota.reserve(ctx.claims, tx, id, this.consent);
       const now = credit.createdAt, period = freePeriod(now);
       if (period.key !== credit.periodKey) conflict();
@@ -278,6 +296,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       await this.fence(ctx, tx);
       const prior = await this.prior(ctx, 'PREFLIGHT', id, input, tx);
       if (prior) return this.replay(ctx, prior, tx);
+      this.requireNewProcessing();
       let row = await this.store.get(owner(ctx), id, tx);
       if (row.stateVersion !== input.expectedVersion || row.status !== 'PREFLIGHT') conflict();
       const now = new Date();
@@ -349,6 +368,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         }
         return { kind: 'DONE', data: { operationReceipt: receipt, interview: await this.snapshot(row, tx) } };
       }
+      this.requireNewProcessing();
       const operationId = prior?.operationId ?? row.generationNeeded?.operationId ?? randomUUID();
       const lease = turnId ? new Date(Math.min(now.getTime() + P.startLeaseMaxMs, row.effectiveDeadlineAt!.getTime())) :
         startLease(now, row, new Date(now.getTime() + P.startLeaseMaxMs));
@@ -454,6 +474,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       await this.fence(ctx, tx);
       const resource = id + ':' + turnId, prior = await this.prior(ctx, 'FINALIZE', resource, input, tx, true);
       if (prior) return this.replay(ctx, prior, tx);
+      this.requireNewProcessing();
       const row = await this.store.get(owner(ctx), id, tx);
       if (row.publicSequence !== input.expectedSequence || row.currentQuestionId !== input.questionId) conflict();
       const questions = await this.store.questions(owner(ctx), id, tx);
@@ -718,7 +739,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     };
   }
   async evaluate(ctx: Ctx, id: string, input: C.InterviewExpectedVersionRequest): Promise<Evaluation> {
-    if (this.runtimeEvaluation) {
+    if (this.runtimeEvaluation || this.local) {
       // Existing completed scores and exact replay need no provider
       // availability check. No new evaluation is admitted on this path.
       const replay = await this.tx(async tx => {
@@ -733,6 +754,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
         return this.committedEvaluation(ctx, row, scope, input.expectedVersion, tx);
       });
       if (replay) return replay;
+      if (!this.runtimeEvaluation) throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
       return this.runtimeEvaluation.evaluate(ctx, id, input);
     }
     if (!this.provider) unavailable();

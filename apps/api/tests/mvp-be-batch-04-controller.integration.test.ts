@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, generateKeyPairSync } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
@@ -11,16 +11,20 @@ import { freePeriod } from '../src/modules/entitlements/period.js';
 import { InterviewStore } from '../src/modules/interview/store.js';
 import type { InterviewRecord } from '../src/modules/interview/storageSchemas.js';
 import { runAuthTransaction } from '../src/modules/auth/transaction.js';
+import { fenceAuthorizedMutation } from '../src/modules/auth/authorizationFence.js';
+import { SessionKeyring } from '../src/modules/auth/session/keyring.js';
+import { signAccessToken, verifyAccessToken } from '../src/modules/auth/session/jwt.js';
+import { RestrictedLocalInterviewCapability } from '../src/modules/interview/localCapability.js';
 import { Types } from 'mongoose';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
 import type { InterviewFixtureProvider } from '../src/modules/interview/fixtureGeneration.js';
 import { createApp } from '../src/app.js';
-import { loadEnv } from '../src/config/env.js';
+import { loadEnv, isRestrictedLocalInterviewConfig } from '../src/config/env.js';
 import { UnauthorizedError } from '../src/core/errors.js';
 import request from 'supertest';
 import { SignJWT, jwtVerify, generateKeyPair } from 'jose';
 import { usageModels } from '../src/modules/entitlements/models.js';
-import { ensureIdentityIndexes, getUserModel, getSessionModel, getSecurityAuditEventModel } from '../src/modules/identity/models/index.js';
+import { ensureIdentityIndexes, getUserModel, getSessionModel, getSecurityAuditEventModel, getAuthIdentityModel } from '../src/modules/identity/models/index.js';
 import type { AccessTokenPayload } from '../src/modules/auth/session/types.js';
 
 const docker = promisify(execFile);
@@ -397,26 +401,27 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 2, status: 'ACTIVE' });
   });
 
-  it('combined actual runtime and controller: one permit and attempt per generation, five answers, sixth evaluation', async () => {
+  async function privateSetup(grant = true, rpm = 10) {
     const f = await fixture(), now = Date.now(), accountId = randomUUID(), policyRevision = 'fixture-combined-v1';
+    let budgetNow = now;
     const policyId = 'fixture-provider-combined';
-    await getSecurityAuditEventModel(conn).create({ eventId: randomUUID(), eventType: 'FIXTURE_PROVIDER_CONSENT_GRANTED',
+    if (grant) await getSecurityAuditEventModel(conn).create({ eventId: randomUUID(), eventType: 'FIXTURE_PROVIDER_CONSENT_GRANTED',
       targetId: f.claims.sub, requestId: randomUUID(), outcome: 'SUCCESS', at: new Date(now),
       metadata: { userId: f.claims.sub, policyId, consentVersion: policyRevision, consentAt: new Date(now), allowedClasses: ['USER_TRANSCRIPT'] } });
     const budget: RuntimeProviderBudgetConfig = { budget: { provider: 'GROQ', accountId, policyVersion: policyRevision,
-      limits: { rpm: 10, tpm: 250000, rpd: 100, tpd: 1000000, concurrency: 4,
-        syntheticRpm: 10, syntheticTpm: 100000, syntheticRpd: 100, syntheticTpd: 1000000,
+      limits: { rpm, tpm: 250000, rpd: 100, tpd: 1000000, concurrency: 4,
+        syntheticRpm: rpm, syntheticTpm: 100000, syntheticRpd: 100, syntheticTpd: 1000000,
         syntheticConcurrency: 4, maxLeaseMs: 90000, maxPermitMs: 30000 } },
       evidence: { accountId, policyVersion: policyRevision, modelId: GROQ_MODEL_ID, evidenceReference: 'fixture-only',
         freeTierVerified: true, sharedAccountLimitsVerified: true, paidInferenceDisabled: true, syntheticApproved: true,
         verifiedAt: now - 1, validUntil: now + 3600000 } };
-    const ledger = await RuntimeProviderBudgetLedger.createReplicaFixture(conn, budget);
-    let id = '';
+    const ledger = await RuntimeProviderBudgetLedger.createReplicaFixture(conn, budget, () => Math.max(Date.now(), budgetNow));
     const transport = vi.fn(async (_body: string, _signal: AbortSignal) => {
-      const row = await conn.db!.collection('interviews').findOne({ interviewId: id });
+      const attempt = await conn.db!.collection('generationAttempts').findOne({ accountId, state: 'SEND_CLAIMED' });
+      const row = await conn.db!.collection('interviews').findOne({ interviewId: attempt?.interviewId });
       if (!row) throw Error('Missing fixture interview');
       expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId, state: 'SEND_CLAIMED' })).toBe(1);
-      const qs = await conn.db!.collection('questions').find({ interviewId: id }).sort({ version: 1 }).toArray();
+      const qs = await conn.db!.collection('questions').find({ interviewId: row.interviewId }).sort({ version: 1 }).toArray();
       const main = qs.filter(q => q.proposal.schemaVersion === 'QuestionProposal.v1');
       let proposal: unknown;
       if (row.status === 'COMPLETED') {
@@ -435,29 +440,214 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
         maxResponseBytes: 8192, maxOutputTokens: 512 }, endpoint: GROQ_ENDPOINT,
         verifiedInputOverheadTokens: 100, providerPolicyRevision: policyRevision, p2Consent: required },
       policyId, transport);
-    const pre = await ready(f.claims, svc); id = pre.interview.interviewId;
-    let state = (await svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
+    const withdraw = () => runAuthTransaction(other, async tx => {
+      await fenceAuthorizedMutation(other, f.claims, tx, required);
+      await getSecurityAuditEventModel(other).create([{ eventId: randomUUID(), eventType: 'FIXTURE_PROVIDER_CONSENT_WITHDRAWN',
+        targetId: f.claims.sub, requestId: randomUUID(), outcome: 'SUCCESS', at: new Date(),
+        metadata: { userId: f.claims.sub, policyId, consentVersion: policyRevision } }], { session: tx });
+    });
+    return { f, svc, ledger, accountId, transport, withdraw, expireBudget: () => { budgetNow = now + 7200000; } };
+  }
+  async function privateReady(grant = true, rpm = 10) {
+    const setup = await privateSetup(grant, rpm);
+    const pre = await ready(setup.f.claims, setup.svc);
+    return { ...setup, pre, id: pre.interview.interviewId };
+  }
+
+  it('actual HTTP controller + private runtime: five questions, five answers, sixth evaluation, six durable permits', async () => {
+    const { f, svc, accountId, transport, expireBudget } = await privateSetup();
+    const origin = 'http://localhost:5173', env = loadEnv({ NODE_ENV: 'test', MOCK_DATABASE: true, WEB_ORIGIN: origin });
+    const keyring = new SessionKeyring(env);
+    const token = await signAccessToken(keyring, { userId: f.claims.sub, sessionId: f.claims.sid, epoch: f.claims.epoch });
+    const authenticate = async (raw: string | undefined) => {
+      if (!raw?.startsWith('Bearer ')) throw new UnauthorizedError();
+      return verifyAccessToken(keyring, raw.slice(7));
+    };
+    const app = createApp({ env, interviewFixture: { service: svc, authenticate, assertReady: async () => {} },
+      entitlements: { authenticate, assertReady: async () => {}, lookup: claims => service.lookup(claims) } });
+    const post = async (path: string, body: object, key = randomUUID(), status = 200) => {
+      const result = await request(app).post('/api/v1' + path).set('Origin', origin)
+        .set('Authorization', 'Bearer ' + token).set('Idempotency-Key', key).send(body);
+      expect(result.status).toBe(status);
+      return result.body.data;
+    };
+    const get = async (path: string) => {
+      const result = await request(app).get('/api/v1' + path).set('Authorization', 'Bearer ' + token);
+      expect(result.status).toBe(200); expect(result.headers['cache-control']).toBe('no-store'); return result.body.data;
+    };
+    expect(await get('/entitlements/me')).toMatchObject({ available: 1 });
+    const created = await post('/interviews', config, randomUUID(), 201), id = created.interview.interviewId;
+    const path = '/interviews/' + id;
+    const pre = await post(path + '/preflight', { expectedVersion: created.interview.version });
+    const startInput = { expectedVersion: pre.interview.version }, startKey = randomUUID();
+    const started = await post(path + '/start', startInput, startKey);
+    let state = started.interview;
     for (let i = 0; i < 5; i++) {
       expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: i + 1 });
-      const q = state.currentQuestion!;
-      state = (await svc.finalize(ctx(f.claims), id, q.turnId, { questionId: q.questionId,
+      const q = state.currentQuestion;
+      expect(q).toBeTruthy();
+      state = (await post(path + '/turns/' + q.turnId + '/finalize', { questionId: q.questionId,
         answerText: 'Synthetic combined answer ' + i, revision: 1, expectedSequence: state.publicSequence })).interview;
-      state = (await svc.advance(ctx(f.claims), id, q.turnId, { expectedSequence: state.publicSequence })).interview;
+      state = (await post(path + '/turns/' + q.turnId + '/advance', { expectedSequence: state.publicSequence })).interview;
     }
     expect(state.status).toBe('COMPLETED');
     const evalKey = randomUUID(), input = { expectedVersion: state.version };
-    const evaluated = await svc.evaluate(ctx(f.claims, evalKey), id, input);
-    expect(evaluated).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 0 } });
-    expect(await svc.evaluate(ctx(f.claims, evalKey), id, input)).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 0 } });
-    expect(await svc.result(f.claims, id)).toEqual({ status: 'AVAILABLE', overallScore: 0 });
-    expect((await svc.history(f.claims, { limit: 10 })).items[0]).toMatchObject({ interviewId: id, overallScore: 0 });
+    const evaluated = await post(path + '/evaluate', input, evalKey);
+    expect(evaluated.result).toEqual({ status: 'AVAILABLE', overallScore: 0 });
+    expireBudget();
+    // Provider evidence is now expired. Replay and aggregate reads remain available.
+    expect(await post(path + '/evaluate', input, evalKey)).toMatchObject({ operationReceipt: evaluated.operationReceipt, result: evaluated.result });
+    expect(await post(path + '/start', startInput, startKey)).toMatchObject({ operationReceipt: started.operationReceipt, interview: { status: 'COMPLETED' } });
+    expect(await get(path + '/result')).toEqual(evaluated.result);
+    expect((await get('/interviews?limit=1')).items[0]).toMatchObject({ interviewId: id, overallScore: 0 });
     expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({
       attemptsUsedTotal: 6, mainQuestions: 3, followUps: 2, finalizedAnswers: 5 });
     expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(6);
     expect(await conn.db!.collection('providerUsage').countDocuments({ accountId })).toBe(6);
     expect(await conn.db!.collection('questions').countDocuments({ interviewId: id, provider: 'MOCK' })).toBe(5);
-    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 0 });
+    expect(await get('/entitlements/me')).toMatchObject({ consumed: 1, reserved: 0 });
     expect(transport).toHaveBeenCalledTimes(6);
   }, 60000);
 
+  it('missing provider-specific consent does not increment attempts or call transport', async () => {
+    const { f, svc, id, pre, accountId, transport } = await privateReady(false);
+    await expect(svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version }))
+      .rejects.toMatchObject({ statusCode: 403, code: 'AI_PRIVACY_INELIGIBLE' });
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 0, status: 'READY' });
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(0);
+    expect(transport).not.toHaveBeenCalled();
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 0, reserved: 1 });
+  });
+
+  it('last provider capacity rejects and rolls back the interview attempt', async () => {
+    const { f, svc, id, pre, ledger, transport, accountId } = await privateReady(true, 1);
+    await ledger.admit(async () => ({ attemptId: randomUUID(), operationId: randomUUID(), attemptNo: 1,
+      interviewId: randomUUID(), generationEpoch: 1, claimNonce: randomUUID(), stateVersion: 1,
+      requestIdentity: 'a'.repeat(32), dataClasses: ['SYNTHETIC'], inputTokenUpperBound: 100,
+      maxOutputTokens: 100, deadlineAt: Date.now() + 60000 }));
+    await expect(svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).rejects.toBeDefined();
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 0, status: 'READY' });
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(1);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('durable provider withdrawal before one-use send denies transport; no Q1 or quota consumption', async () => {
+    const { f, svc, id, pre, ledger, transport, withdraw, accountId } = await privateReady();
+    const actual = ledger.claimPrivateSend.bind(ledger);
+    const spy = vi.spyOn(ledger, 'claimPrivateSend').mockImplementationOnce(async (permit, freshFence) => {
+      await withdraw(); return actual(permit, freshFence);
+    });
+    try { await expect(svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).rejects.toBeDefined(); }
+    finally { spy.mockRestore(); }
+    expect(transport).not.toHaveBeenCalled();
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId, state: 'CANCELLED_BEFORE_SEND' })).toBe(1);
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 1, status: 'READY' });
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(0);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 0, reserved: 1 });
+  });
+
+  it('provider withdrawal during injected transport prevents Q1 publication and retains actual usage', async () => {
+    const { f, svc, id, pre, transport, withdraw, accountId } = await privateReady();
+    transport.mockImplementationOnce(async () => {
+      await withdraw();
+      return new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
+        message: { content: JSON.stringify(restrictedQuestion(config, 0)) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: 200 } }));
+    });
+    await expect(svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).rejects.toBeDefined();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(await conn.db!.collection('providerUsage').countDocuments({ accountId })).toBe(1);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(0);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 0, reserved: 1 });
+  });
+
+  it('actual lost Q1 publication acknowledgement resolves committed receipt without another provider send', async () => {
+    const { f, svc, id, pre, transport } = await privateReady();
+    const original = InterviewStore.prototype.completeReceipt;
+    const spy = vi.spyOn(InterviewStore.prototype, 'completeReceipt').mockImplementationOnce(async function(this: InterviewStore, receipt, result, tx) {
+      await original.call(this, receipt, result, tx);
+      const commit = tx.commitTransaction.bind(tx);
+      let first = true;
+      vi.spyOn(tx, 'commitTransaction').mockImplementation(async () => {
+        if (first) { first = false; await commit(); }
+        throw Object.assign(new Error('synthetic lost acknowledgement'), { errorLabels: ['UnknownTransactionCommitResult'] });
+      });
+    });
+    const key = randomUUID(), input = { expectedVersion: pre.interview.version };
+    try {
+      const result = await svc.start(ctx(f.claims, key), id, input);
+      expect(result.interview.status).toBe('ACTIVE');
+      expect(await svc.start(ctx(f.claims, key), id, input)).toMatchObject({ operationReceipt: 'operationReceipt' in result ? result.operationReceipt : undefined });
+    } finally { spy.mockRestore(); }
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(1);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 0 });
+  });
+
+  it('simultaneous abort from independent controllers releases one reservation', async () => {
+    const { f, svc, id, pre, transport } = await privateReady();
+    const peer = await PersistentInterviewFixture.createReplicaFixture(other, required, provider);
+    const input = { expectedVersion: pre.interview.version };
+    const outcomes = await Promise.allSettled([svc.abort(ctx(f.claims), id, input), peer.abort(ctx(f.claims), id, input)]);
+    expect(outcomes.some(x => x.status === 'fulfilled')).toBe(true);
+    expect((await svc.get(f.claims, id)).status).toBe('ABORTED_PREFLIGHT');
+    expect(await usageModels(conn).ledger.countDocuments({ userId: f.user._id, kind: 'RELEASE' })).toBe(1);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 0, reserved: 0 });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!onCI || process.env.RUN_AUTH_REPLICA_TESTS === 'true')('restricted local capability uses separate real DB, no fixture auth and no new private processing', async () => {
+    // This database is inside the disposable CI container; never run against a user's local database.
+    const uri = 'mongodb://127.0.0.1:' + conn.port + '/roundset_local?replicaSet=rs0';
+    const local = await mongoose.createConnection(uri + '&directConnection=true', { serverSelectionTimeoutMS: 5000 }).asPromise();
+    const keys = generateKeyPairSync('ed25519');
+    const raw = { NODE_ENV: 'development', ROUNDSET_LOCAL_INTERVIEW_ENABLED: true, AUTH_DEV_GOOGLE_ENABLED: true,
+      AUTH_DEV_MOCK_EMAIL: false, MOCK_DATABASE: false, INGRESS_MODE: 'LOCAL', REGISTRATION_MODE: 'INVITE_ONLY',
+      MONGODB_URI: uri, WEB_ORIGIN: 'http://localhost:5173', FIREBASE_PROJECT_ID: 'roundset-fixture-local',
+      JWT_PRIVATE_KEY_PEM: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      JWT_PUBLIC_KEY_PEM: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      AUTH_CHALLENGE_HMAC_KEY: '1'.repeat(64), REFRESH_HMAC_KEY: '2'.repeat(64),
+      REFRESH_DIGEST_KEY: '3'.repeat(64), CSRF_HMAC_KEY: '4'.repeat(64),
+      POLICY_ID: required.policyId, POLICY_CONSENT_VERSION: required.version };
+    const env = loadEnv(raw);
+    expect(isRestrictedLocalInterviewConfig(env)).toBe(true);
+    for (const patch of [{ NODE_ENV: 'production' }, { AUTH_DEV_MOCK_EMAIL: true }, { MOCK_DATABASE: true },
+      { MONGODB_URI: localUri }, { REGISTRATION_MODE: 'PUBLIC' }, { WEB_ORIGIN: 'https://example.test' }]) {
+      expect(() => loadEnv({ ...raw, ...patch })).toThrow();
+    }
+    vi.stubEnv('NODE_ENV', 'development'); vi.stubEnv('ROUNDSET_LOCAL_INTERVIEW_ENABLED', 'true');
+    vi.stubEnv('ROUNDSET_EVALUATION_RUNTIME_ENABLED', 'true');
+    vi.stubEnv('ROUNDSET_GROQ_PRIVATE_ENABLED', 'false'); vi.stubEnv('ROUNDSET_GROQ_SYNTHETIC_ENABLED', 'false');
+    try {
+      await expect(RestrictedLocalInterviewCapability.create(conn, env)).rejects.toBeDefined();
+      const cap = await RestrictedLocalInterviewCapability.create(local, env);
+      const svc = await PersistentInterviewFixture.createRestrictedLocal(cap, required);
+      const now = new Date();
+      const user = await getUserModel(local).create({ emailNormalized: randomUUID() + '@example.test', emailVerifiedAt: now,
+        displayName: 'Synthetic local capability test', consentVersion: required.version, consentAt: now });
+      const session = await getSessionModel(local).create({ sessionId: randomUUID(), userId: user._id, epochAtIssue: user.sessionEpoch,
+        lastUsedAt: now, idleExpiresAt: new Date(now.getTime() + 120000), absoluteExpiresAt: new Date(now.getTime() + 240000),
+        currentRefreshDigest: randomUUID() });
+      await getSecurityAuditEventModel(local).create({ eventId: randomUUID(), eventType: 'CONSENT_ACCEPTED',
+        targetId: String(user._id), requestId: randomUUID(), outcome: 'SUCCESS', at: now,
+        metadata: { userId: String(user._id), policyId: required.policyId, consentVersion: required.version, consentAt: now } });
+      const keyring = new SessionKeyring(env), token = await signAccessToken(keyring, { userId: String(user._id),
+        sessionId: session.sessionId, epoch: user.sessionEpoch });
+      const authenticate = cap.authenticate.bind(cap, keyring);
+      // A seeded session without a Google identity is not allowed in this composition.
+      await expect(authenticate('Bearer ' + token)).rejects.toMatchObject({ statusCode: 401 });
+      await getAuthIdentityModel(local).create({ userId: user._id, provider: 'FIREBASE_GOOGLE', subject: randomUUID(),
+        linkedAt: now, lastUsedAt: now });
+      const app = createApp({ env, interviewLocal: { capability: cap, service: svc, authenticate, assertReady: cap.assertReady.bind(cap) },
+        entitlements: { authenticate, assertReady: cap.assertReady.bind(cap), lookup: claims => new EntitlementService(local).lookup(claims) } });
+      const get = await request(app).get('/api/v1/interviews').set('Authorization', 'Bearer ' + token);
+      expect(get.status).toBe(200); expect(get.body.data.items).toEqual([]);
+      const denied = await request(app).post('/api/v1/interviews').set('Origin', env.WEB_ORIGIN)
+        .set('Authorization', 'Bearer ' + token).set('Idempotency-Key', randomUUID()).send(config);
+      expect(denied.status).toBe(403); expect(denied.body.error.code).toBe('AI_PRIVACY_INELIGIBLE');
+      expect(await local.db!.collection('interviews').countDocuments()).toBe(0);
+      vi.stubEnv('ROUNDSET_GROQ_PRIVATE_ENABLED', 'true');
+      await expect(cap.assertReady()).rejects.toBeDefined();
+    } finally { vi.unstubAllEnvs(); await local.close(); }
+  }, 30000);
 });
