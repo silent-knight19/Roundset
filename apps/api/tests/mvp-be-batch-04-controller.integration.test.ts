@@ -4,6 +4,10 @@ import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EntitlementService } from '../src/modules/entitlements/service.js';
+import { RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
+import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
+import { restrictedQuestion, restrictedFollowUp } from '../src/modules/ai/rubrics/restricted.js';
+import { fixtureProviderAuthority } from '../src/modules/interview/fixtureProviderAuthority.js';
 import { freePeriod } from '../src/modules/entitlements/period.js';
 import { InterviewStore } from '../src/modules/interview/store.js';
 import type { InterviewRecord } from '../src/modules/interview/storageSchemas.js';
@@ -393,5 +397,68 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect(await conn.db!.collection('questions').countDocuments({ interviewId: id })).toBe(1);
     expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: 2, status: 'ACTIVE' });
   });
+
+  it('combined actual runtime and controller: one permit and attempt per generation, five answers, sixth evaluation', async () => {
+    const f = await fixture(), now = Date.now(), accountId = randomUUID(), policyRevision = 'fixture-combined-v1';
+    const policyId = 'fixture-provider-combined';
+    await getSecurityAuditEventModel(conn).create({ eventId: randomUUID(), eventType: 'CONSENT_ACCEPTED',
+      targetId: f.claims.sub, requestId: randomUUID(), outcome: 'SUCCESS', at: new Date(now),
+      metadata: { userId: f.claims.sub, policyId, consentVersion: policyRevision, consentAt: new Date(now) } });
+    const budget: RuntimeProviderBudgetConfig = { budget: { provider: 'GROQ', accountId, policyVersion: policyRevision,
+      limits: { rpm: 10, tpm: 250000, rpd: 100, tpd: 1000000, concurrency: 4,
+        syntheticRpm: 10, syntheticTpm: 100000, syntheticRpd: 100, syntheticTpd: 1000000,
+        syntheticConcurrency: 4, maxLeaseMs: 90000, maxPermitMs: 30000 } },
+      evidence: { accountId, policyVersion: policyRevision, modelId: GROQ_MODEL_ID, evidenceReference: 'fixture-only',
+        freeTierVerified: true, sharedAccountLimitsVerified: true, paidInferenceDisabled: true, syntheticApproved: true,
+        verifiedAt: now - 1, validUntil: now + 3600000 } };
+    const ledger = await RuntimeProviderBudgetLedger.createReplicaFixture(conn, budget);
+    let id = '';
+    const transport = vi.fn(async (_body: string, _signal: AbortSignal) => {
+      const row = await conn.db!.collection('interviews').findOne({ interviewId: id });
+      if (!row) throw Error('Missing fixture interview');
+      expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId, state: 'SEND_CLAIMED' })).toBe(1);
+      const qs = await conn.db!.collection('questions').find({ interviewId: id }).sort({ version: 1 }).toArray();
+      const main = qs.filter(q => q.proposal.schemaVersion === 'QuestionProposal.v1');
+      let proposal: unknown;
+      if (row.status === 'COMPLETED') {
+        proposal = { schemaVersion: 'GroupedEvaluation.v1', questions: main.map(q => ({
+          questionId: q.questionId, criteria: q.proposal.scoringRubric.map((c: { criterion: string }) =>
+            ({ criterion: c.criterion, scoreTenths: 0, evidence: [] })),
+        })) };
+      } else if (row.generationNeeded.purpose === 'FOLLOW_UP') {
+        proposal = restrictedFollowUp(config, main.length - 1, main.at(-1)!.questionId);
+      } else proposal = restrictedQuestion(config, main.length);
+      return new Response(JSON.stringify({ model: GROQ_MODEL_ID, choices: [{ finish_reason: 'stop',
+        message: { content: JSON.stringify(proposal) } }], usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: 200 } }));
+    });
+    const svc = await PersistentInterviewFixture.createPrivateReplicaFixture(conn, required, ledger,
+      { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 30000, maxRequestBytes: 8192,
+        maxResponseBytes: 8192, maxOutputTokens: 512 }, endpoint: GROQ_ENDPOINT,
+        verifiedInputOverheadTokens: 100, providerPolicyRevision: policyRevision, p2Consent: required },
+      fixtureProviderAuthority(conn, policyRevision, policyId), transport);
+    const pre = await ready(f.claims, svc); id = pre.interview.interviewId;
+    let state = (await svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
+    for (let i = 0; i < 5; i++) {
+      expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({ attemptsUsedTotal: i + 1 });
+      const q = state.currentQuestion!;
+      state = (await svc.finalize(ctx(f.claims), id, q.turnId, { questionId: q.questionId,
+        answerText: 'Synthetic combined answer ' + i, revision: 1, expectedSequence: state.publicSequence })).interview;
+      state = (await svc.advance(ctx(f.claims), id, q.turnId, { expectedSequence: state.publicSequence })).interview;
+    }
+    expect(state.status).toBe('COMPLETED');
+    const evalKey = randomUUID(), input = { expectedVersion: state.version };
+    const evaluated = await svc.evaluate(ctx(f.claims, evalKey), id, input);
+    expect(evaluated).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 0 } });
+    expect(await svc.evaluate(ctx(f.claims, evalKey), id, input)).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 0 } });
+    expect(await svc.result(f.claims, id)).toEqual({ status: 'AVAILABLE', overallScore: 0 });
+    expect((await svc.history(f.claims, { limit: 10 })).items[0]).toMatchObject({ interviewId: id, overallScore: 0 });
+    expect(await conn.db!.collection('interviews').findOne({ interviewId: id })).toMatchObject({
+      attemptsUsedTotal: 6, mainQuestions: 3, followUps: 2, finalizedAnswers: 5 });
+    expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId })).toBe(6);
+    expect(await conn.db!.collection('providerUsage').countDocuments({ accountId })).toBe(6);
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: id, provider: 'MOCK' })).toBe(5);
+    expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 0 });
+    expect(transport).toHaveBeenCalledTimes(6);
+  }, 60000);
 
 });

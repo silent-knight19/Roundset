@@ -149,6 +149,18 @@ export class InterviewStore {
       deadlineAt: claim.deadlineAt.getTime(), purpose: intent.purpose, attemptsUsed: row.attemptsUsedTotal };
   };
 
+  async assertCurrentClaim(expected: InterviewClaimSnapshot, tx: ClientSession): Promise<InterviewRecord> {
+    const actual = await this.loadClaim(expected.userId, expected.interviewId, expected.operationId, tx);
+    const keys: (keyof InterviewClaimSnapshot)[] = ['userId', 'interviewId', 'operationId', 'status',
+      'generationEpoch', 'claimNonce', 'stateVersion', 'leaseUntil', 'deadlineAt', 'purpose', 'attemptsUsed'];
+    if (keys.some(key => actual[key] !== expected[key])) conflict();
+    return this.get(expected.userId, expected.interviewId, tx);
+  }
+  async fenceCurrentClaim(expected: InterviewClaimSnapshot, tx: ClientSession): Promise<InterviewClaimSnapshot> {
+    const row = await this.assertCurrentClaim(expected, tx);
+    await this.replace(row, { ...row, stateVersion: row.stateVersion + 1 }, tx);
+    return { ...expected, stateVersion: expected.stateVersion + 1 };
+  }
   readonly fenceInterviewClaim: PrivateAdmissionTransactionPorts['fenceInterviewClaim'] = async (expected, tx) => {
     const actual = await this.loadClaim(expected.userId, expected.interviewId, expected.operationId, tx);
     const keys: (keyof InterviewClaimSnapshot)[] = ['userId', 'interviewId', 'operationId', 'status',
