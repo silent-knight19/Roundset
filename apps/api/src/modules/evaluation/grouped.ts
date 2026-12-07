@@ -137,7 +137,13 @@ export function prepareGroupedEvaluation(input: {
       metadata.outputSchemaVersion !== 'GroupedEvaluation.v1' || input.templateDescriptor.kind !== 'TRUSTED_TEMPLATE' ||
       input.rubricDescriptors.length !== snapshot.questions.length) throw invalid();
   const templateScope = input.templateDescriptor.scope;
-  if (templateScope.type !== 'SERVER_TEMPLATE' || !['v1', 'v2'].includes(templateScope.templateVersion)) throw invalid();
+  if (templateScope.type !== 'SERVER_TEMPLATE') throw invalid();
+  // Preserve the merged controller's exact fixture identity, not a normalized
+  // alias. The resolver must still attest that identity and immutable V1 text.
+  // Non-fixture provider execution independently requires literal 'v2'.
+  const legacyFixture = templateScope.templateId === 'grouped-evaluation' &&
+    templateScope.templateVersion === 'restricted-evaluation-runtime-v1';
+  if (!['v1', 'v2'].includes(templateScope.templateVersion) && !legacyFixture) throw invalid();
   const template = templateScope.templateVersion === 'v2' ? GROUPED_EVALUATION_TEMPLATE_V2 : GROUPED_EVALUATION_TEMPLATE_V1;
   const descriptors = [input.templateDescriptor];
   const systemParts = [{ sourceRef: input.templateDescriptor.ref, text: template }];
