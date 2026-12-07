@@ -177,12 +177,15 @@ class ProviderBudgetRepository {
     return attempt;
   }
   /** Claims once, after committed admission. Unknown claim commit never authorizes send. */
-  claimSend(binding: PermitBinding, syntheticOnly = false): Promise<BudgetPermit & { reservedTokens: number; maxOutputTokens: number; inputTokenUpperBound: number }> {
+  claimSend(binding: PermitBinding, syntheticOnly = false,
+    privateFence?: (session: ClientSession) => Promise<void>): Promise<BudgetPermit & { reservedTokens: number; maxOutputTokens: number; inputTokenUpperBound: number }> {
     return this.transaction(async session => {
+      if (privateFence) await privateFence(session);
       const account = await this.loadAccount(session);
       const now = this.time();
       const attempt = await this.loadAttempt(binding, session);
       if (account.capacityFrozen || (syntheticOnly && attempt.dataClasses[0] !== 'SYNTHETIC') ||
+          (privateFence && attempt.dataClasses[0] !== 'USER_TRANSCRIPT') ||
           attempt.state !== 'ADMITTED' || now >= attempt.permitNotAfter || now >= attempt.leaseUntil) throw denied();
       const entries = this.entries(account, now);
       if (!entries.some(e => e.attemptId === attempt.attemptId && e.active)) throw denied();
@@ -289,7 +292,7 @@ export function validateRuntimeBudgetConfig(raw: unknown, now: number): RuntimeP
  * until the accepted P2/interview/consent composition exists. The only send
  * claim currently exposed is synthetic. A precommit reservation is NOT a
  * dispatch authorization; claim must run in a new confirmed transaction. */
-const confirmedAdmissions = new WeakMap<BudgetPermit, { fixture: boolean; policyVersion: string }>();
+const confirmedAdmissions = new WeakMap<BudgetPermit, { fixture: boolean; policyVersion: string; connection: Connection }>();
 
 export class RuntimeProviderBudgetLedger {
   #repository: ProviderBudgetRepository;
@@ -338,10 +341,26 @@ export class RuntimeProviderBudgetLedger {
       return this.reserveInTransaction(input, session);
     });
     Object.freeze(committed);
-    confirmedAdmissions.set(committed, { fixture: this.#fixture, policyVersion: this.policyVersion });
+    confirmedAdmissions.set(committed, { fixture: this.#fixture, policyVersion: this.policyVersion, connection: this.#connection });
     return committed;
   }
   assertSyntheticDispatchEnabled(): void { this.#check(); }
+  assertCompositionConnection(connection: Connection): void {
+    this.#check();
+    if (connection !== this.#connection) throw invalid();
+  }
+  /** Only the isolated fixture or separately authorized runtime may claim a
+   * transcript permit. The fresh authoritative fence runs in the SAME confirmed
+   * transaction as the one-use send claim, never around HTTP. */
+  async claimPrivateSend(binding: BudgetPermit, freshFence: (session: ClientSession) => Promise<void>) {
+    this.#check();
+    if (!this.#fixture && process.env.ROUNDSET_GROQ_PRIVATE_ENABLED !== 'true') throw invalid();
+    const confirmed = confirmedAdmissions.get(binding);
+    if (!confirmed || confirmed.connection !== this.#connection || confirmed.fixture !== this.#fixture ||
+        confirmed.policyVersion !== this.policyVersion || binding.accountId !== this.accountId ||
+        typeof freshFence !== 'function') throw denied();
+    return this.#repository.claimSend(binding, false, freshFence);
+  }
   async claimSyntheticSend(binding: BudgetPermit) {
     this.#check();
     const confirmed = confirmedAdmissions.get(binding);
