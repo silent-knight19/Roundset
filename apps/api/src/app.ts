@@ -1,6 +1,6 @@
 import express, { Express, Router } from 'express';
 import type { Logger } from 'pino';
-import { loadEnv, isIsolatedMockAuthConfig, type AppConfig } from './config/env.js';
+import { loadEnv, isIsolatedMockAuthConfig, isRestrictedLocalInterviewConfig, type AppConfig } from './config/env.js';
 import { requestIdMiddleware } from './core/request-id.js';
 import {
   createHelmetMiddleware,
@@ -24,6 +24,7 @@ import { createPhoneRouter, type PhoneRouteServices } from './routes/phone.js';
 import { createEntitlementRouter, type EntitlementRouteServices } from './routes/entitlements.js';
 import { createInterviewRouter } from './routes/interviews.js';
 import type { PersistentInterviewFixture } from './modules/interview/controller.js';
+import { RestrictedLocalInterviewCapability } from './modules/interview/localCapability.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -37,6 +38,8 @@ export interface CreateAppOptions {
   phone?: PhoneRouteServices;
   entitlements?: EntitlementRouteServices;
   interviewFixture?: { service: PersistentInterviewFixture; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
+  interviewLocal?: { capability: RestrictedLocalInterviewCapability; service: PersistentInterviewFixture;
+    authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
 }
 
 /**
@@ -45,6 +48,13 @@ export interface CreateAppOptions {
  */
 export function createApp(options: CreateAppOptions = {}): Express {
   const config = options.env ?? loadEnv();
+  const local = options.interviewLocal;
+  if (local) {
+    if (!(local.capability instanceof RestrictedLocalInterviewCapability) || !isRestrictedLocalInterviewConfig(config)) {
+      throw new Error('Invalid restricted local interview composition');
+    }
+    local.capability.assert(config);
+  }
   const logger = options.logger ?? createLogger();
   const readinessProvider = options.readinessProvider ?? new MockReadinessProvider(false);
 
@@ -103,7 +113,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use('/api/v1', createProfileRouter({
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
     policy: { id: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION },
-    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
+    restrictedGoogleAuthenticate: local?.authenticate,
+    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) || !!local ? options.stepUp : undefined,
   }));
 
   app.use('/api/v1/auth', createPhoneRouter({
@@ -113,7 +124,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.use('/api/v1', createEntitlementRouter({
     allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
-    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.entitlements : undefined,
+    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) || !!local ? options.entitlements : undefined,
   }));
 
   // Interview fixture is never mounted outside test composition.
@@ -122,6 +133,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
       allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
       assertReady: options.interviewFixture.assertReady, authenticate: options.interviewFixture.authenticate,
       interviews: options.interviewFixture.service, evaluation: options.interviewFixture.service,
+    }));
+  }
+  if (local) {
+    app.use('/api/v1', createInterviewRouter({
+      allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+      assertReady: local.assertReady, authenticate: local.authenticate,
+      interviews: local.service, evaluation: local.service,
     }));
   }
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes
