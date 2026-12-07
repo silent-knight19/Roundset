@@ -1,0 +1,159 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { CandidateInterviewSnapshot } from '@roundset/contracts';
+import { VoiceInterviewConsumer } from '../components/interview/VoiceInterviewConsumer';
+import { candidateVoiceRuntime } from '../lib/interview/candidateVoiceRuntime';
+import { createInterviewClient } from '../lib/interview/interviewClient';
+import * as recognition from '../lib/voice/recognition';
+import * as vad from '../lib/voice/vad';
+import * as tts from '../lib/voice/tts';
+
+const now = '2026-12-07T00:00:00.000Z';
+const active: CandidateInterviewSnapshot = {
+  interviewId: 'synthetic', status: 'ACTIVE', version: 1, publicSequence: 1,
+  serverNow: now, startedAt: now, effectiveDeadlineAt: '2026-12-07T00:15:00.000Z',
+  currentQuestion: { questionId: 'q1', turnId: 't1', type: 'CONCEPTUAL', text: 'Explain synthetic question one.' },
+};
+const closed: CandidateInterviewSnapshot = { ...active, version: 2, publicSequence: 2, currentQuestion: null };
+const next: CandidateInterviewSnapshot = { ...active, version: 3, publicSequence: 3, currentQuestion: { questionId: 'q2', turnId: 't2', type: 'CONCEPTUAL', text: 'Explain synthetic question two.' } };
+const terminal: CandidateInterviewSnapshot = { ...closed, status: 'COMPLETED', version: 4, publicSequence: 4 };
+function response(data: unknown, status = 200) { return { status, json: async () => ({ data, meta: { requestId: 'fixture' } }) } as Response; }
+function receipt(interview: CandidateInterviewSnapshot, committedOutcome: string) {
+  return { interview, operationReceipt: { operationId: 'fixture-op', committedOutcome, committedAt: now } };
+}
+function fixture() {
+  let generation = 0;
+  let sequence = 0;
+  const fetcher = vi.fn<typeof fetch>();
+  const client = createInterviewClient({
+    getAccessToken: () => 'fixture', captureFence: () => ({ generation, boundary: 'fixture' }),
+    isFenceCurrent: fence => fence.generation === generation, refresh: vi.fn().mockResolvedValue(undefined),
+  }, { fetcher, uuid: () => '00000000-0000-4000-8000-' + String(++sequence).padStart(12, '0') });
+  return { client, fetcher, invalidate: () => { generation++; } };
+}
+
+let recognitionCallbacks: recognition.VoiceRecognitionCallbacks | undefined;
+let vadCallbacks: vad.VADCallbacks | undefined;
+let audioCallbacks: Parameters<typeof tts.playAudioBlob>[1];
+const releaseRecognition = vi.fn();
+const releaseVad = vi.fn().mockResolvedValue(undefined);
+const cancelAudio = vi.fn();
+const startRecognition = vi.fn();
+beforeEach(() => {
+  vi.clearAllMocks();
+  recognitionCallbacks = undefined; vadCallbacks = undefined; audioCallbacks = undefined;
+  vi.spyOn(recognition, 'isSpeechRecognitionSupported').mockReturnValue(true);
+  vi.spyOn(recognition, 'VoiceRecognitionAdapter').mockImplementation(function (this: unknown, callbacks) {
+    recognitionCallbacks = callbacks;
+    return { initialize: () => true, start: startRecognition, stop: vi.fn(), cleanup: releaseRecognition } as unknown as recognition.VoiceRecognitionAdapter;
+  });
+  vi.spyOn(vad, 'VADAdapter').mockImplementation(function (this: unknown, callbacks) {
+    vadCallbacks = callbacks;
+    return { initialize: vi.fn().mockResolvedValue(true), start: vi.fn().mockResolvedValue(true),
+      cleanup: releaseVad, destroy: releaseVad, getStatus: () => ({ generation: 1 }) } as unknown as vad.VADAdapter;
+  });
+  vi.spyOn(tts, 'initializeKokoro').mockResolvedValue({ tts: {} as Awaited<ReturnType<typeof tts.initializeKokoro>>['tts'], device: 'wasm' });
+  vi.spyOn(tts, 'synthesizeKokoro').mockResolvedValue({ blob: new Blob(['fixture']), device: 'wasm', modelLoadMs: 1 });
+  vi.spyOn(tts, 'playAudioBlob').mockImplementation((_blob, callbacks) => {
+    audioCallbacks = callbacks;
+    return { player: {} as HTMLAudioElement, url: 'blob:fixture' };
+  });
+  vi.spyOn(tts, 'cancelAudio').mockImplementation(cancelAudio);
+});
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+describe('candidate voice consumer with real controller and injected media/transport', () => {
+  it('uses server questions, barge-in, explicit transcript correction and distinct finalize/advance through completion', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active)).mockResolvedValueOnce(response(active))
+      .mockResolvedValueOnce(response(receipt(closed, 'ANSWER_FINALIZED')))
+      .mockResolvedValueOnce(response(receipt(next, 'NEXT_QUESTION_COMMITTED')))
+      .mockResolvedValueOnce(response(next)).mockResolvedValueOnce(response(receipt(terminal, 'ANSWER_FINALIZED')));
+    const onSnapshot = vi.fn();
+    const onRecovery = vi.fn();
+    render(<VoiceInterviewConsumer client={client} initial={active} runtime={candidateVoiceRuntime} activationAllowed processingAllowed={() => true} onSnapshot={onSnapshot} onRecovery={onRecovery} />);
+    expect(fetcher).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    await waitFor(() => expect(tts.playAudioBlob).toHaveBeenCalledTimes(1));
+    act(() => audioCallbacks?.onPlaying?.());
+    expect(screen.getByText('Ellis is speaking')).toBeTruthy();
+    act(() => vadCallbacks?.onSpeechStart?.());
+    expect(cancelAudio).toHaveBeenCalled();
+    const staleRecognition = recognitionCallbacks;
+    act(() => recognitionCallbacks?.onTranscript?.({ final: 'Synthetic original', interim: '', display: 'Synthetic original' }));
+    const editor = screen.getByLabelText('Answer transcript');
+    fireEvent.change(editor, { target: { value: 'Synthetic corrected answer' } });
+    act(() => staleRecognition?.onTranscript?.({ final: 'Stale', interim: '', display: 'Stale' }));
+    expect((editor as HTMLTextAreaElement).value).toBe('Synthetic corrected answer');
+    const send = screen.getByRole('button', { name: 'Done answering' });
+    fireEvent.click(send); fireEvent.click(send);
+    await screen.findByText(next.currentQuestion!.text);
+    await waitFor(() => expect(tts.playAudioBlob).toHaveBeenCalledTimes(2));
+    act(() => audioCallbacks?.onEnded?.());
+    fireEvent.click(screen.getByRole('button', { name: 'Use typed answers' }));
+    fireEvent.change(screen.getByLabelText('Answer transcript'), { target: { value: 'Typed synthetic answer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    await screen.findByText(/Server-confirmed outcome: Completed/);
+    expect(fetcher.mock.calls.map(call => call[0])).toEqual([
+      '/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic',
+      '/api/v1/interviews/synthetic/turns/t1/finalize', '/api/v1/interviews/synthetic/turns/t1/advance',
+      '/api/v1/interviews/synthetic', '/api/v1/interviews/synthetic/turns/t2/finalize',
+    ]);
+    expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toMatchObject({ answerText: 'Synthetic corrected answer' });
+    expect(tts.synthesizeKokoro).toHaveBeenCalledTimes(2);
+    expect(onSnapshot).toHaveBeenLastCalledWith(terminal);
+    expect(releaseRecognition).toHaveBeenCalled(); expect(releaseVad).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Open server result' }));
+    expect(onRecovery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not warm a model or open media when activation or processing is denied', () => {
+    const { client, fetcher } = fixture();
+    render(<VoiceInterviewConsumer client={client} initial={active} runtime={candidateVoiceRuntime} activationAllowed={false} processingAllowed={() => true} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Enable voice' }).hasAttribute('disabled')).toBe(true);
+    expect(tts.initializeKokoro).not.toHaveBeenCalled();
+    expect(vad.VADAdapter).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('discards a model warmup that resolves after unmount', async () => {
+    const { client, fetcher } = fixture();
+    let resolve!: () => void;
+    const runtime = { warmup: () => new Promise<void>(r => { resolve = r; }), create: vi.fn(candidateVoiceRuntime.create) };
+    const { unmount } = render(<VoiceInterviewConsumer client={client} initial={active} runtime={runtime} activationAllowed processingAllowed={() => true} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    unmount();
+    await act(async () => resolve());
+    expect(runtime.create).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('suppresses stale playback and releases resources when owner scope changes', async () => {
+    const { client, fetcher, invalidate } = fixture();
+    fetcher.mockResolvedValueOnce(response(active));
+    let resolve!: (value: tts.TTSOutput) => void;
+    vi.spyOn(tts, 'synthesizeKokoro').mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    render(<VoiceInterviewConsumer client={client} initial={active} runtime={candidateVoiceRuntime} activationAllowed processingAllowed={() => true} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    await waitFor(() => expect(tts.synthesizeKokoro).toHaveBeenCalledTimes(1));
+    invalidate();
+    await act(async () => resolve({ blob: new Blob(['stale']), device: 'wasm', modelLoadMs: 1 }));
+    await waitFor(() => expect(releaseVad).toHaveBeenCalled());
+    expect(tts.playAudioBlob).not.toHaveBeenCalled();
+    expect(screen.getByText(/Session changed. Voice access is unavailable/)).toBeTruthy();
+  });
+
+  it('preserves the same interview in typed fallback when recognition permission is denied', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active));
+    render(<VoiceInterviewConsumer client={client} initial={active} runtime={candidateVoiceRuntime} activationAllowed processingAllowed={() => true} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    await waitFor(() => expect(tts.playAudioBlob).toHaveBeenCalled());
+    act(() => audioCallbacks?.onEnded?.());
+    act(() => recognitionCallbacks?.onError?.('not-allowed', true));
+    expect(screen.getByText(/Microphone or dictation is unavailable/)).toBeTruthy();
+    expect(screen.getByText(active.currentQuestion!.text)).toBeTruthy();
+    expect(screen.getByLabelText('Answer transcript').hasAttribute('disabled')).toBe(false);
+    expect(releaseRecognition).toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+});
