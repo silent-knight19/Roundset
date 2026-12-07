@@ -11,13 +11,13 @@ import type { InterviewRecord } from '../src/modules/interview/storageSchemas.js
 import { RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
 import { PrivateGroqQuestionRuntime, type PrivateQuestionPorts } from '../src/modules/ai/providers/privateGroqRuntime.js';
 import { DeterministicFakeSourceResolver } from '../src/modules/ai/provenance.js';
-import type { SourceDescriptor } from '../src/modules/ai/contracts.js';
+import { SanitizedAiError, type SourceDescriptor } from '../src/modules/ai/contracts.js';
 import { allocateRestrictedPlan, restrictedQuestion, restrictedMainTemplate } from '../src/modules/ai/rubrics/restricted.js';
 import { serializeCanonicalCandidateConfig, serializeCanonicalPromptContext } from '../src/modules/ai/prompts/builders.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
 import { DurableEvaluationStore } from '../src/modules/evaluation/store.js';
 import { GROUPED_EVALUATION_TEMPLATE_V1, groupedRubricContext, type GroupedEvaluationInput } from '../src/modules/evaluation/grouped.js';
-import type { PrivateEvaluationPorts, CompletedEvaluationState } from '../src/modules/evaluation/service.js';
+import { buildEvaluationRecoveryBoundary, type PrivateEvaluationPorts, type CompletedEvaluationState } from '../src/modules/evaluation/service.js';
 import type { CompletedEvaluationClaimSnapshot } from '../src/modules/ai/privateAdmission.js';
 import { UnauthorizedError } from '../src/core/errors.js';
 
@@ -365,12 +365,13 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
         await store.replace(current, { ...current, stateVersion: current.stateVersion + 1 }, tx);
         return { ...expected, stateVersion: expected.stateVersion + 1 };
       },
-      async closeEvaluation(expected, operationId, scope, reason, tx) {
+      async closeEvaluation(expected, operationId, scope, _reason, tx) {
         const current = await store.get(expected.userId, expected.interviewId, tx);
+        if (!expected.claim && scope.generationEpoch !== expected.generationEpoch + 1) throw Error('invalid closure epoch');
         if (current.stateVersion !== expected.stateVersion ||
             (current.generationNeeded && current.generationNeeded.operationId !== operationId)) throw Error('stale eval closure');
         await store.replace(current, { ...current, stateVersion: current.stateVersion + 1,
-          generationEpoch: reason === 'NO_ATTEMPT' ? scope.generationEpoch : current.generationEpoch,
+          generationEpoch: !expected.claim ? scope.generationEpoch : current.generationEpoch,
           generationNeeded: null, claim: null }, tx);
       },
     };
@@ -433,7 +434,8 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     const scope = { userId: f.claims.sub, interviewId: f.row.interviewId, completedAt: at,
       stateVersion: e.initial.stateVersion, generationEpoch: e.initial.generationEpoch + 1, claimNonce: randomUUID() };
     await runAuthTransaction(conn, tx => historical.claimInTransaction(scope, e.ctx.key, e.input.expectedVersion, tx));
-    const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    const offline = buildEvaluationRecoveryBoundary(conn, e.evaluationStore, e.ports, required);
+    const result = await offline.evaluate(e.ctx, f.row.interviewId, e.input);
     expect(result).toMatchObject({ result: { status: 'UNAVAILABLE', overallScore: null } });
     expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'UNAVAILABLE', overallScore: null });
     expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
@@ -461,4 +463,79 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
 
+  it('committed replay is independent of provider activation, including withdrawn provider consent', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => e.response());
+    const original = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    expect(original).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+    f.withdraw();
+    const outage = vi.spyOn(f.ledger, 'assertCompositionConnection').mockImplementation(() => { throw Error('approval expired'); });
+    try {
+      const offline = buildEvaluationRecoveryBoundary(conn, e.evaluationStore, e.ports, required);
+      const replay = await offline.evaluate(e.ctx, f.row.interviewId, e.input);
+      expect(replay).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+      expect(await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input)).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+      await expect(offline.evaluate(e.ctx, f.row.interviewId, { expectedVersion: e.input.expectedVersion + 1 })).rejects.toThrow();
+      expect(await offline.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+      expect(outage).not.toHaveBeenCalled();
+      await getUserModel(other).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
+      await expect(offline.evaluate(e.ctx, f.row.interviewId, e.input)).rejects.toThrow();
+      await expect(offline.result(f.claims, f.row.interviewId)).rejects.toThrow();
+    } finally { outage.mockRestore(); }
+    expect(f.transport).toHaveBeenCalledTimes(2);
+  }, 30000);
+
+  it('recovery-only boundary does not create an evaluation during provider outage', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    const offline = buildEvaluationRecoveryBoundary(conn, e.evaluationStore, e.ports, required);
+    await expect(offline.evaluate(e.ctx, f.row.interviewId, e.input)).rejects.toThrow();
+    expect(await offline.result(f.claims, f.row.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 1, claim: null });
+    expect(await conn.db!.collection('evaluations').countDocuments({ interviewId: f.row.interviewId })).toBe(0);
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it('reconciles a lost evaluation publication acknowledgement without a second dispatch', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => e.response());
+    const close = e.ports.closeEvaluation.bind(e.ports);
+    const hook = vi.spyOn(e.ports, 'closeEvaluation').mockImplementationOnce(async (...args) => {
+      await close(...args);
+      const tx = args[4], commit = tx.commitTransaction.bind(tx);
+      let committed = false;
+      vi.spyOn(tx, 'commitTransaction').mockImplementation(async () => {
+        if (!committed) { await commit(); committed = true; }
+        throw Object.assign(new Error('injected lost commit acknowledgement'), { errorLabels: ['UnknownTransactionCommitResult'] });
+      });
+    });
+    try {
+      const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+      expect(result).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
+      expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+      expect(await f.read()).toMatchObject({ attemptsUsedTotal: 2, claim: null });
+      expect(f.transport).toHaveBeenCalledTimes(2);
+    } finally { hook.mockRestore(); }
+  }, 30000);
+
+  it('does not publish a score after provider consent withdrawal during evaluation', async () => {
+    const f = await setup(); const e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => { f.withdraw(); return e.response(); });
+    const result = await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    expect(result).toMatchObject({ generationStatus: 'PENDING' });
+    expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
+    expect(await f.read()).toMatchObject({ attemptsUsedTotal: 2 });
+    expect(f.transport).toHaveBeenCalledTimes(2);
+  }, 30000);
+
+  it('preserves a typed provider consent denial without minting an admission', async () => {
+    const f = await setup();
+    const authority = vi.spyOn(f.ports, 'fenceProviderAuthority').mockRejectedValueOnce(
+      new SanitizedAiError('AI_PRIVACY_INELIGIBLE', 'Fixture grant unavailable'));
+    try {
+      await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toMatchObject({ code: 'AI_PRIVACY_INELIGIBLE' });
+      expect(await f.read()).toMatchObject({ attemptsUsedTotal: 0, stateVersion: 1 });
+      expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId: f.c.budget.accountId })).toBe(0);
+      expect(f.transport).not.toHaveBeenCalled();
+    } finally { authority.mockRestore(); }
+  }, 30000);
 });

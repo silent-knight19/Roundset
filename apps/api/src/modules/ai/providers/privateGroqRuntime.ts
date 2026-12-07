@@ -4,9 +4,9 @@ import { z } from 'zod';
 import { INTERVIEW_MVP_POLICY as P } from '@roundset/contracts';
 import type { EvaluationBoundary } from '../../interview/boundary.js';
 import type { DurableEvaluationStore } from '../../evaluation/store.js';
-import { buildEvaluationBoundary, type PrivateEvaluationPorts } from '../../evaluation/service.js';
+import { buildEvaluationBoundary, buildEvaluationRecoveryBoundary, type PrivateEvaluationPorts } from '../../evaluation/service.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../../auth/authorizationFence.js';
-import { runAuthTransaction } from '../../auth/transaction.js';
+import { runAiTransaction } from '../transaction.js';
 import type { AccessTokenPayload } from '../../auth/session/types.js';
 import { RuntimeProviderBudgetLedger, type BudgetPermit, type PrivateSendFenceReceipt } from '../budget/ledger.js';
 import { SanitizedAiError, type GenerationIntent } from '../contracts.js';
@@ -180,7 +180,7 @@ export class PrivateGroqQuestionRuntime {
         const resolved = this.#proof(authority, claim, prepared.intent, sources.resolver);
         if (resolved.binding.requestIdentity !== prepared.requestIdentity) throw denied();
         const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: resolved.flattenedMessages,
-          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, stream: false });
+          max_completion_tokens: prepared.intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
         if (Buffer.byteLength(body) > this.#config.protocol.maxRequestBytes || cancellation?.aborted) throw denied();
         const updated = await this.#ports.fenceInterviewClaim(claim, tx);
         if (!sameClaim(claim, updated, 1, 1)) throw denied();
@@ -210,7 +210,7 @@ export class PrivateGroqQuestionRuntime {
       }, cancellation);
       const sent = sendClaim as InterviewClaimSnapshot | undefined;
       if (!sent) throw denied();
-      await runAuthTransaction(this.#connection, async tx => {
+      await runAiTransaction(this.#connection, async tx => {
         if (cancellation?.aborted || Date.now() >= cutoff) throw denied();
         const authority = await this.#authority(claims, tx);
         const current = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);
@@ -299,9 +299,8 @@ export class PrivateGroqQuestionRuntime {
   /** Actual HTTP-facing business service; mounting and authoritative completed
    * claim ports remain Chat 2's responsibility. */
   evaluationBoundary(store: DurableEvaluationStore, ports: PrivateEvaluationPorts): EvaluationBoundary {
-    this.#check();
     store.assertCompositionConnection(this.#connection);
-    return buildEvaluationBoundary(store, ports, {
+    const active = buildEvaluationBoundary(store, ports, {
       connection: this.#connection, ledger: this.#ledger, protocol: this.#config.protocol,
       inputOverheadTokens: this.#config.verifiedInputOverheadTokens,
       policyRevision: this.#config.providerPolicyRevision,
@@ -310,5 +309,6 @@ export class PrivateGroqQuestionRuntime {
       dispatch: (permit, prepared, body, cutoff, freshFence) =>
         this.#dispatchAdmitted(permit, prepared, body, cutoff, freshFence),
     });
+    return buildEvaluationRecoveryBoundary(this.#connection, store, ports, this.#config.p2Consent, active);
   }
 }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ClientSession, Connection } from 'mongoose';
 import { z } from 'zod';
 import { SanitizedAiError } from '../contracts.js';
-import { runAuthTransaction } from '../../auth/transaction.js';
+import { runAiTransaction } from '../transaction.js';
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 const positive = z.number().int().min(1).max(1_000_000_000);
@@ -142,8 +142,11 @@ class ProviderBudgetRepository {
   }
   private async transaction<T>(work: (session: ClientSession) => Promise<T>): Promise<T> {
     this.assertContext();
-    try { return await runAuthTransaction(this.connection, work); }
-    catch { throw denied(); } // Includes unknown commit; no returned permit on ambiguity.
+    try { return await runAiTransaction(this.connection, work); }
+    catch (error) {
+      if (error instanceof SanitizedAiError && error.code === 'AI_PRIVACY_INELIGIBLE') throw error;
+      throw denied(); // Includes unknown commit; no returned permit on ambiguity.
+    }
   }
 
   private assertContext() {
@@ -392,7 +395,7 @@ export class RuntimeProviderBudgetLedger {
     { kind: 'ADMIT'; input: BudgetAdmission } | { kind: 'NO_DISPATCH'; value: T }>,
   ): Promise<{ kind: 'ADMITTED'; permit: BudgetPermit } | { kind: 'NO_DISPATCH'; value: T }> {
     this.#check();
-    const committed = await runAuthTransaction(this.#connection, async session => {
+    const committed = await runAiTransaction(this.#connection, async session => {
       const decision = await prepare(session);
       if (decision.kind === 'NO_DISPATCH') return decision;
       return { kind: 'ADMITTED' as const, permit: await this.reserveInTransaction(decision.input, session) };

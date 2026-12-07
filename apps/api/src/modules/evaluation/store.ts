@@ -89,6 +89,22 @@ export class DurableEvaluationStore {
     if (row.committedAt === undefined || row.committedAt > now) throw conflict();
     return { kind: 'REPLAY', operationId: row.operationId, committedAt: row.committedAt, result: terminal(row.result) };
   }
+  /** Read existing operation only; no claim, budget or provider approval.
+   * Caller has already authorized the completed interview in this session. */
+  async lookupInTransaction(userId: string, interviewId: string, completedAt: number,
+    idempotencyKey: string, expectedVersion: number, session: ClientSession): Promise<EvaluationClaimResult | null> {
+    const now = this.#check(session);
+    if (!id.safeParse(userId).success || !id.safeParse(interviewId).success ||
+        !time.safeParse(completedAt).success || completedAt > now ||
+        !z.string().uuid().safeParse(idempotencyKey).success ||
+        !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) throw denied();
+    const existing = await this.rows.findOne({ _id: this.key(interviewId) }, { session });
+    if (!existing) return null;
+    if (existing.userId !== userId || existing.completedAt !== completedAt ||
+        (existing.idempotencyKey === idempotencyKey && existing.expectedVersion !== expectedVersion)) throw conflict();
+    return this.replay(existing, now);
+  }
+
   /** Scope must be derived by Chat 2 from the completed interview, never DTOs.
    * Existing operation is replayed even with a different key; same-key changed
    * payload conflicts. One evaluation per completed interview. */
