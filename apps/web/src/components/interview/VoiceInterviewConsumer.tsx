@@ -28,7 +28,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   processingAllowed: () => boolean;
   activationAllowed: boolean;
   onSnapshot: (snapshot: CandidateInterviewSnapshot) => void;
-  onRecovery: () => void;
+  onRecovery: (unknownOutcome?: boolean, submittedQuestionId?: string) => void;
 }) {
   const authoritative = useRef(initial);
   const observedAt = useRef(performance.now());
@@ -37,6 +37,8 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
   const lifecycle = useRef(0);
   const started = useRef(false);
   const submitted = useRef(false);
+  const unknownOutcome = useRef(false);
+  const submittedQuestion = useRef<string | undefined>(undefined);
   const warmingRef = useRef(false);
   const [state, setState] = useState<VoiceControllerState | null>(null);
   const [snapshot, setSnapshot] = useState(initial);
@@ -106,7 +108,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
         turnSource: source, canContinue: valid,
         onStateChange(value) {
           if (!valid()) return;
-          if (value.stage === 'listening') submitted.current = false;
+          if (value.stage === 'listening') { submitted.current = false; unknownOutcome.current = false; }
           setState(value);
           if (value.stage === 'error') setReason('Voice stopped before a new question was confirmed. Recover the authoritative server session before retrying.');
         },
@@ -121,8 +123,9 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
     }
   }
   function recover() {
+    const uncertain = unknownOutcome.current;
     halt('Voice resources released. Check server state before continuing.');
-    onRecovery();
+    onRecovery(uncertain || undefined, submittedQuestion.current);
   }
   const terminal = isTerminalInterviewStatus(snapshot.status);
   const canAnswer = state?.stage === 'listening' && !stopped && !terminal && clock !== 0 && permitted();
@@ -148,7 +151,7 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
         <p className="text-xs text-slate-600">Editing pauses dictation for this answer. Check the transcript before selecting Done answering.</p>
         <div className="flex flex-wrap gap-2"><button className={primary} type="button" disabled={!canAnswer || !draft.trim() || draft.length > INTERVIEW_MVP_POLICY.maxAnswerCharacters} onClick={() => {
           if (!canAnswer || submitted.current || !controller.current || !permitted() || currentTime() === 0) return;
-          submitted.current = true; void controller.current.submitAnswer(draft);
+          submitted.current = true; unknownOutcome.current = true; submittedQuestion.current = authoritative.current.currentQuestion?.questionId; void controller.current.submitAnswer(draft);
         }}>Done answering</button>
           <button className={secondary} type="button" disabled={state?.stage !== 'speaking' && state?.stage !== 'generating'} onClick={() => controller.current?.manualInterrupt()}>Interrupt Ellis</button>
           <button className={secondary} type="button" disabled={!state || state.stage === 'setup' || state.stage === 'error' || state.stage === 'completed' || state.inputMode === 'typed_only'} onClick={() => controller.current?.useTypedFallback()}>Use typed answers</button></div>

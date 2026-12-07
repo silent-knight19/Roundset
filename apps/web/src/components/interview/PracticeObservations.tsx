@@ -18,11 +18,15 @@ const labels: Record<TrackState, string> = {
 function stopStream(stream: MediaStream) { for (const track of stream.getTracks()) track.stop(); }
 
 /** D-09: local readiness observations only. Never a cheating verdict or a server mutation. */
-export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }) {
+export function PracticeObservations({ isCurrent, microphoneReserved = false, onMicrophoneBusyChange }: { isCurrent: () => boolean; microphoneReserved?: boolean; onMicrophoneBusyChange?: (busy: boolean) => void }) {
   const root = useRef<HTMLElement>(null);
   const lifecycle = useRef(0);
   const owned = useRef<Partial<Record<Device, OwnedTrack>>>({});
   const requests = useRef<Partial<Record<Device, number>>>({});
+  const pendingMicrophone = useRef(0);
+  const reportBusy = useRef(onMicrophoneBusyChange);
+  reportBusy.current = onMicrophoneBusyChange;
+  function reportMicrophone() { reportBusy.current?.(pendingMicrophone.current > 0 || !!owned.current.microphone); }
   const fullscreenOwner = useRef<Element | null>(null);
   const fullscreenPending = useRef(false);
   const [devices, setDevices] = useState(initial);
@@ -37,6 +41,7 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
     const current = owned.current[device];
     delete owned.current[device];
     current?.release();
+    if (device === 'microphone') reportMicrophone();
   }
   function releaseAll() {
     release('microphone'); release('camera');
@@ -123,7 +128,15 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
     };
   }, [isCurrent]);
 
+  useEffect(() => {
+    if (microphoneReserved) {
+      release('microphone');
+      setDevices(previous => ({ ...previous, microphone: { ...previous.microphone, track: 'not_checked' } }));
+    }
+  }, [microphoneReserved]);
+
   async function checkDevice(device: Device) {
+    if (device === 'microphone' && microphoneReserved) return;
     if (!scopeValid || !isCurrent() || requests.current[device] !== undefined || owned.current[device]) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       setDevices(previous => ({ ...previous, [device]: { ...previous[device], track: 'unavailable' } }));
@@ -133,6 +146,7 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
     // A distinct request identity fences cancellation followed by a new request.
     const identity = ++requestSequence.current;
     requests.current[device] = identity;
+    if (device === 'microphone') { ++pendingMicrophone.current; reportMicrophone(); }
     const valid = () => lifecycle.current === generation && requests.current[device] === identity && isCurrent();
     const patch = (value: Partial<DeviceState>) => setDevices(previous => ({ ...previous, [device]: { ...previous[device], ...value } }));
     patch({ track: 'requesting' });
@@ -174,6 +188,7 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
       }
     } finally {
       if (requests.current[device] === identity) delete requests.current[device];
+      if (device === 'microphone') { --pendingMicrophone.current; reportMicrophone(); }
     }
   }
   const requestSequence = useRef(0);
@@ -222,8 +237,8 @@ export function PracticeObservations({ isCurrent }: { isCurrent: () => boolean }
       <div className="flex justify-between gap-2"><dt>Fullscreen</dt><dd>{fullscreen ? 'Entered' : 'Not entered'}</dd></div>
       {(['microphone', 'camera'] as const).map(device => <div key={device} className="rounded-lg border border-slate-200 p-3">
         <dt className="font-medium capitalize">{device}</dt>
-        <dd className="mt-1 space-y-2"><span role="status" className="block text-xs">{labels[devices[device].track]} · Permission: {devices[device].permission}</span>
-          <button type="button" className={secondary + ' w-full'} disabled={!usable} onClick={() => {
+        <dd className="mt-1 space-y-2"><span role="status" className="block text-xs">{device === 'microphone' && microphoneReserved ? 'Owned by voice workspace' : labels[devices[device].track]} · Permission: {devices[device].permission}</span>
+          <button type="button" className={secondary + ' w-full'} disabled={!usable || (device === 'microphone' && microphoneReserved)} onClick={() => {
             const track = devices[device].track;
             if (track === 'requesting' || track === 'live' || track === 'muted') stopDevice(device);
             else void checkDevice(device);
