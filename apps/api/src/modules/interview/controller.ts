@@ -409,7 +409,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     catch { unavailable(); }
     return this.tx(async tx => {
       await this.fence(ctx, tx);
-      let current = await this.store.get(owner(ctx), id, tx);
+      const current = await this.store.get(owner(ctx), id, tx);
       if (current.stateVersion !== row.stateVersion || current.generationEpoch !== row.generationEpoch ||
           current.claim?.nonce !== row.claim?.nonce || current.generationNeeded?.operationId !== receipt.operationId ||
           !current.claim || Date.now() >= current.claim.deadlineAt.getTime()) conflict();
