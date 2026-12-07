@@ -7,6 +7,7 @@ import {
   GetSessionsResponseSchema, RevokeSessionRequestSchema, DataExportResponseSchema,
   DeleteAccountRequestSchema, DeleteAccountResponseSchema,
   AccountExportDescriptorResponseSchema, AccountExportPageResponseSchema,
+  AccountOperationReserveSchema, AccountOperationStatusResponseSchema,
 } from '@roundset/contracts';
 import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
@@ -18,6 +19,7 @@ import { InProcessFloodShedder, createFloodShedderMiddleware } from '../modules/
 import type { StepUpRouteServices } from './step-up.js';
 import type { StepUpService } from '../modules/auth/step-up/step-up.service.js';
 import type { AccessTokenPayload } from '../modules/auth/session/types.js';
+import { accountOperationId } from '../modules/auth/privacy/operation-header.js';
 
 export function createProfileRouter(options: {
   allowedOrigin: string; isProduction: boolean; admission: InProcessFloodShedder;
@@ -69,11 +71,11 @@ export function createProfileRouter(options: {
     res.json(GetMeResponseSchema.parse({ data: await service.getProfile(claims), meta: meta(req, res) }));
   });
   route('patch', '/me', PatchMeRequestSchema, async (service, claims, body, req, res) => {
-    res.json(GetMeResponseSchema.parse({ data: await service.patchProfile(claims, body), meta: meta(req, res) }));
+    res.json(GetMeResponseSchema.parse({ data: await service.patchProfile(claims, body, accountOperationId(req)), meta: meta(req, res) }));
   });
   route('post', '/me/consent', PostConsentRequestSchema, async (service, claims, body, req, res) => {
     const m = meta(req, res);
-    res.json(PostConsentResponseSchema.parse({ data: await service.acceptConsent(claims, body.consentVersion, options.policy, m.requestId), meta: m }));
+    res.json(PostConsentResponseSchema.parse({ data: await service.acceptConsent(claims, body.consentVersion, options.policy, m.requestId, accountOperationId(req)), meta: m }));
   });
   route('get', '/me/data-export', empty, async (service, claims, _body, req, res) => {
     res.json(DataExportResponseSchema.parse({ data: await service.exportData(claims, extractTrustedClientIp(req)), meta: meta(req, res) }));
@@ -96,17 +98,34 @@ export function createProfileRouter(options: {
     await service.cancelAccountExport(claims, exportId, extractTrustedClientIp(req));
     res.status(204).end();
   });
+  route('post', '/auth/operations', AccountOperationReserveSchema, async (service, claims, body, req, res) => {
+    res.status(201).json(AccountOperationStatusResponseSchema.parse({
+      data: await service.reserveAccountOperation(claims, body, extractTrustedClientIp(req)), meta: meta(req, res),
+    }));
+  });
+  route('get', '/auth/operations/:operationId', empty, async (service, claims, _body, req, res) => {
+    const id = typeof req.params.operationId === 'string' ? req.params.operationId : '';
+    res.json(AccountOperationStatusResponseSchema.parse({
+      data: await service.readAccountOperation(claims, id, extractTrustedClientIp(req)), meta: meta(req, res),
+    }));
+  });
+  route('post', '/auth/operations/:operationId/cancel', empty, async (service, claims, _body, req, res) => {
+    const id = typeof req.params.operationId === 'string' ? req.params.operationId : '';
+    res.json(AccountOperationStatusResponseSchema.parse({
+      data: await service.cancelAccountOperation(claims, id, extractTrustedClientIp(req)), meta: meta(req, res),
+    }));
+  });
   route('get', '/auth/sessions', empty, async (service, claims, _body, req, res) => {
     res.json(GetSessionsResponseSchema.parse({ data: await service.listSessions(claims), meta: meta(req, res) }));
   });
   route('post', '/auth/sessions/:sessionId/revoke', RevokeSessionRequestSchema, async (service, claims, body, req, res) => {
     const target = typeof req.params.sessionId === 'string' ? req.params.sessionId : '';
-    if (await service.revokeDevice(claims, target, body.reauthTicket, meta(req, res).requestId)) clear(req, res);
+    if (await service.revokeDevice(claims, target, body.reauthTicket, meta(req, res).requestId, accountOperationId(req))) clear(req, res);
     res.status(204).end();
   });
   route('post', '/me/account/delete', DeleteAccountRequestSchema, async (service, claims, body, req, res) => {
     const m = meta(req, res);
-    const data = await service.requestDeletion(claims, body, m.requestId);
+    const data = await service.requestDeletion(claims, body, m.requestId, accountOperationId(req));
     clear(req, res);
     res.status(202).json(DeleteAccountResponseSchema.parse({ data, meta: m }));
   });

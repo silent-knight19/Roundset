@@ -30,6 +30,11 @@ export const RATE_LIMIT_POLICIES = {
   DATA_EXPORT_IP: { limit: 20, windowMs: 15 * 60_000, errorCode: 'AUTH_RATE_LIMITED' },
   DATA_EXPORT_PAGE_USER: { limit: 30, windowMs: 60_000, errorCode: 'AUTH_RATE_LIMITED' },
   DATA_EXPORT_PAGE_IP: { limit: 60, windowMs: 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  AUTH_OP_RESERVE_USER: { limit: 20, windowMs: 60 * 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  AUTH_OP_RESERVE_IP: { limit: 60, windowMs: 60 * 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  AUTH_OP_RESERVE_GLOBAL: { limit: 1000, windowMs: 24 * 60 * 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  AUTH_OP_STATUS_USER: { limit: 30, windowMs: 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  AUTH_OP_STATUS_IP: { limit: 60, windowMs: 60_000, errorCode: 'AUTH_RATE_LIMITED' },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;
