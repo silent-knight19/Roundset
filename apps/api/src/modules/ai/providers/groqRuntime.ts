@@ -10,7 +10,7 @@ import { SanitizedAiError, type GenerationIntent, type NormalizedGenerationResul
 import { resolveAndAuthorizeSourceManifest, type AuthoritativeSourceResolver, type AuthoritativeSyntheticFixtureRecord,
   type AuthoritativeServerTemplateRecord } from '../provenance.js';
 import { restrictedQuestion, restrictedFollowUp, validateRestrictedQuestion, validateRestrictedFollowUp } from '../rubrics/restricted.js';
-import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
+import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, knownGroqTerminalTokens, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
 
 const configSchema = z.object({
   protocol: GroqProtocolConfigSchema,
@@ -226,6 +226,11 @@ export class SyntheticGroqRuntime {
           throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq rate limited'); }
         if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw unavailable(); }
         const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes);
+        const terminalTokens = knownGroqTerminalTokens(raw);
+        if (terminalTokens !== undefined && terminalTokens > receipt.reservedTokens) {
+          await this.#ledger.settleKnown(permit, terminalTokens);
+          throw unavailable();
+        }
         const result = parseGroqProtocolResult<SyntheticResult>(raw, value => {
           if (kind === 'QUESTION') return validateRestrictedQuestion(fixedConfig, 0, value, [], cutoff, this.#now()).proposal;
           if (kind === 'NEXT_QUESTION') return validateRestrictedQuestion(fixedConfig, 1, value, [fixedQuestion()], cutoff, this.#now()).proposal;

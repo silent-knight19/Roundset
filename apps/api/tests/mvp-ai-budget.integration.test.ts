@@ -319,4 +319,21 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
     expect(transport).toHaveBeenCalledTimes(5);
     expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(5);
   }, 20000);
+  it('freezes the account on a measured truncated-response overage', async () => {
+    const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
+    const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
+    const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
+      maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 },
+      endpoint: GROQ_ENDPOINT, verifiedInputOverheadTokens: 100 };
+    const transport = vi.fn(async () => new Response(JSON.stringify({ model: GROQ_MODEL_ID,
+      choices: [{ finish_reason: 'length', message: { content: 'invalid JSON' } }],
+      usage: { prompt_tokens: 999999, completion_tokens: 1, total_tokens: 1000000 } })));
+    const result = await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run();
+    expect(result).toHaveLength(1); expect(result[0]?.outcome).not.toBe('SUCCESS');
+    expect(await a.db!.collection('providerUsage').findOne({ accountId: c.budget.accountId })).toMatchObject({ actualTokens: 1000000 });
+    expect(await a.db!.collection('providerBudgets').findOne({ 'config.accountId': c.budget.accountId })).toMatchObject({ capacityFrozen: true });
+    await expect(x.admit(async () => input(now))).rejects.toThrow();
+    expect(transport).toHaveBeenCalledTimes(1);
+  }, 20000);
+
 });
