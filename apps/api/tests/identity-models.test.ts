@@ -559,9 +559,10 @@ describe('Phase 2 Auth Identity & Persistence Models (P2-AUTH-01)', () => {
   });
 
   describe('Critical Index Definitions & Inventory Verification', () => {
-    it('defines exactly the 10 required identity collections in inventory', () => {
+    it('defines exactly the 11 required identity collections in inventory', () => {
       const collectionNames = REQUIRED_IDENTITY_INDEXES.map((r) => r.collectionName);
-      expect(collectionNames).toHaveLength(10);
+      expect(collectionNames).toHaveLength(11);
+      expect(collectionNames).toContain('authExportSnapshots');
       expect(collectionNames).toContain('pendingRegistrations');
       expect(collectionNames).toContain('users');
       expect(collectionNames).toContain('authIdentities');

@@ -714,6 +714,53 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
 
+  it('exports more than 1000 consent events by bound cursor without disclosing another principal', async () => {
+    const f = await fixture(['PASSWORD']), other = await fixture(['PASSWORD']);
+    const audit = getSecurityAuditEventModel(conn);
+    const owner = String(f.user._id);
+    const prefix = crypto.randomUUID();
+    const at = new Date();
+    const base = '/api/v1/me/data-export/exports';
+    try {
+      await audit.insertMany(Array.from({ length: 1001 }, (_, i) => ({
+        eventId: prefix + '-' + String(i).padStart(4, '0'), eventType: 'CONSENT_ACCEPTED',
+        actorId: owner, targetId: owner, requestId: crypto.randomUUID(), outcome: 'SUCCESS', at,
+        metadata: { userId: owner, policyId: 'synthetic-policy', consentVersion: 'synthetic-v1', consentAt: at },
+      })));
+      const start = await request(f.app).post(base).set('Authorization', 'Bearer ' + f.first.token).set('Origin', origin).send({});
+      expect(start.status).toBe(201);
+      const descriptor = start.body.data;
+      expect(descriptor.totalRecords).toBe(1001);
+      expect(descriptor.identityProfile.id).toBe(owner);
+      const path = base + '/' + descriptor.exportId;
+      const page = (token: string, cursor?: string) => request(f.app).get(path + '/pages')
+        .set('Authorization', 'Bearer ' + token).query(cursor ? { cursor } : {});
+      expect((await page(other.first.token)).status).toBe(404);
+      expect((await page(f.second.token)).status).toBe(404);
+      const ids: string[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 11; i++) {
+        const response = await page(f.first.token, cursor);
+        expect(response.status).toBe(200);
+        expect(response.body.data.offset).toBe(ids.length);
+        for (const event of response.body.data.consentHistory) {
+          expect(event.userId).toBe(owner); ids.push(event.eventId);
+        }
+        expect(response.body.data.done).toBe(i === 10);
+        cursor = response.body.data.nextCursor ?? undefined;
+        if (i === 0) expect((await page(f.first.token, cursor + 'x')).status).toBe(400);
+      }
+      expect(ids).toHaveLength(1001);
+      expect(new Set(ids).size).toBe(1001);
+      expect(cursor).toBeUndefined();
+      expect((await request(f.app).post('/api/v1/me/consent').set('Authorization', 'Bearer ' + f.first.token)
+        .set('Origin', origin).send({ consentVersion: f.local.POLICY_CONSENT_VERSION })).status).toBe(200);
+      expect((await page(f.first.token)).status).toBe(409);
+      expect((await request(f.app).delete(path).set('Authorization', 'Bearer ' + f.first.token).set('Origin', origin)).status).toBe(204);
+      expect((await page(f.first.token)).status).toBe(404);
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
   it('lists only active own sessions and requires an exact single-use ticket for another device', async () => {
     const f = await fixture(), other = await fixture();
     try {

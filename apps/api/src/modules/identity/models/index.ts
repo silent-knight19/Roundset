@@ -9,3 +9,4 @@ export * from './email-send-budget.model.js';
 export * from './security-audit-event.model.js';
 export * from './registration-allowlist.model.js';
 export * from './index-manager.js';
+export * from './auth-export-snapshot.model.js';

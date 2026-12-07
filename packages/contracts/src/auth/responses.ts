@@ -206,3 +206,26 @@ export const DeleteAccountResponseSchema = z.object({
   meta: ResponseMetaSchema,
 });
 export type DeleteAccountResponse = z.infer<typeof DeleteAccountResponseSchema>;
+
+/** Candidate additive paginated account export. Legacy auth.v1 export stays intact. */
+export const AccountExportDescriptorSchema = z.object({
+  exportId: z.string().uuid(), expiresAt: z.string().datetime(), exportedAt: z.string().datetime(),
+  totalRecords: z.number().int().min(0).max(10000), identityProfile: UserIdentityProfileSchema,
+  linkedProviderTypes: z.array(AuthProviderSchema), accountStatus: z.literal('ACTIVE'),
+}).strict();
+export type AccountExportDescriptor = z.infer<typeof AccountExportDescriptorSchema>;
+export const AccountExportDescriptorResponseSchema = z.object({ data: AccountExportDescriptorSchema, meta: ResponseMetaSchema });
+export const AccountExportPageSchema = z.object({
+  exportId: z.string().uuid(), offset: z.number().int().min(0).max(10000),
+  totalRecords: z.number().int().min(0).max(10000),
+  consentHistory: z.array(ConsentHistoryItemSchema).max(100),
+  done: z.boolean(), nextCursor: z.string().min(1).max(2048).nullable(),
+}).strict().superRefine((value, ctx) => {
+  const end = value.offset + value.consentHistory.length;
+  if (end > value.totalRecords || value.done !== (end === value.totalRecords) ||
+      (value.done ? value.nextCursor !== null : (!value.nextCursor || value.consentHistory.length === 0))) {
+    ctx.addIssue({ code: 'custom', message: 'Invalid export page boundary' });
+  }
+});
+export type AccountExportPage = z.infer<typeof AccountExportPageSchema>;
+export const AccountExportPageResponseSchema = z.object({ data: AccountExportPageSchema, meta: ResponseMetaSchema });

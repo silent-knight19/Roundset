@@ -28,6 +28,8 @@ export const RATE_LIMIT_POLICIES = {
   PHONE_START_IP: { limit: 20, windowMs: 15 * 60_000, errorCode: 'OTP_RATE_LIMITED' },
   DATA_EXPORT_USER: { limit: 3, windowMs: 60 * 60_000, errorCode: 'AUTH_RATE_LIMITED' },
   DATA_EXPORT_IP: { limit: 20, windowMs: 15 * 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  DATA_EXPORT_PAGE_USER: { limit: 30, windowMs: 60_000, errorCode: 'AUTH_RATE_LIMITED' },
+  DATA_EXPORT_PAGE_IP: { limit: 60, windowMs: 60_000, errorCode: 'AUTH_RATE_LIMITED' },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

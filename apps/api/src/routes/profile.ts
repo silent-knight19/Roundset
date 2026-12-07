@@ -6,6 +6,7 @@ import {
   GetMeResponseSchema, PatchMeRequestSchema, PostConsentRequestSchema, PostConsentResponseSchema,
   GetSessionsResponseSchema, RevokeSessionRequestSchema, DataExportResponseSchema,
   DeleteAccountRequestSchema, DeleteAccountResponseSchema,
+  AccountExportDescriptorResponseSchema, AccountExportPageResponseSchema,
 } from '@roundset/contracts';
 import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
@@ -37,12 +38,12 @@ export function createProfileRouter(options: {
   const parse = json({ limit: JSON_BODY_LIMIT_BYTES });
   const noStore: RequestHandler = (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); };
   let active = 0;
-  function route<S extends z.ZodType>(method: 'get' | 'post' | 'patch', path: string, schema: S,
+  function route<S extends z.ZodType>(method: 'get' | 'post' | 'patch' | 'delete', path: string, schema: S,
     handle: (service: StepUpService, claims: AccessTokenPayload, body: z.infer<S>, req: Request, res: Response) => Promise<void>) {
     const middleware = method === 'get' ? [noStore, flood, subnetLimit] : [noStore, origin, flood, subnetLimit, parse];
     router[method](path, ...middleware, async (req, res, next) => {
       try {
-        const input = schema.safeParse(method === 'get' ? {} : req.body);
+        const input = schema.safeParse(method === 'get' || method === 'delete' ? {} : req.body);
         if (!input.success) throw new InvalidInputError('Invalid profile request');
         if ((options.restrictedGoogleAuthenticate && !(method === 'get' && path === '/me') &&
             !(method === 'post' && path === '/me/consent')) || options.isProduction || !options.services || active >= 4) throw new ServiceUnavailableError('Profile operations unavailable');
@@ -76,6 +77,24 @@ export function createProfileRouter(options: {
   });
   route('get', '/me/data-export', empty, async (service, claims, _body, req, res) => {
     res.json(DataExportResponseSchema.parse({ data: await service.exportData(claims, extractTrustedClientIp(req)), meta: meta(req, res) }));
+  });
+  route('post', '/me/data-export/exports', empty, async (service, claims, _body, req, res) => {
+    res.status(201).json(AccountExportDescriptorResponseSchema.parse({
+      data: await service.startAccountExport(claims, extractTrustedClientIp(req)), meta: meta(req, res),
+    }));
+  });
+  route('get', '/me/data-export/exports/:exportId/pages', empty, async (service, claims, _body, req, res) => {
+    const q = z.object({ cursor: z.string().min(1).max(2048).optional() }).strict().safeParse(req.query);
+    if (!q.success) throw new InvalidInputError('Invalid export cursor');
+    const exportId = typeof req.params.exportId === 'string' ? req.params.exportId : '';
+    res.json(AccountExportPageResponseSchema.parse({
+      data: await service.readAccountExportPage(claims, exportId, q.data.cursor, extractTrustedClientIp(req)), meta: meta(req, res),
+    }));
+  });
+  route('delete', '/me/data-export/exports/:exportId', empty, async (service, claims, _body, req, res) => {
+    const exportId = typeof req.params.exportId === 'string' ? req.params.exportId : '';
+    await service.cancelAccountExport(claims, exportId, extractTrustedClientIp(req));
+    res.status(204).end();
   });
   route('get', '/auth/sessions', empty, async (service, claims, _body, req, res) => {
     res.json(GetSessionsResponseSchema.parse({ data: await service.listSessions(claims), meta: meta(req, res) }));
