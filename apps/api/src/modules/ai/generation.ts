@@ -16,6 +16,8 @@ export interface AuthoritativeGenerationHistory {
   followUps: readonly FollowUpProposalV1[];
   finalizedAnswers: number;
   attemptsUsedTotal: number;
+  /** Chat 2 supplies the immutable finalized turn and its source record identity. */
+  lastFinalizedAnswer?: { questionId: string; turnId: string; recordId: string; recordVersion: string; answerText: string };
 }
 type MainPrompt = Parameters<typeof buildRestrictedMainPrompt>[0];
 type FollowPrompt = Parameters<typeof buildRestrictedFollowUpPrompt>[0];
@@ -71,7 +73,7 @@ function verifiedHistory(raw: AuthoritativeGenerationHistory, now: number, deadl
     used.push(validateRestrictedFollowUp(config.data, index, parent.questionId, parent.proposal,
       follow, used, deadline, now));
   }
-  return { config: config.data, mainQuestions: history.mainQuestions, prior, used };
+  return { config: config.data, mainQuestions: history.mainQuestions, prior, used, lastFinalizedAnswer: history.lastFinalizedAnswer };
 }
 
 function prepared<T>(metadata: Metadata, purpose: 'QUESTION' | 'FOLLOW_UP', prompt: BuildPromptResult,
@@ -117,7 +119,12 @@ export function prepareFollowUp(history: AuthoritativeGenerationHistory,
   const state = verifiedHistory(history, input.now, deadline);
   const ordinal = state.mainQuestions.length - 1;
   const parent = state.mainQuestions[ordinal];
-  if (!parent || parent.questionId !== input.parentQuestionId || state.used.length >= P.maxFollowUps) throw invalid();
+  const answer = state.lastFinalizedAnswer;
+  const scope = input.answerDescriptor.scope;
+  if (!parent || parent.questionId !== input.parentQuestionId || state.used.length >= P.maxFollowUps ||
+      !answer || answer.questionId !== parent.questionId || !identifier(answer.turnId) ||
+      scope.type !== 'USER_INTERVIEW' || scope.recordId !== answer.recordId || scope.recordVersion !== answer.recordVersion ||
+      input.finalizedAnswer !== answer.answerText) throw invalid();
   const expected = restrictedFollowUp(state.config, ordinal, parent.questionId);
   validateRestrictedFollowUp(state.config, ordinal, parent.questionId, parent.proposal, expected, state.used, deadline, input.now);
   const prompt = buildRestrictedFollowUpPrompt({ ...input, metadata, config: state.config, ordinal,

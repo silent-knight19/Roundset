@@ -115,13 +115,16 @@ describe('restricted offline rubric fixtures', () => {
       usedFollowUps: [], now: 99, metadata, templateDescriptor, parentContextDescriptor, answerDescriptor, finalizedAnswer: canary };
     const followPrompt = buildRestrictedFollowUpFixturePrompt(follow, resolver);
     const completedParent = { ...history, mainQuestions: [{ questionId: 'q1', proposal: restrictedQuestion(config, 0) }],
-      finalizedAnswers: 1, attemptsUsedTotal: 1 };
+      finalizedAnswers: 1, attemptsUsedTotal: 1, lastFinalizedAnswer: { questionId: 'q1', turnId: 'turn1',
+        recordId: 'answer', recordVersion: 'v1', answerText: canary } };
     const preparedFollow = prepareFollowUp(completedParent, follow, resolver);
     expect(preparedFollow.intent.messages.find(m => m.role === 'system')?.parts.some(p => p.text.includes(canary))).toBe(false);
     expect(preparedFollow.intent.messages.find(m => m.role === 'user')?.parts.some(p => p.text.includes(canary))).toBe(true);
     expect(() => prepareFollowUp({ ...completedParent, attemptsUsedTotal: 5 }, follow, resolver)).toThrow();
     expect(() => prepareFollowUp(completedParent, { ...follow, parentQuestionId: 'foreign' }, resolver)).toThrow();
     expect(() => prepareFollowUp(completedParent, { ...follow, finalizedAnswer: 'tampered' }, resolver)).toThrow();
+    expect(() => prepareFollowUp({ ...completedParent, lastFinalizedAnswer: { ...completedParent.lastFinalizedAnswer, questionId: 'other' } }, follow, resolver)).toThrow();
+    expect(() => prepareFollowUp({ ...completedParent, lastFinalizedAnswer: { ...completedParent.lastFinalizedAnswer, recordVersion: 'v2' } }, follow, resolver)).toThrow();
     expect(followPrompt.flattenedMessages.find(m => m.role === 'system')?.content).not.toContain(canary);
     expect(followPrompt.flattenedMessages.find(m => m.role === 'user')?.content).toContain(canary);
     expect(() => buildRestrictedFollowUpFixturePrompt({ ...follow, finalizedAnswer: 'tampered' }, resolver)).toThrow();
