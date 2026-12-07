@@ -6,7 +6,7 @@ import type { EvaluationBoundary } from '../../interview/boundary.js';
 import type { DurableEvaluationStore } from '../../evaluation/store.js';
 import { buildEvaluationBoundary, buildEvaluationRecoveryBoundary, type PrivateEvaluationPorts } from '../../evaluation/service.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../../auth/authorizationFence.js';
-import { runAuthTransaction } from '../../auth/transaction.js';
+import { runAiTransaction } from '../transaction.js';
 import type { AccessTokenPayload } from '../../auth/session/types.js';
 import { RuntimeProviderBudgetLedger, type BudgetPermit, type PrivateSendFenceReceipt } from '../budget/ledger.js';
 import { SanitizedAiError, type GenerationIntent } from '../contracts.js';
@@ -210,7 +210,7 @@ export class PrivateGroqQuestionRuntime {
       }, cancellation);
       const sent = sendClaim as InterviewClaimSnapshot | undefined;
       if (!sent) throw denied();
-      await runAuthTransaction(this.#connection, async tx => {
+      await runAiTransaction(this.#connection, async tx => {
         if (cancellation?.aborted || Date.now() >= cutoff) throw denied();
         const authority = await this.#authority(claims, tx);
         const current = await this.#ports.loadClaim(claims.sub, interviewId, operationId, tx);

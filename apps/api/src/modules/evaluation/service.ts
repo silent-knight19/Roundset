@@ -6,6 +6,7 @@ import { INTERVIEW_MVP_POLICY as P, EvaluateInterviewResponseDataSchema, Evaluat
 import type { EvaluationBoundary, InterviewCommandContext } from '../interview/boundary.js';
 import { InterviewBoundaryError } from '../interview/boundary.js';
 import { runAuthTransaction } from '../auth/transaction.js';
+import { runAiTransaction } from '../ai/transaction.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authorizationFence.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import type { RuntimeProviderBudgetLedger, BudgetPermit, PrivateSendFenceReceipt } from '../ai/budget/ledger.js';
@@ -286,7 +287,7 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           return { authorization: authorizationBinding(fresh.binding), stateVersion: fenced.stateVersion };
         });
       } catch { result = { status: 'UNAVAILABLE', overallScore: null }; }
-      return runAuthTransaction(access.connection, async tx => {
+      return runAiTransaction(access.connection, async tx => {
         const authority = await access.authorize(ctx.claims, tx);
         const state = await load(ctx.claims, interviewId, tx);
         if (!state.claim || state.claim.operationId !== job.claim.operationId ||

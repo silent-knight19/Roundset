@@ -11,7 +11,7 @@ import type { InterviewRecord } from '../src/modules/interview/storageSchemas.js
 import { RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
 import { PrivateGroqQuestionRuntime, type PrivateQuestionPorts } from '../src/modules/ai/providers/privateGroqRuntime.js';
 import { DeterministicFakeSourceResolver } from '../src/modules/ai/provenance.js';
-import type { SourceDescriptor } from '../src/modules/ai/contracts.js';
+import { SanitizedAiError, type SourceDescriptor } from '../src/modules/ai/contracts.js';
 import { allocateRestrictedPlan, restrictedQuestion, restrictedMainTemplate } from '../src/modules/ai/rubrics/restricted.js';
 import { serializeCanonicalCandidateConfig, serializeCanonicalPromptContext } from '../src/modules/ai/prompts/builders.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
@@ -527,4 +527,15 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(f.transport).toHaveBeenCalledTimes(2);
   }, 30000);
 
+  it('preserves a typed provider consent denial without minting an admission', async () => {
+    const f = await setup();
+    const authority = vi.spyOn(f.ports, 'fenceProviderAuthority').mockRejectedValueOnce(
+      new SanitizedAiError('AI_PRIVACY_INELIGIBLE', 'Fixture grant unavailable'));
+    try {
+      await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toMatchObject({ code: 'AI_PRIVACY_INELIGIBLE' });
+      expect(await f.read()).toMatchObject({ attemptsUsedTotal: 0, stateVersion: 1 });
+      expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId: f.c.budget.accountId })).toBe(0);
+      expect(f.transport).not.toHaveBeenCalled();
+    } finally { authority.mockRestore(); }
+  }, 30000);
 });
