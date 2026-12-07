@@ -15,13 +15,16 @@ export function fixtureProviderAuthority(connection: Connection, policyRevision:
     const denied = () => new SanitizedAiError('AI_PRIVACY_INELIGIBLE', 'Fixture provider consent unavailable');
     if (process.env.NODE_ENV !== 'test' || connection.name !== 'roundset_test' || connection.host !== '127.0.0.1' ||
         !tx.inTransaction() || !policyId.startsWith('fixture-provider-') || !policyRevision) throw denied();
-    const event = await getSecurityAuditEventModel(connection).findOne({ eventType: 'CONSENT_ACCEPTED',
+    const grants = await getSecurityAuditEventModel(connection).find({ eventType: 'FIXTURE_PROVIDER_CONSENT_GRANTED',
       targetId: claims.sub, outcome: 'SUCCESS', 'metadata.userId': claims.sub, 'metadata.policyId': policyId,
-      'metadata.consentVersion': policyRevision }, null, { session: tx }).exec();
+      'metadata.consentVersion': policyRevision, 'metadata.allowedClasses': ['USER_TRANSCRIPT'] }, null, { session: tx }).limit(2).exec();
+    const revoked = await getSecurityAuditEventModel(connection).exists({ eventType: 'FIXTURE_PROVIDER_CONSENT_WITHDRAWN',
+      targetId: claims.sub, outcome: 'SUCCESS', 'metadata.policyId': policyId, 'metadata.consentVersion': policyRevision }).session(tx).exec();
+    const event = grants[0];
     const session = await getSessionModel(connection).findOne({ userId: new Types.ObjectId(claims.sub),
       sessionId: claims.sid, epochAtIssue: claims.epoch, status: 'ACTIVE',
       idleExpiresAt: { $gt: new Date() }, absoluteExpiresAt: { $gt: new Date() } }, null, { session: tx }).exec();
-    if (!event || !session) throw denied();
+    if (grants.length !== 1 || !event || revoked || !session) throw denied();
     return { userId: claims.sub, sessionId: claims.sid, sessionEpoch: claims.epoch,
       accountActive: true, sessionActive: true, tokenExpiresAt: claims.exp * 1000,
       sessionExpiresAt: Math.min(session.idleExpiresAt.getTime(), session.absoluteExpiresAt.getTime()),

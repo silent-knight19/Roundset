@@ -7,7 +7,6 @@ import { EntitlementService } from '../src/modules/entitlements/service.js';
 import { RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
 import { restrictedQuestion, restrictedFollowUp } from '../src/modules/ai/rubrics/restricted.js';
-import { fixtureProviderAuthority } from '../src/modules/interview/fixtureProviderAuthority.js';
 import { freePeriod } from '../src/modules/entitlements/period.js';
 import { InterviewStore } from '../src/modules/interview/store.js';
 import type { InterviewRecord } from '../src/modules/interview/storageSchemas.js';
@@ -401,9 +400,9 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
   it('combined actual runtime and controller: one permit and attempt per generation, five answers, sixth evaluation', async () => {
     const f = await fixture(), now = Date.now(), accountId = randomUUID(), policyRevision = 'fixture-combined-v1';
     const policyId = 'fixture-provider-combined';
-    await getSecurityAuditEventModel(conn).create({ eventId: randomUUID(), eventType: 'CONSENT_ACCEPTED',
+    await getSecurityAuditEventModel(conn).create({ eventId: randomUUID(), eventType: 'FIXTURE_PROVIDER_CONSENT_GRANTED',
       targetId: f.claims.sub, requestId: randomUUID(), outcome: 'SUCCESS', at: new Date(now),
-      metadata: { userId: f.claims.sub, policyId, consentVersion: policyRevision, consentAt: new Date(now) } });
+      metadata: { userId: f.claims.sub, policyId, consentVersion: policyRevision, consentAt: new Date(now), allowedClasses: ['USER_TRANSCRIPT'] } });
     const budget: RuntimeProviderBudgetConfig = { budget: { provider: 'GROQ', accountId, policyVersion: policyRevision,
       limits: { rpm: 10, tpm: 250000, rpd: 100, tpd: 1000000, concurrency: 4,
         syntheticRpm: 10, syntheticTpm: 100000, syntheticRpd: 100, syntheticTpd: 1000000,
@@ -435,7 +434,7 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
       { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 30000, maxRequestBytes: 8192,
         maxResponseBytes: 8192, maxOutputTokens: 512 }, endpoint: GROQ_ENDPOINT,
         verifiedInputOverheadTokens: 100, providerPolicyRevision: policyRevision, p2Consent: required },
-      fixtureProviderAuthority(conn, policyRevision, policyId), transport);
+      policyId, transport);
     const pre = await ready(f.claims, svc); id = pre.interview.interviewId;
     let state = (await svc.start(ctx(f.claims), id, { expectedVersion: pre.interview.version })).interview;
     for (let i = 0; i < 5; i++) {

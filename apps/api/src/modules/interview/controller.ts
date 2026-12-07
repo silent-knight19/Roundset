@@ -27,6 +27,7 @@ import { GROUPED_EVALUATION_TEMPLATE_V1, groupedRubricContext, prepareGroupedEva
 import type { AuthoritativeSourceResolver, AuthoritativeUserInterviewRecord } from '../ai/provenance.js';
 import type { SourceDescriptor } from '../ai/contracts.js';
 import { SanitizedAiError } from '../ai/contracts.js';
+import { fixtureProviderAuthority } from './fixtureProviderAuthority.js';
 
 const P = C.INTERVIEW_MVP_POLICY;
 type Route = IdempotencyRecord['route'];
@@ -69,18 +70,18 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
    * Provider authority is an explicit fixture port, never general P2 consent. */
   static async createPrivateReplicaFixture(db: Connection, consent: RequiredConsent,
     ledger: RuntimeProviderBudgetLedger, rawConfig: unknown,
-    authority: PrivateQuestionPorts['fenceProviderAuthority'],
+    fixturePolicyId: string,
     transport: Parameters<typeof PrivateGroqQuestionRuntime.createReplicaFixture>[4]) {
     if (process.env.NODE_ENV !== 'test' || !ledger.fixtureOnly || db.name !== 'roundset_test' ||
         db.host !== '127.0.0.1' || !db.db || db.readyState !== 1) unavailable();
     const hello = await db.db.admin().command({ hello: 1 });
     if (hello.setName !== 'rs0' || !hello.isWritablePrimary || !Array.isArray(hello.hosts) ||
-        hello.hosts.some((h: unknown) => typeof h !== 'string' || !/^(localhost|127\\.0\\.0\\.1):\\d+$/.test(h))) unavailable();
+        hello.hosts.some((h: unknown) => typeof h !== 'string' || !/^(localhost|127\.0\.0\.1):\d+$/.test(h))) unavailable();
     const store = new InterviewStore(db), quota = new EntitlementService(db);
     await store.initialize(); await quota.initialize();
     const evaluation = await DurableEvaluationStore.createReplicaFixture(db);
     const controller = new PersistentInterviewFixture(db, store, quota, evaluation, { ...consent }, null);
-    controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(authority), rawConfig, transport);
+    controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(fixtureProviderAuthority(db, ledger.policyVersion, fixturePolicyId)), rawConfig, transport);
     controller.runtimeEvaluation = controller.runtime.evaluationBoundary(evaluation, controller.evaluationPorts());
     return controller;
   }
