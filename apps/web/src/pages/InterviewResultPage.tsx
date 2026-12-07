@@ -133,8 +133,8 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
 }
 export function InterviewResultPage() {
   const { id } = useParams();
-  const { client, scope } = useInterviewClient();
+  const { client, scope, access } = useInterviewClient();
   const parsed = InterviewResourceIdSchema.safeParse(id);
   if (!parsed.success) return <Notice error>Invalid interview reference.</Notice>;
-  return <InterviewResult key={scope + ':' + parsed.data} client={client} id={parsed.data} processingApproved={false} />;
+  return <InterviewResult key={scope + ':' + parsed.data} client={client} id={parsed.data} processingApproved={access.allowed('evaluation')} />;
 }

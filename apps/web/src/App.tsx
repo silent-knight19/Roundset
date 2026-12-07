@@ -1,4 +1,6 @@
 import { RouterProvider } from 'react-router-dom';
+import { ProcessingAuthorityProvider } from './app/ProcessingAuthorityContext';
+import type { ProcessingAuthority } from './lib/interview/processingAuthority';
 import { AuthProvider } from './app/AuthContext';
 import { router as defaultRouter } from './app/router';
 import type { SessionCoordinator } from './lib/auth/sessionCoordinator';
@@ -7,19 +9,21 @@ export interface AppProps {
   router?: typeof defaultRouter;
   authCoordinator?: SessionCoordinator;
   skipAuthBootstrap?: boolean;
+  processingAuthority?: ProcessingAuthority;
 }
 
 export function App({
   router = defaultRouter,
   authCoordinator,
   skipAuthBootstrap = false,
+  processingAuthority,
 }: AppProps) {
   return (
     <AuthProvider
       coordinator={authCoordinator}
       skipInitialBootstrap={skipAuthBootstrap}
     >
-      <RouterProvider router={router} />
+      <ProcessingAuthorityProvider source={processingAuthority}><RouterProvider router={router} /></ProcessingAuthorityProvider>
     </AuthProvider>
   );
 }
