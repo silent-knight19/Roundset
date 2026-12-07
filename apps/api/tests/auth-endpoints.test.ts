@@ -131,12 +131,30 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       expect(res.headers['set-cookie']).toBeUndefined();
       expect(revoke).toHaveBeenCalledOnce();
       const marker = { ...active, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: now };
-      vi.spyOn(SessionModel, 'findOne').mockResolvedValue(marker as unknown as SessionDocument);
-      const exists = vi.spyOn(SecurityAuditEventModel, 'exists').mockResolvedValueOnce(null)
-        .mockResolvedValue({ _id: new Types.ObjectId() });
+      // Reconciliation uses explicit primary-majority Mongoose queries, not exists().
+      const majority = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+      const markerRead = vi.fn().mockResolvedValue(marker);
+      const markerLookup = vi.spyOn(SessionModel, 'findOne').mockReturnValue({
+        exec: markerRead,
+      } as unknown as ReturnType<typeof SessionModel.findOne>);
+      markerLookup.mockClear();
+      const persistedAudit = { _id: new Types.ObjectId() };
+      const auditRead = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(persistedAudit);
+      const auditLookup = vi.spyOn(SecurityAuditEventModel, 'findOne').mockReturnValue({
+        exec: auditRead,
+      } as unknown as ReturnType<typeof SecurityAuditEventModel.findOne>);
       await sessionService.reconcileReplayAuditForSession(sessionId, 'operator-recovery-1');
       await sessionService.reconcileReplayAuditForSession(sessionId, 'operator-recovery-2');
-      expect(exists).toHaveBeenCalledTimes(2);
+      expect(markerLookup).toHaveBeenCalledTimes(2);
+      expect(markerLookup).toHaveBeenCalledWith({
+        sessionId, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED',
+      }, null, majority);
+      expect(markerRead).toHaveBeenCalledTimes(2);
+      expect(auditLookup).toHaveBeenCalledTimes(3);
+      expect(auditLookup).toHaveBeenCalledWith({
+        eventType: 'SESSION_REPLAY_DETECTED', targetId: sessionId,
+      }, { _id: 1 }, majority);
+      expect(auditRead).toHaveBeenCalledTimes(3);
       expect(audit).toHaveBeenCalledTimes(2);
       expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({
         eventId: 'session-replay:' + sessionId, at: now, metadata: { currentGeneration: 2, reconciled: true },
