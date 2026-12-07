@@ -53,7 +53,7 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 /** Reconstruct only the server-selected source set from immutable, owner-scoped
  * rows. No caller-supplied message text, template text or transcript is trusted.
  * The resolver has no mutable registration API or network access. */
-function preparePersistedGeneration(row: InterviewRecord, questions: QuestionRecord[], responses: ResponseRecord[],
+export function preparePersistedGeneration(row: InterviewRecord, questions: QuestionRecord[], responses: ResponseRecord[],
   now: number, metadata: Metadata) {
   if (!row.claim || !row.generationNeeded || !row.planSnapshot || row.currentQuestionId !== null ||
       (row.status !== 'READY' && row.status !== 'ACTIVE') ||
@@ -100,31 +100,33 @@ function preparePersistedGeneration(row: InterviewRecord, questions: QuestionRec
     return { ref: 'template', kind: 'TRUSTED_TEMPLATE', inheritedClasses: [], ancestorRefs: [],
       scope: { type: 'SERVER_TEMPLATE', templateId, templateVersion: RESTRICTED_FIXTURE_POLICY_VERSION } };
   };
-  if (intent.purpose === 'QUESTION') {
+  if (intent.purpose === 'QUESTION' || (row.status === 'READY' && intent.purpose === 'START_BUNDLE')) {
     const ordinal = history.mainQuestions.length, slot = plan.slots[ordinal];
     if (!slot) unavailable();
     const used = plan.slots.slice(0, ordinal);
-    const prepared = prepareMainQuestion(prior, { now, metadata,
+    const input = {
       templateDescriptor: template(restrictedMainTemplate(row.config, ordinal)),
       candidateConfigDescriptor: record('config-' + slot.slotId, 'CANDIDATE_CONFIGURATION', serializeCanonicalCandidateConfig({
         ...row.config, competency: slot.competency })),
       slotContextDescriptor: record('context-' + slot.slotId, 'CANDIDATE_CONFIGURATION', serializeCanonicalPromptContext({
         assignedSlot: slot, usedSlotIds: used.map(s => s.slotId), usedTopicIds: used.map(s => s.topic),
         usedCompetencyIds: used.map(s => s.competency), difficultyHint: 'MAINTAIN' })),
-    }, resolver);
-    return { history: prior, resolver, intent: prepared.intent, expected: restrictedQuestion(row.config, ordinal), validate: prepared.validateProposal };
+    };
+    const prepared = prepareMainQuestion(prior, { ...input, now, metadata }, resolver);
+    return { kind: 'QUESTION' as const, input, history: prior, resolver, intent: prepared.intent, expected: restrictedQuestion(row.config, ordinal), validate: prepared.validateProposal };
   }
   if (intent.purpose !== 'FOLLOW_UP') unavailable();
   const parent = history.mainQuestions.at(-1), answer = history.lastFinalizedAnswer;
   if (!parent || !answer || answer.questionId !== parent.questionId) unavailable();
   const ordinal = history.mainQuestions.length - 1;
-  const prepared = prepareFollowUp(prior, { now, metadata, parentQuestionId: parent.questionId,
+  const input = { parentQuestionId: parent.questionId,
     templateDescriptor: template(restrictedFollowUpTemplate(row.config, ordinal)),
     parentContextDescriptor: record('parent-' + digest(parent.questionId).slice(0, 32), 'CANDIDATE_CONFIGURATION', 'parentQuestionId=' + parent.questionId),
     answerDescriptor: record(answer.recordId, 'CANDIDATE_RESPONSE', answer.answerText, answer.recordVersion),
     finalizedAnswer: answer.answerText,
-  }, resolver);
-  return { history: prior, resolver, intent: prepared.intent, expected: restrictedFollowUp(row.config, ordinal, parent.questionId), validate: prepared.validateProposal };
+  };
+  const prepared = prepareFollowUp(prior, { ...input, now, metadata }, resolver);
+  return { kind: 'FOLLOW_UP' as const, input, history: prior, resolver, intent: prepared.intent, expected: restrictedFollowUp(row.config, ordinal, parent.questionId), validate: prepared.validateProposal };
 }
 
 /** Actual owner/interview/version source reconstruction for the transaction
@@ -132,7 +134,8 @@ function preparePersistedGeneration(row: InterviewRecord, questions: QuestionRec
  * or omission. This is not provider consent or an egress permit. */
 export function resolvePersistedGenerationSources(row: InterviewRecord, questions: QuestionRecord[],
   responses: ResponseRecord[], intent: GenerationIntent, now: number): AuthoritativeSourceResolver {
-  if (!row.generationNeeded || intent.purpose !== row.generationNeeded.purpose) unavailable();
+  if (!row.generationNeeded || (intent.purpose !== row.generationNeeded.purpose &&
+      !(row.status === 'READY' && row.generationNeeded.purpose === 'START_BUNDLE' && intent.purpose === 'QUESTION'))) unavailable();
   const prepared = preparePersistedGeneration(row, questions, responses, now, {
     authenticatedUserId: String(row.userId), interviewId: intent.interviewId, operationId: intent.operationId,
     generationEpoch: intent.generationEpoch, attemptId: intent.attemptId, attemptNo: intent.attemptNo,
