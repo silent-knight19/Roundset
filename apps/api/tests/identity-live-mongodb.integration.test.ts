@@ -1077,6 +1077,8 @@ describe.skipIf(!runLive)(
       expect(auditRecord).toBeDefined();
       expect(auditRecord?.eventType).toBe('SESSION_REPLAY_DETECTED');
       expect(auditRecord?.outcome).toBe('FAILURE');
+      expect(auditRecord?.at).toEqual(revokedSession?.revokedAt);
+      expect(auditRecord?.metadata).toEqual({ tokenGeneration: 1, currentGeneration: revokedSession?.generation });
     });
 
     it('rejects replay when MongoDB clock is past idle expiry even if application clock is behind', async () => {
