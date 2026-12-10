@@ -32,8 +32,9 @@ export async function installIsolatedRetentionValidator(connection: Connection, 
   if (hello.setName !== 'rs0' || hello.isWritablePrimary !== true || !Array.isArray(hello.hosts) ||
       hello.hosts.some((h: unknown) => typeof h !== 'string' || !/^(localhost|127\.0\.0\.1):\d{1,5}$/.test(h))) throw unavailable();
   const list = await db.listCollections({ name: 'sessions' }, { maxTimeMS: 5000 }).toArray();
-  const existing = list[0]?.options;
-  if (list.length !== 1 || !existing || list[0]?.type !== 'collection') throw unavailable();
+  const item = list[0];
+  if (list.length !== 1 || !item || !('options' in item) || !item.options || item.type !== 'collection') throw unavailable();
+  const existing = item.options;
   const validator = sessionRetentionShapes();
   if (existing.validator && Object.keys(existing.validator).length > 0 &&
       JSON.stringify(existing.validator) !== JSON.stringify(validator)) throw unavailable();
@@ -42,6 +43,7 @@ export async function installIsolatedRetentionValidator(connection: Connection, 
   await db.command({ collMod: 'sessions', validator, validationLevel: 'strict', validationAction: 'error',
     writeConcern: { w: 'majority' }, maxTimeMS: 5000 });
   const [verified] = await db.listCollections({ name: 'sessions' }, { maxTimeMS: 5000 }).toArray();
-  if (JSON.stringify(verified?.options?.validator) !== JSON.stringify(validator) ||
-      verified?.options?.validationLevel !== 'strict' || verified?.options?.validationAction !== 'error') throw unavailable();
+  if (!verified || !('options' in verified) || !verified.options ||
+      JSON.stringify(verified.options.validator) !== JSON.stringify(validator) ||
+      verified.options.validationLevel !== 'strict' || verified.options.validationAction !== 'error') throw unavailable();
 }
