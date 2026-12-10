@@ -310,7 +310,7 @@ export class PrivateGroqQuestionRuntime {
       check: () => this.#check(),
       authorize: (claims, tx) => this.#authority(claims, tx),
       dispatch: (permit, prepared, body, cutoff, freshFence) =>
-        this.#dispatchAdmitted(permit, prepared, body, cutoff, freshFence),
+        this.#dispatchAdmitted(permit, { intent: prepared.intent, validateProposal: prepared.validateDetailedProposal }, body, cutoff, freshFence),
     });
     return buildEvaluationRecoveryBoundary(this.#connection, store, ports, this.#config.p2Consent, active);
   }

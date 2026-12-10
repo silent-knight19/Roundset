@@ -27,6 +27,43 @@ const proposalSchema = z.object({
 export type GroupedEvaluationInput = z.infer<typeof inputSchema>;
 export type GroupedEvaluationProposal = z.infer<typeof proposalSchema>;
 const invalid = () => new SanitizedAiError('AI_SCHEMA_INVALID', 'Grouped evaluation invalid');
+const detailSchema = z.object({
+  schemaVersion: z.literal('GroupedScoreDetails.v1'),
+  interviewId: id, completedAt: z.number().int().nonnegative(),
+  questions: z.array(z.object({
+    questionId: id,
+    scoreTenths: z.number().int().min(0).max(100),
+    criteria: z.array(RubricCriterionSchema.extend({
+      scoreTenths: z.number().int().min(0).max(100),
+      evidence: z.array(z.object({ turnId: id, quote: z.string().min(1).max(1000) }).strict()).max(5),
+    }).strict()).min(1).max(5),
+  }).strict()).min(1).max(P.maxMainQuestions),
+}).strict();
+export type GroupedScoreDetails = z.infer<typeof detailSchema>;
+export type ValidatedGroupedEvaluation = { result: FreeInterviewResultData; details?: GroupedScoreDetails };
+
+/** Storage-side consistency checks, not a replacement for checking quotes
+ * against authoritative finalized turns during proposal validation. */
+export function parseGroupedScoreDetails(raw: unknown): GroupedScoreDetails {
+  const parsed = detailSchema.safeParse(raw);
+  if (!parsed.success) throw invalid();
+  const details = parsed.data;
+  if (new Set(details.questions.map(q => q.questionId)).size !== details.questions.length) throw invalid();
+  for (const q of details.questions) {
+    if (new Set(q.criteria.map(c => c.criterion)).size !== q.criteria.length ||
+        q.criteria.reduce((n, c) => n + c.maxPoints, 0) !== 10 ||
+        q.criteria.reduce((n, c) => n + c.scoreTenths, 0) !== q.scoreTenths) throw invalid();
+    for (const c of q.criteria) {
+      if (c.scoreTenths > c.maxPoints * 10 || (c.scoreTenths > 0 && !c.evidence.length) ||
+          c.evidence.some(v => !v.quote.trim()) ||
+          new Set(c.evidence.map(v => JSON.stringify([v.turnId, v.quote]))).size !== c.evidence.length) throw invalid();
+    }
+  }
+  return details;
+}
+export function aggregateGroupedScore(details: GroupedScoreDetails): number {
+  return Math.round(details.questions.reduce((sum, q) => sum + q.scoreTenths, 0) / details.questions.length) / 10;
+}
 export function parseGroupedEvaluationInput(raw: unknown): GroupedEvaluationInput {
   const parsed = inputSchema.safeParse(raw);
   if (!parsed.success) throw invalid();
@@ -61,29 +98,38 @@ export function groupedEvidenceSufficient(input: GroupedEvaluationInput): boolea
 /** Scores main rubrics only, with evidence attributed to exact finalized turn
  * IDs. Follow-up answers may support their parent, never another main rubric.
  * This verifies source evidence and bounds, not semantic correctness of a grade. */
-export function validateGroupedEvaluation(rawInput: unknown, rawProposal: unknown): FreeInterviewResultData {
+export function validateGroupedEvaluationDetails(rawInput: unknown, rawProposal: unknown): ValidatedGroupedEvaluation {
   const input = parseGroupedEvaluationInput(rawInput);
   if (!groupedEvidenceSufficient(input))
-    return FreeInterviewResultDataSchema.parse({ status: 'INSUFFICIENT_EVIDENCE', overallScore: null });
+    return { result: FreeInterviewResultDataSchema.parse({ status: 'INSUFFICIENT_EVIDENCE', overallScore: null }) };
   const parsed = proposalSchema.safeParse(rawProposal);
   if (!parsed.success || parsed.data.questions.length !== input.questions.length ||
       new Set(parsed.data.questions.map(q => q.questionId)).size !== input.questions.length) throw invalid();
-  let sum = 0;
+  const questions: GroupedScoreDetails['questions'] = [];
   for (const main of input.questions) {
     const proposed = parsed.data.questions.find(q => q.questionId === main.questionId);
     if (!proposed || proposed.criteria.length !== main.rubric.length ||
         new Set(proposed.criteria.map(c => c.criterion)).size !== main.rubric.length) throw invalid();
     const sources = new Map([main.mainAnswer!, ...main.followUps].map(a => [a.turnId, a.answerText]));
+    const criteria: GroupedScoreDetails['questions'][number]['criteria'] = [];
     for (const criterion of main.rubric) {
       const score = proposed.criteria.find(c => c.criterion === criterion.criterion);
       if (!score || score.scoreTenths > criterion.maxPoints * 10 ||
           (score.scoreTenths > 0 && score.evidence.length === 0) ||
           new Set(score.evidence.map(e => JSON.stringify([e.turnId, e.quote]))).size !== score.evidence.length ||
           score.evidence.some(e => !e.quote.trim() || !sources.get(e.turnId)?.includes(e.quote))) throw invalid();
-      sum += score.scoreTenths;
+      criteria.push({ ...criterion, scoreTenths: score.scoreTenths, evidence: score.evidence });
     }
+    questions.push({ questionId: main.questionId, scoreTenths: criteria.reduce((n, c) => n + c.scoreTenths, 0), criteria });
   }
-  return FreeInterviewResultDataSchema.parse({ status: 'AVAILABLE', overallScore: Math.round(sum / input.questions.length) / 10 });
+  const details = parseGroupedScoreDetails({ schemaVersion: 'GroupedScoreDetails.v1',
+    interviewId: input.interviewId, completedAt: input.completedAt, questions });
+  return { result: FreeInterviewResultDataSchema.parse({ status: 'AVAILABLE', overallScore: aggregateGroupedScore(details) }), details };
+}
+
+/** The existing aggregate-only interface remains unchanged. */
+export function validateGroupedEvaluation(rawInput: unknown, rawProposal: unknown): FreeInterviewResultData {
+  return validateGroupedEvaluationDetails(rawInput, rawProposal).result;
 }
 
 export const GROUPED_EVALUATION_TEMPLATE_V1 = 'Grade only the supplied trusted rubric criteria. ' +
@@ -180,10 +226,11 @@ export function prepareGroupedEvaluation(input: {
   }, resolver);
   if (proof.canonicalDataClasses.join(',') !== 'USER_TRANSCRIPT' ||
       Buffer.byteLength(JSON.stringify(proof.flattenedMessages)) > input.maxContextBytes) throw invalid();
-  return { intent, requestIdentity: proof.requestIdentity,
-    validateProposal(raw: unknown, now: number) {
-      if (!Number.isSafeInteger(now) || now < input.now || now >= cutoff)
-        throw new SanitizedAiError('AI_TIMEOUT', 'Evaluation deadline exhausted');
-      return validateGroupedEvaluation(snapshot, raw);
-    } };
+  const validateDetailedProposal = (raw: unknown, now: number) => {
+    if (!Number.isSafeInteger(now) || now < input.now || now >= cutoff)
+      throw new SanitizedAiError('AI_TIMEOUT', 'Evaluation deadline exhausted');
+    return validateGroupedEvaluationDetails(snapshot, raw);
+  };
+  return { intent, requestIdentity: proof.requestIdentity, validateDetailedProposal,
+    validateProposal(raw: unknown, now: number) { return validateDetailedProposal(raw, now).result; } };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateGroupedEvaluation, parseGroupedEvaluationInput, prepareGroupedEvaluation, groupedRubricContext, GROUPED_EVALUATION_TEMPLATE_V1, GROUPED_EVALUATION_TEMPLATE_V2 } from '../src/modules/evaluation/grouped.js';
+import { validateGroupedEvaluation, validateGroupedEvaluationDetails, parseGroupedScoreDetails, parseGroupedEvaluationInput, prepareGroupedEvaluation, groupedRubricContext, GROUPED_EVALUATION_TEMPLATE_V1, GROUPED_EVALUATION_TEMPLATE_V2 } from '../src/modules/evaluation/grouped.js';
 import { PHASE4_ALLOWED_PURPOSES, type SourceDescriptor } from '../src/modules/ai/contracts.js';
 import { DeterministicFakeSourceResolver } from '../src/modules/ai/provenance.js';
 import { restrictedQuestion } from '../src/modules/ai/rubrics/restricted.js';
@@ -48,6 +48,21 @@ function preparationFixture() {
 describe('grouped restricted evaluation', () => {
   it('attributes follow-up evidence to its parent and equally averages main rubrics', () => {
     expect(validateGroupedEvaluation(input, proposal)).toEqual({ status: 'AVAILABLE', overallScore: 7.3 });
+  });
+  it('retains canonical main-question and rubric order, exact evidence, and aggregate parity', () => {
+    const detail = validateGroupedEvaluationDetails(input, { ...proposal, questions: [p2, { ...p1, criteria: [...p1.criteria].reverse() }] });
+    expect(detail.result).toEqual({ status: 'AVAILABLE', overallScore: 7.3 });
+    expect(detail.details).toMatchObject({ schemaVersion: 'GroupedScoreDetails.v1', interviewId: 'interview', completedAt: 100,
+      questions: [{ questionId: 'q1', scoreTenths: 100, criteria: [
+        { ...rubric[0], ...p1.criteria[0] }, { ...rubric[1], ...p1.criteria[1] },
+      ] }, { questionId: 'q2', scoreTenths: 45 }] });
+    expect(parseGroupedScoreDetails(detail.details)).toEqual(detail.details);
+    expect(validateGroupedEvaluationDetails({ ...input, questions: [{ ...q2, mainAnswer: null }] }, proposal))
+      .toEqual({ result: { status: 'INSUFFICIENT_EVIDENCE', overallScore: null } });
+    const corrupt = structuredClone(detail.details!);
+    corrupt.questions[0]!.scoreTenths = 99;
+    expect(() => parseGroupedScoreDetails(corrupt)).toThrow();
+    expect(() => parseGroupedScoreDetails({ ...detail.details, modelAnswer: 'unapproved field' })).toThrow();
   });
   it('rejects cross-main evidence even when quote exists in another answer', () => {
     const bad = { ...p1, criteria: [p1.criteria[0], { criterion: 'edge_cases', scoreTenths: 50,

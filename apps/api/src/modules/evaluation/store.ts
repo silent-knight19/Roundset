@@ -3,6 +3,7 @@ import type { ClientSession, Connection } from 'mongoose';
 import { z } from 'zod';
 import { FreeInterviewResultDataSchema, type FreeInterviewResultData } from '@roundset/contracts';
 import { SanitizedAiError } from '../ai/contracts.js';
+import { parseGroupedScoreDetails, aggregateGroupedScore, type GroupedScoreDetails } from './grouped.js';
 
 const id = z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/);
 const time = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 90000);
@@ -16,6 +17,7 @@ interface EvaluationRecord extends CompletedEvaluationScope {
   idempotencyKey: string; expectedVersion: number; deadlineAt: number; claimedAt: number;
   admittedAttemptId?: string; admittedStateVersion?: number; sendStateVersion?: number;
   committedAt?: number; result: FreeInterviewResultData;
+  scoreDetails?: GroupedScoreDetails;
 }
 export type EvaluationClaimResult =
   | { kind: 'CLAIMED'; operationId: string; deadlineAt: number }
@@ -184,9 +186,15 @@ export class DurableEvaluationStore {
    * The original claim binding is immutable. No stale/future score can publish.
    * An expired claim may only close as UNAVAILABLE. */
   async publishInTransaction(scopeRaw: CompletedEvaluationScope, operationId: string,
-    resultRaw: unknown, session: ClientSession, attemptId?: string): Promise<boolean> {
+    resultRaw: unknown, session: ClientSession, attemptId?: string, detailsRaw?: unknown): Promise<boolean> {
     const now = this.#check(session); const scope = parseScope(scopeRaw);
     const result = terminal(resultRaw);
+    // Retaining detailed private evidence is a fixture-only candidate until
+    // privacy lifecycle/retention and live publication policy are approved.
+    const details = detailsRaw === undefined ? undefined : parseGroupedScoreDetails(detailsRaw);
+    if (details && (!this.#fixture || result.status !== 'AVAILABLE' ||
+        details.interviewId !== scope.interviewId || details.completedAt !== scope.completedAt ||
+        aggregateGroupedScore(details) !== result.overallScore)) throw conflict();
     const row = await this.rows.findOne({ _id: this.key(scope.interviewId), userId: scope.userId,
       operationId, completedAt: scope.completedAt, generationEpoch: scope.generationEpoch,
       claimNonce: scope.claimNonce }, { session });
@@ -194,12 +202,16 @@ export class DurableEvaluationStore {
         scope.stateVersion !== (row.sendStateVersion ?? row.admittedStateVersion ?? row.stateVersion) ||
         attemptId !== row.admittedAttemptId ||
         (result.status === 'AVAILABLE' && row.admittedAttemptId === undefined)) return false;
-    if (row.result.status !== 'PENDING') return JSON.stringify(terminal(row.result)) === JSON.stringify(result);
+    if (details && (row.sendStateVersion === undefined || !attemptId)) return false;
+    if (row.result.status !== 'PENDING') return JSON.stringify(terminal(row.result)) === JSON.stringify(result) &&
+      JSON.stringify(row.scoreDetails) === JSON.stringify(details);
+    if (row.scoreDetails !== undefined) throw conflict();
     const write = await this.rows.updateOne({ _id: row._id, operationId, userId: scope.userId,
       'result.status': 'PENDING', generationEpoch: scope.generationEpoch, claimNonce: scope.claimNonce,
       stateVersion: row.stateVersion, ...(row.admittedAttemptId === undefined ? { admittedAttemptId: { $exists: false } }
         : { admittedAttemptId: row.admittedAttemptId, admittedStateVersion: row.admittedStateVersion }),
-      ...(row.sendStateVersion === undefined ? { sendStateVersion: { $exists: false } } : { sendStateVersion: row.sendStateVersion }) }, { $set: { result, committedAt: now } }, { session });
+      ...(row.sendStateVersion === undefined ? { sendStateVersion: { $exists: false } } : { sendStateVersion: row.sendStateVersion }),
+      scoreDetails: { $exists: false } }, { $set: { result, committedAt: now, ...(details ? { scoreDetails: details } : {}) } }, { session });
     return write.modifiedCount === 1;
   }
   /** Owner-scoped aggregate only; caller must authorize the current completed
@@ -207,7 +219,7 @@ export class DurableEvaluationStore {
   async resultForOwner(userId: string, interviewId: string, session?: ClientSession): Promise<FreeInterviewResultData> {
     this.#check(session);
     if (!id.safeParse(userId).success || !id.safeParse(interviewId).success) throw denied();
-    const row = await this.rows.findOne({ _id: this.key(interviewId), userId }, { session });
+    const row = await this.rows.findOne({ _id: this.key(interviewId), userId }, { session, projection: { result: 1 } });
     return FreeInterviewResultDataSchema.parse(row ? { status: row.result.status, overallScore: row.result.overallScore } : pending());
   }
 }
