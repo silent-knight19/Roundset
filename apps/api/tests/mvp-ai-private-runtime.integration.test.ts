@@ -20,6 +20,9 @@ import { GROUPED_EVALUATION_TEMPLATE_V1, groupedRubricContext, type GroupedEvalu
 import { buildEvaluationRecoveryBoundary, type PrivateEvaluationPorts, type CompletedEvaluationState } from '../src/modules/evaluation/service.js';
 import type { CompletedEvaluationClaimSnapshot } from '../src/modules/ai/privateAdmission.js';
 import { UnauthorizedError } from '../src/core/errors.js';
+import request from 'supertest';
+import { createApp } from '../src/app.js';
+import { loadEnv } from '../src/config/env.js';
 
 const exec = promisify(execFile);
 const ci = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY === 'silent-knight19/Roundset';
@@ -212,6 +215,52 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(await conn.db!.collection('questions').countDocuments({ interviewId: f.row.interviewId })).toBe(0);
     await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
     expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it('exposes only conservative aggregate capacity to a freshly authorized fixture admin', async () => {
+    const f = await setup(), candidate = await setup();
+    const env = loadEnv({ NODE_ENV: 'test', WEB_ORIGIN: 'http://localhost:5173' });
+    const authenticate = async (raw: string | undefined) => {
+      if (raw === 'Bearer synthetic-admin') return f.claims;
+      if (raw === 'Bearer synthetic-candidate') return candidate.claims;
+      throw new UnauthorizedError();
+    };
+    const app = createApp({ env, aiCapacityFixture: { ledger: f.ledger, authenticate } });
+    const endpoint = '/api/v1/admin/ai/capacity';
+    const get = (bearer = 'synthetic-admin') => request(app).get(endpoint).set('Authorization', 'Bearer ' + bearer);
+    expect((await request(createApp({ env })).get(endpoint)).status).toBe(404);
+    expect((await request(app).get(endpoint)).status).toBe(401);
+    expect((await get()).status).toBe(403);
+    await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { role: 'ADMIN' } });
+    expect((await get('synthetic-candidate')).status).toBe(403);
+    expect((await get().set('Sec-Fetch-Site', 'cross-site')).status).toBe(403);
+    expect((await get().query({ accountId: candidate.c.budget.accountId })).status).toBe(400);
+    const now = Date.now();
+    const permit = await f.ledger.admit(async () => ({ attemptId: randomUUID(), operationId: randomUUID(), attemptNo: 1,
+      interviewId: randomUUID(), generationEpoch: 1, claimNonce: randomUUID(), stateVersion: 1,
+      requestIdentity: 'a'.repeat(32), dataClasses: ['SYNTHETIC'], inputTokenUpperBound: 100,
+      maxOutputTokens: 100, deadlineAt: now + 60000 }));
+    await f.ledger.claimSyntheticSend(permit);
+    await f.ledger.markUnknown(permit);
+    const response = await get();
+    expect(response.status).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.body.data).toEqual({
+      provider: 'GROQ', candidateOnly: true, capacityFrozen: false, measuredAt: expect.any(String),
+      minute: { requests: 1, tokens: 200, requestLimit: 10, tokenLimit: 100000 },
+      day: { requests: 1, tokens: 200, requestLimit: 100, tokenLimit: 1000000 },
+      concurrency: { occupied: 1, limit: 4, unresolvedSends: 1 },
+    });
+    for (const secret of [f.claims.sub, f.claims.sid, permit.attemptId, permit.permitId, f.c.budget.accountId])
+      expect(JSON.stringify(response.body)).not.toContain(secret);
+    await f.ledger.settleKnown(permit, 50);
+    expect((await get()).body.data).toMatchObject({ minute: { requests: 1, tokens: 200 }, concurrency: { occupied: 0, unresolvedSends: 0 } });
+    await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { role: 'CANDIDATE' } });
+    expect((await get()).status).toBe(403);
+    await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { role: 'ADMIN' } });
+    await getSessionModel(conn).updateOne({ sessionId: f.claims.sid }, { $set: { status: 'REVOKED' } });
+    expect((await get()).status).toBe(401);
+    expect(f.transport).not.toHaveBeenCalled();
   }, 30000);
 
   it('budget rejection rolls back real P2 user/session and interview attempt writes', async () => {

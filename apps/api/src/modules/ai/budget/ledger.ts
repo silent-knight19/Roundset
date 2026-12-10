@@ -3,6 +3,11 @@ import type { ClientSession, Connection } from 'mongoose';
 import { z } from 'zod';
 import { SanitizedAiError } from '../contracts.js';
 import { runAiTransaction } from '../transaction.js';
+import { runAuthTransaction } from '../../auth/transaction.js';
+import { fenceAuthorizedMutation } from '../../auth/authorizationFence.js';
+import { getUserModel } from '../../identity/models/index.js';
+import type { AccessTokenPayload } from '../../auth/session/types.js';
+import { ForbiddenError } from '../../../core/errors.js';
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 const positive = z.number().int().min(1).max(1_000_000_000);
@@ -134,6 +139,27 @@ class ProviderBudgetRepository {
     // Retain charges through the latest possible send, not only admission time.
     return account.entries.filter(e => e.chargeThrough > now - DAY ||
       (this.mode === 'RUNTIME' && e.active && e.sendClaimed === true));
+  }
+  /** Same windows as admission. These are conservative charged amounts,
+   * not billed usage or provider-side quota telemetry. No row identifiers. */
+  async capacityProjection(session: ClientSession) {
+    this.assertContext();
+    if (!session.inTransaction()) throw invalid();
+    const account = await this.accounts.findOne({ _id: this.accountKey }, { session, maxTimeMS: 5000 });
+    if (!account || JSON.stringify(account.config) !== JSON.stringify(this.config) ||
+        !Array.isArray(account.entries) || account.entries.length > 10000) throw denied();
+    const now = this.time();
+    const day = this.entries(account, now);
+    const unresolved = (e: WindowEntry) => this.mode === 'RUNTIME' && e.active && e.sendClaimed === true;
+    const minute = day.filter(e => e.chargeThrough > now - MINUTE || unresolved(e));
+    const sum = (items: WindowEntry[]) => items.reduce((n, e) => n + e.tokens, 0);
+    const active = day.filter(e => e.active && (e.leaseUntil > now || unresolved(e))).length;
+    const limit = this.config.limits;
+    return { provider: 'GROQ' as const, candidateOnly: true as const, capacityFrozen: account.capacityFrozen === true,
+      measuredAt: new Date(now).toISOString(), minute: { requests: minute.length, tokens: sum(minute),
+        requestLimit: limit.rpm, tokenLimit: limit.tpm },
+      day: { requests: day.length, tokens: sum(day), requestLimit: limit.rpd, tokenLimit: limit.tpd },
+      concurrency: { occupied: active, limit: limit.concurrency, unresolvedSends: day.filter(unresolved).length } };
   }
   private async writeAccount(account: Account, entries: WindowEntry[], now: number, session: ClientSession) {
     const written = await this.accounts.updateOne({ _id: this.accountKey, version: account.version },
@@ -443,6 +469,18 @@ export class RuntimeProviderBudgetLedger {
     this.#settlementContext();
     if (!this.#fixture && process.env.ROUNDSET_GROQ_RECONCILIATION_READ_ENABLED !== 'true') throw invalid();
     return this.#repository.listUnresolved(limit);
+  }
+  /** Isolated dashboard candidate only. The authenticated caller is
+   * reauthorized against the current DB role in the same transaction.
+   * Evidence expiry does not make troubleshooting capacity impossible. */
+  async readFixtureCapacityForAdmin(claims: AccessTokenPayload) {
+    this.#settlementContext();
+    if (!this.#fixture || process.env.NODE_ENV !== 'test') throw invalid();
+    return runAuthTransaction(this.#connection, async session => {
+      await fenceAuthorizedMutation(this.#connection, claims, session, null);
+      if (!(await getUserModel(this.#connection).exists({ _id: claims.sub, role: 'ADMIN', accountStatus: 'ACTIVE' }).session(session).exec())) throw new ForbiddenError();
+      return this.#repository.capacityProjection(session);
+    });
   }
   markUnknown(binding: PermitBinding) { this.#settlementContext(); return this.#repository.markUnknown(binding); }
   cancelBeforeSend(binding: PermitBinding) { this.#settlementContext(); return this.#repository.cancelBeforeSend(binding); }
