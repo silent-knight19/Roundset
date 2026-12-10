@@ -6,7 +6,7 @@ describe('isolated PDF candidate', () => {
   const fixture: PremiumReportCandidate = {
     schemaVersion: 'PremiumReportCandidate.v1', interviewId: 'fixture', completedAt: '2026-12-10T10:00:00.000Z',
     overallScore: 7.5, scoringPolicy: 'MAIN_QUESTIONS_WITH_FOLLOW_UP_EVIDENCE',
-    transcript: [{ questionId: 'q', turnId: 't', parentQuestionId: null, question: 'Literal (question) \\ text',
+    transcript: [{ questionId: 'q', turnId: 't', parentQuestionId: null, scoredQuestionId: 'q', annotations: [{ criterion: 'correctness', quote: 'Synthetic' }], question: 'Literal (question) \\ text',
       askedAt: '2026-12-10T09:00:00.000Z', answer: 'Synthetic café\n' + 'a'.repeat(6000), answeredAt: null }],
     scores: [{ questionId: 'q', score: 7.5, modelAnswer: 'Example', modelAnswerSource: 'RESTRICTED_REFERENCE_V1',
       criteria: [{ criterion: 'correctness', requirement: 'Explain behavior', score: 7.5, maxScore: 10,

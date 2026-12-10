@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import express from 'express';
-import { ReportCandidateService } from '../src/modules/evaluation/reportCandidate.js';
+import { ReportCandidateService, buildReportCandidate } from '../src/modules/evaluation/reportCandidate.js';
 import { renderReportPdfCandidate } from '../src/modules/evaluation/reportPdfCandidate.js';
 import { createReportCandidateRouter } from '../src/routes/reportCandidate.js';
 import { grantModel } from '../src/modules/entitlements/grants.js';
@@ -539,7 +539,9 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     const report = await get();
     expect(report.status).toBe(200);
     expect(report.body.data).toMatchObject({ overallScore: 10, transcript: [{ turnId: e.turnId,
-      answer: 'Use a unique key and replay the stored outcome; reject conflicting payloads.' }],
+      answer: 'Use a unique key and replay the stored outcome; reject conflicting payloads.',
+      scoredQuestionId: e.questionId, annotations: [{ criterion: 'correctness', quote: 'unique key' },
+        { criterion: 'edge_cases', quote: 'reject conflicting payloads' }] }],
       scores: [{ questionId: e.questionId, score: 10, modelAnswerSource: 'RESTRICTED_REFERENCE_V1',
         criteria: [{ improvement: null }, { improvement: null }] }] });
     expect(report.body.data.scores[0].modelAnswer).toContain('idempotency key');
@@ -562,6 +564,25 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect((await get()).status).toBe(403);
     await grants.updateOne({ _id: grant._id }, { $set: { plan: 'VIP', endsAt: null } });
     expect((await get()).status).toBe(200);
+    await runAuthTransaction(conn, async tx => {
+      const row = await store.get(f.claims.sub, f.row.interviewId, tx);
+      const qs = await store.questions(f.claims.sub, f.row.interviewId, tx);
+      const rs = await store.responses(f.claims.sub, f.row.interviewId, tx);
+      const details = await e.evaluationStore.reportDetailsForFixture(f.claims.sub, f.row.interviewId,
+        e.completed, row.generationEpoch, tx);
+      if (!details) throw Error('expected score details');
+      const weak = structuredClone(details);
+      weak.questions[0]!.scoreTenths = 75;
+      weak.questions[0]!.criteria[1]!.scoreTenths = 25;
+      const projected = buildReportCandidate(row, e.completed, qs, rs, weak);
+      expect(projected.overallScore).toBe(7.5);
+      expect(projected.scores[0]!.criteria[1]!.improvement).toContain('simultaneous retries');
+      weak.questions[0]!.criteria[1]!.evidence[0]!.quote = 'Not in the candidate answer';
+      expect(() => buildReportCandidate(row, e.completed, qs, rs, weak)).toThrow();
+      expect(() => buildReportCandidate({ ...row, status: 'TERMINATED_INTEGRITY' },
+        e.completed, qs, rs, details)).toThrow();
+      expect(() => buildReportCandidate(row, e.completed, qs, [{ ...rs[0]!, turnId: 'wrong-turn' }], details)).toThrow();
+    });
     // An aggregate-only historical result is not reconstructed or rescored.
     await conn.db!.collection('evaluations').updateOne({ interviewId: f.row.interviewId }, { $unset: { scoreDetails: '' } });
     expect((await get()).status).toBe(409);

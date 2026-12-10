@@ -32,6 +32,26 @@ const examples: Readonly<Record<string, string>> = Object.freeze({
   race_testing: 'Coordinate concurrent requests with a barrier so both contend for the same last slot. Assert exactly one success and one documented denial, then inspect the durable resource, counters and ledger for one effect and no partial loser writes.',
   failure_testing: 'Inject a timeout or lost acknowledgement after the possible commit. Retry with the same operation identity and inspect the durable receipt and side effects. Verify committed outcomes replay once and uncommitted operations recover without duplicate effects.',
 });
+// Concrete, criterion-specific coaching for the frozen catalog. An unmet
+// score does not establish that a particular concept was absent; phrase each
+// suggestion as a goal to verify, not an invented diagnosis.
+const coaching: Readonly<Record<string, readonly [string, string]>> = Object.freeze({
+  idempotency: ['Explain exactly how the request key is scoped and how a committed result is replayed.', 'Walk through two simultaneous retries, a conflicting payload under the same key, and a lost commit acknowledgement.'],
+  validation: ['Separate structural validation from authorization and state-dependent business validation.', 'Give a malformed input and an unknown-field example; explain why both fail before the mutation.'],
+  pagination: ['Show the stable sort, cursor fields and lexicographic query predicate.', 'Explain tie-breaking and what happens when new records are inserted between pages.'],
+  atomicity: ['Describe the conditional database write or uniqueness constraint and how its result selects the winner.', 'Walk through two writers observing the same state and reconciliation after an unknown commit outcome.'],
+  backpressure: ['State concrete concurrency and queue bounds and how incoming work is admitted.', 'Describe the full-queue response, cancellation and recovery when workers fail.'],
+  deadlines: ['Propagate one absolute deadline and derive remaining time before each asynchronous operation.', 'Explain cancellation and how a publication fence rejects an obsolete late result.'],
+  uniqueness: ['Specify the canonical identity and the database unique index that enforces it.', 'Explain how duplicate-key races and pre-existing duplicates during migration are handled.'],
+  indexing: ['Relate equality, sort and range ordering to the actual query and index.', 'Compare execution statistics on differing selectivities and account for index write and storage cost.'],
+  consistency: ['Identify the invariant and the exact set of records that must commit together.', 'Explain transaction abort, competing versions and reconciliation after an ambiguous outcome.'],
+  invalidation: ['Explain the ordering of the database commit and cache invalidation or version update.', 'Walk through an old read attempting to repopulate the cache after a newer write.'],
+  stampede: ['Explain how one refresh is selected and how waiting work is bounded.', 'Describe lock timeout, leader failure and safe retry or stale-serving behavior.'],
+  isolation: ['Explain ownership-aware cache keys and server-side authorization before reading cached data.', 'Describe permission revocation and why a prior cache hit cannot substitute for current access checks.'],
+  boundaries: ['List valid and invalid equivalence classes, including the exact maximum and adjacent inputs.', 'Include malformed, unknown and multibyte inputs and assert that rejected cases cause no mutation.'],
+  race_testing: ['Describe a barrier that makes two operations compete for the same last slot.', 'Verify durable counters, receipts and resource state, including the losing operation and absence of partial writes.'],
+  failure_testing: ['Describe how to inject a lost acknowledgement after the possible database commit.', 'Retry the same operation identity and verify replay, no duplicate effect and recovery of genuinely uncommitted work.'],
+});
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const validDate = (d: Date) => Number.isFinite(d.getTime());
 
@@ -77,8 +97,9 @@ export function buildReportCandidate(row: InterviewRecord, completedAt: number,
     const expected = restrictedQuestion(row.config, index);
     if (!same(q.proposal, expected)) throw invalid();
     const d = details.questions[index];
-    const example = examples[expected.expectedConcepts[0] ?? ''];
-    if (!d || d.questionId !== q.questionId || !example || !byTurn.has(q.turnId) ||
+    const concept = expected.expectedConcepts[0] ?? '';
+    const example = examples[concept], tips = coaching[concept];
+    if (!d || d.questionId !== q.questionId || !example || !tips || !byTurn.has(q.turnId) ||
         d.criteria.length !== expected.scoringRubric.length) throw invalid();
     const related = transcript.filter(t => t.questionId === q.questionId || t.parentQuestionId === q.questionId);
     const criteria = d.criteria.map((c, i) => {
@@ -88,7 +109,7 @@ export function buildReportCandidate(row: InterviewRecord, completedAt: number,
       return { criterion: c.criterion, requirement: c.description, score: c.scoreTenths / 10,
         maxScore: c.maxPoints, evidence: c.evidence.map(e => ({ turnId: e.turnId, quote: e.quote })),
         improvement: c.scoreTenths < c.maxPoints * 10
-          ? 'Strengthen this criterion: ' + c.description + ' Compare your answer with the reference approach.'
+          ? (tips[c.criterion === 'correctness' ? 0 : 1] ?? c.description)
           : null };
     });
     return { questionId: q.questionId, score: d.scoreTenths / 10, criteria,
@@ -96,7 +117,13 @@ export function buildReportCandidate(row: InterviewRecord, completedAt: number,
   });
   return { schemaVersion: 'PremiumReportCandidate.v1' as const, interviewId: row.interviewId,
     completedAt: new Date(completedAt).toISOString(), overallScore: aggregateGroupedScore(details),
-    transcript, scores, scoringPolicy: 'MAIN_QUESTIONS_WITH_FOLLOW_UP_EVIDENCE' as const };
+    transcript: transcript.map(t => {
+      const score = scores.find(s => s.questionId === (t.parentQuestionId ?? t.questionId));
+      if (!score) throw invalid();
+      return { ...t, scoredQuestionId: score.questionId,
+        annotations: score.criteria.flatMap(c => c.evidence.filter(e => e.turnId === t.turnId)
+          .map(e => ({ criterion: c.criterion, quote: e.quote }))) };
+    }), scores, scoringPolicy: 'MAIN_QUESTIONS_WITH_FOLLOW_UP_EVIDENCE' as const };
 }
 export type PremiumReportCandidate = ReturnType<typeof buildReportCandidate>;
 

@@ -21,7 +21,8 @@ export function renderReportPdfCandidate(report: PremiumReportCandidate): Buffer
   for (const t of report.transcript) {
     blocks.push('', (t.parentQuestionId ? 'Follow-up: ' : 'Question: ') + t.question,
       'Turn: ' + t.turnId + ' | Asked: ' + t.askedAt, 'Answer: ' + (t.answer ?? '[Unanswered]'),
-      'Answered: ' + (t.answeredAt ?? 'Not answered'));
+      'Answered: ' + (t.answeredAt ?? 'Not answered'), 'Scored question: ' + t.scoredQuestionId);
+    for (const a of t.annotations) blocks.push('Annotation (' + a.criterion + '): ' + a.quote);
   }
   blocks.push('', 'Question scores and reference answers');
   for (const s of report.scores) {
