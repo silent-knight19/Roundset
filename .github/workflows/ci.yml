@@ -99,3 +99,37 @@ jobs:
         run: |
           npm ls sharp @huggingface/transformers kokoro-js
           node --input-type=module -e 'import sharp from "sharp"; import {env} from "@huggingface/transformers"; const result=await sharp({create:{width:2,height:2,channels:3,background:"white"}}).png().toBuffer(); if(result.length===0||!env||sharp.versions.sharp!=="0.35.5")throw Error("Patched dependency smoke test failed"); console.log("sharp version:",sharp.versions.sharp)'
+
+  session-retention-rehearsal:
+    name: Isolated session retention migration rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+      - run: npm ci
+      - name: Start fresh disposable replica set
+        run: |
+          docker run -d --name roundset-retention-mongo -p 127.0.0.1:27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec roundset-retention-mongo mongosh --quiet --eval 'quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)'; then break; fi
+            sleep 2
+          done
+          docker exec roundset-retention-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
+          for i in $(seq 1 30); do
+            if docker exec roundset-retention-mongo mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)'; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Rehearse bounded migration and native MongoDB validator
+        env:
+          RUN_SESSION_RETENTION_REHEARSAL: "true"
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/roundset_test?replicaSet=rs0
+        run: npm run --workspace=@roundset/contracts build && npx --no-install vitest run apps/api/tests/session-retention-rehearsal.integration.test.ts
+      - name: Remove disposable rehearsal database
+        if: always()
+        run: |
+          if docker inspect roundset-retention-mongo >/dev/null 2>&1; then docker rm -f -v roundset-retention-mongo; fi
