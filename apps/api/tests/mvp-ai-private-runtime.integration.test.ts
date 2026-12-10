@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import express from 'express';
+import { ReportCandidateService } from '../src/modules/evaluation/reportCandidate.js';
+import { renderReportPdfCandidate } from '../src/modules/evaluation/reportPdfCandidate.js';
+import { createReportCandidateRouter } from '../src/routes/reportCandidate.js';
+import { grantModel } from '../src/modules/entitlements/grants.js';
+import { InProcessFloodShedder } from '../src/modules/auth/rate-limit/flood-shedder.js';
+import { createErrorHandler } from '../src/core/errors.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
@@ -497,6 +504,70 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     const stranger = await setup();
     await expect(e.boundary.result(stranger.claims, f.row.interviewId)).rejects.toThrow();
     expect(await conn.db!.collection('generationAttempts').countDocuments({ accountId: f.c.budget.accountId })).toBe(2);
+  }, 30000);
+
+  it('unlocks an existing evaluated report for current paid/VIP grants and protects JSON and PDF', async () => {
+    const f = await setup(), e = await completedFixture(f);
+    f.transport.mockImplementationOnce(async () => e.response());
+    await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
+    const svc = await ReportCandidateService.createFixture(conn);
+    const app = express();
+    const stranger = await setup();
+    app.use('/api/v1', createReportCandidateRouter({ service: svc, allowedOrigin: 'https://roundset.example.test',
+      admission: new InProcessFloodShedder(), authenticate: async raw => {
+        if (raw === 'Bearer fixture-owner') return f.claims;
+        if (raw === 'Bearer fixture-stranger') return stranger.claims;
+        throw new UnauthorizedError();
+      } }));
+    app.use(createErrorHandler());
+    const get = (suffix = '', token = 'fixture-owner', id = f.row.interviewId) =>
+      request(app).get('/api/v1/interviews/' + id + '/report' + suffix).set('Authorization', 'Bearer ' + token);
+    const deny = await get();
+    expect(deny.status).toBe(403);
+    expect(deny.body.error.code).toBe('PREMIUM_REQUIRED');
+    expect(deny.headers['cache-control']).toBe('no-store');
+    expect(JSON.stringify(deny.body)).not.toContain('unique key');
+    expect((await get('.pdf')).status).toBe(403);
+    expect((await get('', 'invalid')).status).toBe(401);
+    const grants = grantModel(conn);
+    const grant = await grants.create({ userId: f.row.userId, grantId: randomUUID(),
+      plan: 'PAID_250', startsAt: new Date(), endsAt: new Date(Date.now() + 60000), revokedAt: null });
+    await grants.create({ userId: stranger.row.userId, grantId: randomUUID(),
+      plan: 'VIP', startsAt: new Date(), endsAt: null, revokedAt: null });
+    expect((await get('', 'fixture-stranger')).status).toBe(404);
+    expect((await get('.pdf', 'fixture-stranger')).status).toBe(404);
+    const report = await get();
+    expect(report.status).toBe(200);
+    expect(report.body.data).toMatchObject({ overallScore: 10, transcript: [{ turnId: e.turnId,
+      answer: 'Use a unique key and replay the stored outcome; reject conflicting payloads.' }],
+      scores: [{ questionId: e.questionId, score: 10, modelAnswerSource: 'RESTRICTED_REFERENCE_V1',
+        criteria: [{ improvement: null }, { improvement: null }] }] });
+    expect(report.body.data.scores[0].modelAnswer).toContain('idempotency key');
+    expect(JSON.stringify(report.body)).not.toContain('claimNonce');
+    const pdf = await get('.pdf');
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers['content-type']).toContain('application/pdf');
+    expect(pdf.headers['content-disposition']).toContain('attachment');
+    expect(pdf.headers['cache-control']).toBe('no-store');
+    expect(Buffer.isBuffer(pdf.body)).toBe(true);
+    expect(pdf.body.toString('ascii')).toContain('Overall score: 10.0/10');
+    expect(pdf.body).toEqual(renderReportPdfCandidate(report.body.data));
+    expect((await get('?unexpected=1')).status).toBe(400);
+    expect((await get().set('Origin', 'https://evil.example.test')).status).toBe(403);
+    await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
+    expect((await get()).status).toBe(403);
+    expect((await get('.pdf')).status).toBe(403);
+    await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: null, startsAt: new Date(Date.now() - 60000),
+      endsAt: new Date(Date.now() - 1000) } });
+    expect((await get()).status).toBe(403);
+    await grants.updateOne({ _id: grant._id }, { $set: { plan: 'VIP', endsAt: null } });
+    expect((await get()).status).toBe(200);
+    // An aggregate-only historical result is not reconstructed or rescored.
+    await conn.db!.collection('evaluations').updateOne({ interviewId: f.row.interviewId }, { $unset: { scoreDetails: '' } });
+    expect((await get()).status).toBe(409);
+    expect((await get('.pdf')).status).toBe(409);
+    expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+    expect(f.transport).toHaveBeenCalledTimes(2);
   }, 30000);
 
   it('insufficient evidence commits without another admission or provider dispatch', async () => {
