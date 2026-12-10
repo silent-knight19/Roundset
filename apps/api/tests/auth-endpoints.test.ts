@@ -119,7 +119,7 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       };
       vi.spyOn(SessionModel, 'findOne').mockResolvedValue(active as unknown as SessionDocument);
       vi.spyOn(UserModel, 'findById').mockResolvedValue({ _id: userId, accountStatus: 'ACTIVE', sessionEpoch: 1 } as unknown as UserDocument);
-      const marker = { ...active, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: now };
+      const marker = { ...active, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: now, replayAuditState: 'PENDING' };
       const revoke = vi.spyOn(SessionModel, 'findOneAndUpdate').mockResolvedValue(marker as unknown as SessionDocument);
       const audit = vi.spyOn(SecurityAuditEventModel, 'create').mockRejectedValueOnce(new Error('audit unavailable'))
         .mockResolvedValue({} as unknown as SecurityAuditEventDocument);
@@ -131,13 +131,15 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       expect(revoke).toHaveBeenCalledOnce();
       // Reconciliation uses explicit primary-majority Mongoose queries, not exists().
       const majority = { readConcern: { level: 'majority' }, readPreference: 'primary' };
-      const markerRead = vi.fn().mockResolvedValue(marker);
+      const markerRead = vi.fn().mockResolvedValueOnce(marker).mockResolvedValueOnce({ ...marker, replayAuditState: 'CONFIRMED' });
       const markerLookup = vi.spyOn(SessionModel, 'findOne').mockReturnValue({
         exec: markerRead,
       } as unknown as ReturnType<typeof SessionModel.findOne>);
       markerLookup.mockClear();
       const persistedAudit = { _id: new Types.ObjectId() };
       const auditRead = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(persistedAudit);
+      const release = vi.fn().mockResolvedValue({ modifiedCount: 1 });
+      vi.spyOn(SessionModel, 'updateOne').mockReturnValue({ exec: release } as unknown as ReturnType<typeof SessionModel.updateOne>);
       const auditLookup = vi.spyOn(SecurityAuditEventModel, 'findOne').mockReturnValue({
         exec: auditRead,
       } as unknown as ReturnType<typeof SecurityAuditEventModel.findOne>);
@@ -148,12 +150,13 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
         sessionId, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED',
       }, null, majority);
       expect(markerRead).toHaveBeenCalledTimes(2);
-      expect(auditLookup).toHaveBeenCalledTimes(3);
+      expect(auditLookup).toHaveBeenCalledTimes(4);
       expect(auditLookup).toHaveBeenCalledWith({
         eventType: 'SESSION_REPLAY_DETECTED', targetId: sessionId,
         actorId: String(userId), outcome: 'FAILURE', at: now,
       }, { _id: 1 }, majority);
-      expect(auditRead).toHaveBeenCalledTimes(3);
+      expect(auditRead).toHaveBeenCalledTimes(4);
+      expect(release).toHaveBeenCalledOnce();
       expect(audit).toHaveBeenCalledTimes(2);
       expect(audit).toHaveBeenLastCalledWith(expect.objectContaining({
         eventId: 'session-replay:' + sessionId, at: now, metadata: { currentGeneration: 2, reconciled: true },
@@ -344,6 +347,8 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
       const auditSpy = vi
         .spyOn(SecurityAuditEventModel, 'create')
         .mockResolvedValue({} as unknown as SecurityAuditEventDocument);
+      vi.spyOn(SecurityAuditEventModel, 'findOne').mockReturnValue({ exec: vi.fn().mockResolvedValue({ _id: new Types.ObjectId() }) } as unknown as ReturnType<typeof SecurityAuditEventModel.findOne>);
+      vi.spyOn(SessionModel, 'updateOne').mockReturnValue({ exec: vi.fn().mockResolvedValue({ modifiedCount: 1 }) } as unknown as ReturnType<typeof SessionModel.updateOne>);
 
       const res = await request(app)
         .post('/api/v1/auth/refresh')
@@ -500,6 +505,8 @@ describe('P2-AUTH-05a: Auth HTTP Endpoints Suite', () => {
           revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: now } as unknown as SessionDocument);
       const audit = vi.spyOn(SecurityAuditEventModel, 'create')
         .mockResolvedValue({} as unknown as SecurityAuditEventDocument);
+      vi.spyOn(SecurityAuditEventModel, 'findOne').mockReturnValue({ exec: vi.fn().mockResolvedValue({ _id: new Types.ObjectId() }) } as unknown as ReturnType<typeof SecurityAuditEventModel.findOne>);
+      vi.spyOn(SessionModel, 'updateOne').mockReturnValue({ exec: vi.fn().mockResolvedValue({ modifiedCount: 1 }) } as unknown as ReturnType<typeof SessionModel.updateOne>);
 
       const res = await request(app).post('/api/v1/auth/refresh')
         .set('Origin', allowedOrigin)

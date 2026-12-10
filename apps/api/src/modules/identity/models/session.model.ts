@@ -11,6 +11,9 @@ export interface ISession {
   lastUsedAt: Date;
   idleExpiresAt: Date;
   absoluteExpiresAt: Date;
+  physicalDeleteAt?: Date;
+  replayAuditState?: 'PENDING' | 'CONFIRMED';
+  replayAuditConfirmedAt?: Date;
   approxDeviceLabel?: string;
   revokedAt?: Date;
   revokedReason?: string;
@@ -70,6 +73,22 @@ export const SessionSchema = new Schema<ISession>(
       type: Date,
       required: true,
     },
+    physicalDeleteAt: {
+      type: Date,
+      default: function (this: ISession) {
+        return this.status === 'REVOKED' && this.revokedReason === 'SESSION_REPLAY_DETECTED'
+          ? undefined : this.absoluteExpiresAt;
+      },
+    },
+    replayAuditState: {
+      type: String,
+      enum: ['PENDING', 'CONFIRMED'],
+      default: function (this: ISession) {
+        return this.status === 'REVOKED' && this.revokedReason === 'SESSION_REPLAY_DETECTED'
+          ? 'PENDING' : undefined;
+      },
+    },
+    replayAuditConfirmedAt: { type: Date },
     approxDeviceLabel: {
       type: String,
       trim: true,
@@ -88,6 +107,7 @@ export const SessionSchema = new Schema<ISession>(
     collection: 'sessions',
     timestamps: false,
     strict: 'throw',
+    autoIndex: false,
   }
 );
 
@@ -95,7 +115,7 @@ export const SessionSchema = new Schema<ISession>(
 // unique({sessionId: 1})
 // unique({currentRefreshDigest: 1}, partialFilterExpression: {status: 'ACTIVE', currentRefreshDigest: {$type: 'string'}})
 // index({userId: 1, status: 1, lastUsedAt: -1})
-// TTL({absoluteExpiresAt: 1}, expireAfterSeconds: 0)
+// Candidate v2: absolute expiry is logical only; physical expiry requires audit confirmation.
 SessionSchema.index({ sessionId: 1 }, { unique: true });
 
 SessionSchema.index(
@@ -110,7 +130,10 @@ SessionSchema.index(
 );
 
 SessionSchema.index({ userId: 1, status: 1, lastUsedAt: -1 });
-SessionSchema.index({ absoluteExpiresAt: 1 }, { expireAfterSeconds: 0 });
+SessionSchema.index({ physicalDeleteAt: 1 }, { name: 'sessions_physical_ttl_v2', expireAfterSeconds: 0 });
+SessionSchema.index({ replayAuditState: 1, absoluteExpiresAt: 1, sessionId: 1 }, {
+  name: 'sessions_replay_pending_v2', partialFilterExpression: { replayAuditState: 'PENDING' },
+});
 
 export function getSessionModel(conn: Connection = mongoose.connection): Model<ISession> {
   return (

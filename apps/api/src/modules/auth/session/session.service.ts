@@ -391,7 +391,9 @@ export class SessionService {
           status: 'REVOKED',
           revokedAt: at,
           revokedReason: 'SESSION_REPLAY_DETECTED',
+          replayAuditState: 'PENDING',
         },
+        $unset: { physicalDeleteAt: 1, currentRefreshDigest: 1, approxDeviceLabel: 1, replayAuditConfirmedAt: 1 },
       },
       { new: true, writeConcern: { w: 'majority' } }
     );
@@ -422,7 +424,38 @@ export class SessionService {
       throw new ServiceUnavailableError('Session revoked; security audit unavailable');
     }
 
+    try { await this.confirmReplayHold(revoked); }
+    catch { throw new ServiceUnavailableError('Session revoked; security audit hold release unavailable'); }
     throw new SessionReplayError('Session replay detected');
+  }
+
+  /** No TTL release on unconfirmed audit, ambiguous CAS, or missing marker.
+   * Logical expiry and terminal revocation remain unchanged. */
+  private async confirmReplayHold(marker: ISession): Promise<void> {
+    const evidence = replayAuditEvidenceFilter(marker);
+    const majority = { readConcern: { level: 'majority' as const }, readPreference: 'primary' as const };
+    if (!evidence || !(await this.auditEventModel.findOne(evidence, { _id: 1 }, majority).exec())) {
+      throw new ServiceUnavailableError('Security audit reconciliation unavailable');
+    }
+    const identity = {
+      sessionId: marker.sessionId, userId: marker.userId, status: 'REVOKED' as const,
+      revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: marker.revokedAt,
+      generation: marker.generation,
+    };
+    try {
+      const result = await this.sessionModel.updateOne({ ...identity, replayAuditState: 'PENDING' }, {
+        $set: { replayAuditState: 'CONFIRMED', physicalDeleteAt: marker.absoluteExpiresAt },
+        $currentDate: { replayAuditConfirmedAt: true },
+      }, { writeConcern: { w: 'majority' } }).exec();
+      if (result.modifiedCount === 1) return;
+    } catch {
+      // Never repeat a potentially committed release; resolve by read only.
+    }
+    const current = await this.sessionModel.findOne({
+      ...identity, replayAuditState: 'CONFIRMED', physicalDeleteAt: marker.absoluteExpiresAt,
+      replayAuditConfirmedAt: { $type: 'date' },
+    }, { _id: 1 }, majority).exec();
+    if (!current) throw new ServiceUnavailableError('Security audit hold release unconfirmed');
   }
 
   private replayAuditId(sessionId: string): string {
@@ -430,7 +463,7 @@ export class SessionService {
   }
 
   /** Trusted operator-only recovery. Never mount as an HTTP route.
-   * Invoke after the original operation has settled, before the session TTL.
+   * Invoke after the original operation has settled. Pending evidence has no physical TTL.
    * Existing legacy records and concurrent recovery attempts are idempotent.
    */
   public async reconcileReplayAuditForSession(sessionId: string, requestId: string): Promise<void> {
@@ -448,8 +481,7 @@ export class SessionService {
     try {
       // Legacy records used random event IDs. Only durable visibility confirms
       // completion, including when the deterministic insert races or times out.
-      if (await persisted()) return;
-      await this.auditEventModel.create({
+      if (!(await persisted())) await this.auditEventModel.create({
         eventId: this.replayAuditId(session.sessionId),
         eventType: 'SESSION_REPLAY_DETECTED',
         actorId: String(session.userId), targetId: session.sessionId,
@@ -462,9 +494,14 @@ export class SessionService {
       // Reconcile by read only, never repeat the insert here.
     }
     try {
-      if (await persisted()) return;
+      if (session.replayAuditState === 'CONFIRMED') {
+        if (await persisted()) return;
+      } else {
+        await this.confirmReplayHold(session);
+        return;
+      }
     } catch {
-      // Unconfirmed audit durability is not successful recovery.
+      // Unconfirmed audit durability or hold release is not successful recovery.
     }
     throw new ServiceUnavailableError('Security audit reconciliation unavailable');
   }
