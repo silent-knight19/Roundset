@@ -372,7 +372,7 @@ export class SessionService {
     requestId: string
   ): Promise<never> {
     const at = new Date();
-    const result = await this.sessionModel.updateOne(
+    const revoked = await this.sessionModel.findOneAndUpdate(
       {
         sessionId: session.sessionId,
         userId: session.userId,
@@ -392,12 +392,18 @@ export class SessionService {
           revokedAt: at,
           revokedReason: 'SESSION_REPLAY_DETECTED',
         },
-      }
+      },
+      { new: true, writeConcern: { w: 'majority' } }
     );
-    if (result.modifiedCount !== 1) {
+    if (!revoked) {
       throw new UnauthorizedError('Session state modified');
     }
 
+    // Use the winning revocation post-image, not the earlier read: another
+    // valid rotation can advance the generation before this conditional write.
+    if (!(revoked.revokedAt instanceof Date) || !Number.isFinite(revoked.revokedAt.getTime())) {
+      throw new ServiceUnavailableError('Session revoked; security audit unavailable');
+    }
     try {
       await this.auditEventModel.create({
         eventId: this.replayAuditId(session.sessionId),
@@ -407,8 +413,8 @@ export class SessionService {
         requestId,
         outcome: 'FAILURE',
         reasonCode: 'STALE_GENERATION_REPLAY',
-        at,
-        metadata: { tokenGeneration, currentGeneration: session.generation },
+        at: revoked.revokedAt,
+        metadata: { tokenGeneration, currentGeneration: revoked.generation },
       });
     } catch {
       // Do not roll back a revocation because audit storage is unavailable.
