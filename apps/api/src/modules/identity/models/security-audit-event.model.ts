@@ -156,6 +156,7 @@ SecurityAuditEventSchema.pre(
 // index({at: -1})
 SecurityAuditEventSchema.index({ eventId: 1 }, { unique: true });
 SecurityAuditEventSchema.index({ targetId: 1, at: -1 });
+SecurityAuditEventSchema.index({ targetId: 1, eventType: 1, outcome: 1, at: 1, eventId: 1 });
 SecurityAuditEventSchema.index({ at: -1 });
 
 export function getSecurityAuditEventModel(

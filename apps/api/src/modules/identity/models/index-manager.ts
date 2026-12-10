@@ -9,6 +9,7 @@ import { getAuthRateLimitModel } from './auth-rate-limit.model.js';
 import { getEmailSendBudgetModel } from './email-send-budget.model.js';
 import { getSecurityAuditEventModel } from './security-audit-event.model.js';
 import { getRegistrationAllowlistModel } from './registration-allowlist.model.js';
+import { getAuthExportSnapshotModel } from './auth-export-snapshot.model.js';
 
 export interface ExpectedIndexSpec {
   key: Record<string, number | string>;
@@ -115,7 +116,17 @@ export const REQUIRED_IDENTITY_INDEXES: CollectionIndexRequirement[] = [
     criticalIndexes: [
       { key: { eventId: 1 }, unique: true },
       { key: { targetId: 1, at: -1 } },
+      { key: { targetId: 1, eventType: 1, outcome: 1, at: 1, eventId: 1 } },
       { key: { at: -1 } },
+    ],
+  },
+  {
+    collectionName: 'authExportSnapshots',
+    modelGetter: getAuthExportSnapshotModel as (conn: Connection) => Model<unknown>,
+    criticalIndexes: [
+      { key: { exportId: 1 }, unique: true },
+      { key: { userId: 1 }, unique: true },
+      { key: { expiresAt: 1 }, expireAfterSeconds: 0 },
     ],
   },
   {

@@ -18,6 +18,7 @@ export interface IUser {
   preferences: IUserPreferences;
   consentVersion: string;
   consentAt: Date;
+  consentExportRevision?: number;
   phoneE164?: string;
   phoneVerifiedAt?: Date | null;
   createdAt?: Date;
@@ -102,6 +103,8 @@ export const UserSchema = new Schema<IUser>(
       required: true,
       default: Date.now,
     },
+    // Legacy accounts have implicit revision zero until their next consent write.
+    consentExportRevision: { type: Number, min: 0, default: 0 },
     phoneE164: {
       type: String,
       trim: true,

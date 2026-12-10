@@ -5,12 +5,12 @@ import {
   type ReauthRequest, type PasswordChangeRequest, type LinkGoogleRequest,
   type LinkPasswordRequest, type LinkPasswordStartRequest, type UnlinkIdentityRequest,
   type PatchMeRequest, type UserIdentityProfile, type DeleteAccountRequest, ConsentAuditEventMetadataSchema,
-  hasControlCharacters,
+  hasControlCharacters, type AccountExportDescriptor, type AccountExportPage,
 } from '@roundset/contracts';
 import { HttpError, InvalidInputError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../../core/errors.js';
 import {
   getUserModel, getSessionModel, getAuthIdentityModel, getReauthTicketModel,
-  getVerificationChallengeModel, getSecurityAuditEventModel,
+  getVerificationChallengeModel, getSecurityAuditEventModel, getAuthExportSnapshotModel,
 } from '../../identity/models/index.js';
 import type { SessionKeyring } from '../session/keyring.js';
 import { verifyAccessToken } from '../session/jwt.js';
@@ -25,6 +25,7 @@ import type { OtpChallengeService } from '../otp/otp.service.js';
 import { OtpInvalidError, type ChallengeSubjectInput, type VerifiedOtpChallengeProof } from '../otp/types.js';
 import { computeDomainHmac, computeSubjectDigest } from '../otp/crypto.js';
 import type { EmailSender } from '../email/types.js';
+import { encodeExportCursor, decodeExportCursor } from '../privacy/export-cursor.js';
 
 const TTL = 300_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -273,7 +274,7 @@ export class StepUpService {
       await this.fence(claims, state, session);
       const consentAt = new Date();
       const userId = String(state.user._id);
-      await this.users.updateOne({ _id: state.user._id }, { $set: { consentVersion: policy.version, consentAt } }, { session }).exec();
+      await this.users.updateOne({ _id: state.user._id }, { $set: { consentVersion: policy.version, consentAt }, $inc: { consentExportRevision: 1 } }, { session }).exec();
       await getSecurityAuditEventModel(this.options.connection).create([{
         eventId: randomUUID(), eventType: 'CONSENT_ACCEPTED', actorId: userId, targetId: userId,
         requestId, outcome: 'SUCCESS', at: consentAt,
@@ -346,6 +347,103 @@ export class StepUpService {
     });
   }
 
+  // Candidate export snapshots are invalidated (never silently truncated)
+  // by a consent append, count change, profile change, session or identity change.
+  private exportProfileDigest(profile: UserIdentityProfile): string {
+    return computeDomainHmac(this.options.hmacSecret, ['ACCOUNT_EXPORT_PROFILE_V2',
+      JSON.stringify({ ...profile, linkedProviders: [...profile.linkedProviders].sort() })]);
+  }
+
+  private consentExportFilter(userId: string) {
+    return { eventType: 'CONSENT_ACCEPTED', targetId: userId, outcome: 'SUCCESS' as const };
+  }
+
+  async startAccountExport(claims: AccessTokenPayload, ip: string): Promise<AccountExportDescriptor> {
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_USER', claims.sub);
+    const exportId = randomUUID();
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      await this.fence(claims, state, session);
+      const snapshots = getAuthExportSnapshotModel(this.options.connection);
+      const now = new Date();
+      const current = await snapshots.findOne({ userId: state.user._id }, null, { session }).exec();
+      if (current && current.expiresAt > now) throw conflict();
+      if (current) await snapshots.deleteOne({ _id: current._id, expiresAt: { $lte: now } }, { session }).exec();
+      const totalRecords = await getSecurityAuditEventModel(this.options.connection)
+        .countDocuments(this.consentExportFilter(claims.sub)).session(session).maxTimeMS(5000).exec();
+      if (totalRecords > 10000) throw new ServiceUnavailableError('Complete export requires operator assistance');
+      const identityProfile = this.profile(state);
+      const expiresAt = new Date(now.getTime() + 15 * 60_000);
+      await snapshots.create([{
+        exportId, userId: state.user._id, sessionId: claims.sid, epoch: claims.epoch,
+        identityVersion: state.user.identityVersion, consentRevision: state.user.consentExportRevision ?? 0,
+        profileDigest: this.exportProfileDigest(identityProfile), totalRecords, createdAt: now, expiresAt,
+      }], { session });
+      return { exportId, expiresAt: expiresAt.toISOString(), exportedAt: now.toISOString(), totalRecords,
+        identityProfile, linkedProviderTypes: identityProfile.linkedProviders, accountStatus: 'ACTIVE' };
+    });
+  }
+
+  async readAccountExportPage(claims: AccessTokenPayload, exportId: string, rawCursor: string | undefined, ip: string): Promise<AccountExportPage> {
+    if (!UUID.test(exportId)) throw new NotFoundError();
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_PAGE_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_PAGE_USER', claims.sub);
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      const snapshot = await getAuthExportSnapshotModel(this.options.connection).findOne({
+        exportId, userId: state.user._id, sessionId: claims.sid, epoch: claims.epoch,
+        expiresAt: { $gt: new Date() },
+      }, null, { session }).exec();
+      if (!snapshot) throw new NotFoundError();
+      if (snapshot.identityVersion !== state.user.identityVersion ||
+          snapshot.consentRevision !== (state.user.consentExportRevision ?? 0) ||
+          snapshot.profileDigest !== this.exportProfileDigest(this.profile(state))) throw conflict();
+      const audit = getSecurityAuditEventModel(this.options.connection);
+      const filter = this.consentExportFilter(claims.sub);
+      if (await audit.countDocuments(filter).session(session).maxTimeMS(5000).exec() !== snapshot.totalRecords) throw conflict();
+      const cursor = rawCursor ? decodeExportCursor(this.options.hmacSecret, exportId, claims.sub, claims.sid, rawCursor) : null;
+      const offset = cursor?.offset ?? 0;
+      if (offset > snapshot.totalRecords || (cursor && offset >= snapshot.totalRecords)) throw conflict();
+      const records = await audit.find({ ...filter, ...(cursor ? { $or: [
+        { at: { $gt: new Date(cursor.at) } },
+        { at: new Date(cursor.at), eventId: { $gt: cursor.eventId } },
+      ] } : {}) }, { eventId: 1, at: 1, actorId: 1, metadata: 1 }, { session, maxTimeMS: 5000 })
+        .sort({ at: 1, eventId: 1 }).limit(100).exec();
+      const expected = Math.min(100, snapshot.totalRecords - offset);
+      if (records.length !== expected) throw conflict();
+      const consentHistory = records.map(record => {
+        const m = ConsentAuditEventMetadataSchema.safeParse(record.metadata);
+        if (!m.success || m.data.userId !== claims.sub || record.actorId !== claims.sub ||
+            record.eventId.length > 256 || !Number.isFinite(record.at.getTime())) throw new ServiceUnavailableError('Consent history unavailable');
+        return { eventId: record.eventId, userId: claims.sub, policyId: m.data.policyId, consentVersion: m.data.consentVersion,
+          consentAt: (m.data.consentAt instanceof Date ? m.data.consentAt : new Date(m.data.consentAt)).toISOString() };
+      });
+      const done = offset + consentHistory.length === snapshot.totalRecords;
+      const last = records[records.length - 1];
+      if (!done && !last) throw conflict();
+      const data = { exportId, offset, totalRecords: snapshot.totalRecords, consentHistory, done,
+        nextCursor: !done && last ? encodeExportCursor(this.options.hmacSecret, exportId, claims.sub, claims.sid,
+          { at: last.at.toISOString(), eventId: last.eventId, offset: offset + records.length }) : null };
+      if (Buffer.byteLength(JSON.stringify(data), 'utf8') > 250 * 1024) throw new ServiceUnavailableError('Export page exceeds capacity');
+      return data;
+    });
+  }
+
+  async cancelAccountExport(claims: AccessTokenPayload, exportId: string, ip: string): Promise<void> {
+    if (!UUID.test(exportId)) throw new NotFoundError();
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_PAGE_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('DATA_EXPORT_PAGE_USER', claims.sub);
+    await runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      await this.fence(claims, state, session);
+      const result = await getAuthExportSnapshotModel(this.options.connection).deleteOne({
+        exportId, userId: state.user._id, sessionId: claims.sid, epoch: claims.epoch,
+      }, { session }).exec();
+      if (result.deletedCount !== 1) throw new NotFoundError();
+    });
+  }
+
   async requestDeletion(claims: AccessTokenPayload, input: DeleteAccountRequest, requestId: string) {
     if (input.confirmation !== 'DELETE MY ACCOUNT') throw new InvalidInputError('Explicit confirmation required');
     return runAuthTransaction(this.options.connection, async session => {
@@ -373,6 +471,7 @@ export class StepUpService {
         { $set: { accountStatus: 'PENDING_DELETION' } }, { session }).exec();
       if (changed.modifiedCount !== 1) throw conflict();
       await this.revokeAll(state.user._id, 'ACCOUNT_DELETION', session);
+      await getAuthExportSnapshotModel(this.options.connection).deleteMany({ userId: state.user._id }, { session }).exec();
       const userId = String(state.user._id);
       // Durable operator work marker: never remove UID/email ownership here.
       await getSecurityAuditEventModel(this.options.connection).create([{
