@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { CodeSnapshotCandidate } from '../src/modules/interview/codeSnapshotCandidate.js';
+import { IntegrityService } from '../src/modules/integrity/service.js';
+import { CODE_CANDIDATE_LIMITS } from '@roundset/contracts';
 import { ReportCandidateService, buildReportCandidate } from '../src/modules/evaluation/reportCandidate.js';
 import { renderReportPdfCandidate } from '../src/modules/evaluation/reportPdfCandidate.js';
 import { grantModel } from '../src/modules/entitlements/grants.js';
@@ -198,6 +201,42 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
+  it('persists versioned source for the current owner and turn only, with recovery and replay protection', async () => {
+    const f = await setup(), stranger = await setup();
+    await f.runtime.generateAndPublish(f.claims, f.command);
+    const row = await f.read();
+    const question = await runAuthTransaction(conn, async tx => (await store.questions(f.claims.sub, row.interviewId, tx))[0]!);
+    const input = { questionId: question.questionId, turnId: question.turnId, expectedSequence: row.publicSequence };
+    const code = await CodeSnapshotCandidate.createReplicaFixture(conn, required);
+    await expect(code.read(f.claims, row.interviewId, input)).rejects.toMatchObject({ statusCode: 409 });
+    const integrity = new IntegrityService(conn); await integrity.initialize();
+    await runAuthTransaction(conn, tx => integrity.ensureEpoch(f.claims.sub, row.interviewId, tx));
+    expect(await code.read(f.claims, row.interviewId, input)).toBeNull();
+    const first = { ...input, expectedRevision: 0, language: 'JAVA', source: 'class Main {}' };
+    const saved = await code.save(f.claims, row.interviewId, first);
+    expect(saved).toMatchObject({ revision: 1, source: first.source, language: 'JAVA', turnId: input.turnId });
+    expect(await code.save(f.claims, row.interviewId, first)).toEqual(saved);
+    await expect(code.save(f.claims, row.interviewId, { ...first, source: 'different stale source' })).rejects.toThrow();
+    await expect(code.read(stranger.claims, row.interviewId, input)).rejects.toThrow();
+    await expect(code.save(f.claims, row.interviewId, { ...first, turnId: 'wrong' })).rejects.toThrow();
+    await expect(code.save(f.claims, row.interviewId, { ...first, source: 'x'.repeat(CODE_CANDIDATE_LIMITS.maxCharacters + 1) })).rejects.toThrow();
+    await expect(code.save(f.claims, row.interviewId, { ...first, language: 'SHELL' })).rejects.toThrow();
+    const reconnect = await CodeSnapshotCandidate.createReplicaFixture(other, required);
+    expect(await reconnect.read(f.claims, row.interviewId, input)).toEqual(saved);
+    const race = await Promise.allSettled([
+      code.save(f.claims, row.interviewId, { ...first, expectedRevision: 1, source: 'class A {}' }),
+      reconnect.save(f.claims, row.interviewId, { ...first, expectedRevision: 1, source: 'class B {}' }),
+    ]);
+    expect(race.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    const latest = await code.read(f.claims, row.interviewId, input);
+    expect(latest?.revision).toBe(2);
+    expect(await conn.db!.collection('codeSnapshotsCandidate').countDocuments({ interviewId: row.interviewId })).toBe(2);
+    await expect(assertNoUnhandledAccountData(conn, row.userId, new Set(['codeSnapshotsCandidate']))).rejects.toThrow();
+    await getUserModel(conn).updateOne({ _id: row.userId }, { $set: { consentVersion: 'withdrawn' } });
+    await expect(code.read(f.claims, row.interviewId, input)).rejects.toThrow();
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
   it.each(['invalid-json', 'truncated', 'wrong-model', 'inconsistent-usage'] as const)('accounts for %s without publishing a question or repeating a send', async kind => {
     const f = await setup();
     f.transport.mockResolvedValueOnce(new Response(JSON.stringify({
