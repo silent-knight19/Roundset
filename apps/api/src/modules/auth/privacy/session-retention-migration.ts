@@ -1,6 +1,7 @@
 import type { Connection, Types } from 'mongoose';
 import { ServiceUnavailableError } from '../../../core/errors.js';
 import { getSessionModel, verifyIdentityIndexes, matchesKey, type RawMongoIndex } from '../../identity/models/index.js';
+import { sessionRetentionShapes } from './session-retention-validator.js';
 
 const LIMIT = 100;
 const fail = () => new ServiceUnavailableError('Session retention migration unavailable');
@@ -18,7 +19,7 @@ export async function migrateSessionRetentionBatch(connection: Connection, confi
   const db = connection.db;
   if (!db) throw fail();
   const hello = await db.admin().command({ hello: 1, maxTimeMS: 5000 });
-  if (hello.setName !== 'rs0' || !Array.isArray(hello.hosts) ||
+  if (hello.setName !== 'rs0' || hello.isWritablePrimary !== true || !Array.isArray(hello.hosts) ||
       hello.hosts.some((host: unknown) => typeof host !== 'string' || !/^(localhost|127\.0\.0\.1):\d{1,5}$/.test(host))) throw fail();
   const sessions = db.collection<{
     _id: Types.ObjectId; sessionId: string; userId: Types.ObjectId; status: string;
@@ -28,10 +29,10 @@ export async function migrateSessionRetentionBatch(connection: Connection, confi
   }>('sessions');
   const indexes = await sessions.indexes() as RawMongoIndex[];
   const isLegacy = (i: RawMongoIndex) => matchesKey(i.key, { absoluteExpiresAt: 1 }) &&
-    i.expireAfterSeconds === 0 && !i.partialFilterExpression && !i.sparse && !i.unique;
+    i.expireAfterSeconds === 0 && !i.partialFilterExpression && !i.sparse && !i.unique && (!i.collation || i.collation.locale === 'simple');
   const isPhysical = (i: RawMongoIndex) => matchesKey(i.key, { physicalDeleteAt: 1 }) &&
     i.name === 'sessions_physical_ttl_v2' && i.expireAfterSeconds === 0 &&
-    !i.partialFilterExpression && !i.sparse && !i.unique;
+    !i.partialFilterExpression && !i.sparse && !i.unique && (!i.collation || i.collation.locale === 'simple');
   if (indexes.some(i => i.expireAfterSeconds !== undefined && !isLegacy(i) && !isPhysical(i))) throw fail();
   const before = await sessions.countDocuments({}, { ...majority, maxTimeMS: 5000 });
   for (const i of indexes.filter(isLegacy)) {
@@ -63,19 +64,7 @@ export async function migrateSessionRetentionBatch(connection: Connection, confi
   }
   if (rows.length > LIMIT) return { converted, more: true };
   // Verify every persisted row shape, not Mongoose defaults on hydrated legacy docs.
-  const validNormal = { $and: [
-    { $nor: [replay] }, { replayAuditState: { $exists: false }, replayAuditConfirmedAt: { $exists: false } },
-    { $expr: { $and: [
-      { $eq: [{ $type: '$absoluteExpiresAt' }, 'date'] }, { $eq: ['$physicalDeleteAt', '$absoluteExpiresAt'] },
-    ] } },
-  ] };
-  const minimalReplay = { ...replay, revokedAt: { $type: 'date' as const }, absoluteExpiresAt: { $type: 'date' as const },
-    currentRefreshDigest: { $exists: false }, approxDeviceLabel: { $exists: false } };
-  const validPending = { ...minimalReplay, replayAuditState: 'PENDING',
-    physicalDeleteAt: { $exists: false }, replayAuditConfirmedAt: { $exists: false } };
-  const validConfirmed = { ...minimalReplay, replayAuditState: 'CONFIRMED', replayAuditConfirmedAt: { $type: 'date' as const },
-    $expr: { $eq: ['$physicalDeleteAt', '$absoluteExpiresAt'] } };
-  if (await sessions.findOne({ $nor: [validNormal, validPending, validConfirmed] }, { ...majority, maxTimeMS: 5000, projection: { _id: 1 } })) throw fail();
+  if (await sessions.findOne({ $nor: sessionRetentionShapes().$or }, { ...majority, maxTimeMS: 5000, projection: { _id: 1 } })) throw fail();
   await getSessionModel(connection).createIndexes();
   if (!(await verifyIdentityIndexes(connection)).ok) throw fail();
   return { converted, more: false };
