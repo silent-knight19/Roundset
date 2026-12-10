@@ -197,13 +197,15 @@ describe('App and Navigation Tests', () => {
     await waitFor(() => expect(screen.getAllByText(/Interview service unavailable/i).length).toBeGreaterThan(0));
   });
 
-  it('navigates to pricing placeholder with inactive status', () => {
+  it('shows the approved catalog without offering checkout', () => {
     globalThis.fetch = vi.fn().mockImplementation(() => new Promise(() => {}));
     const testRouter = createMemoryRouter(routes, { initialEntries: ['/pricing'] });
     render(<App router={testRouter} />);
 
     expect(screen.getByRole('heading', { name: /Plans & Pricing Catalog/i })).toBeTruthy();
-    expect(screen.getByText(/Not Yet Implemented \(Phase 3 & 10\)/i)).toBeTruthy();
-    expect(screen.getByText(/No mock checkout or payment processing/i)).toBeTruthy();
+    expect(screen.getByText(/Paid and VIP activation are not available yet/i)).toBeTruthy();
+    expect(screen.getByText(/No checkout or payment processing is enabled/i)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'VIP / Demo' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /buy|subscribe|checkout/i })).toBeNull();
   });
 });

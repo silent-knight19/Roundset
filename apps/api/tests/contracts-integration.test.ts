@@ -6,7 +6,7 @@ import {
   LivenessResponseSchema,
   ReadinessResponseSchema,
   ApiErrorResponseSchema,
-  PlanCodeSchema,
+  PlanCodeSchema, GetPlansResponseSchema,
   InterviewStatusSchema,
 } from '@roundset/contracts';
 
@@ -22,6 +22,18 @@ describe('Shared Contracts Integration (P1-T08)', () => {
     const readyRes = await request(app).get('/api/v1/health/ready');
     const readyValidation = ReadinessResponseSchema.safeParse(readyRes.body);
     expect(readyValidation.success).toBe(true);
+  });
+
+  it('P3-ENT-01 exposes only static plan definitions without authentication or payment activation', async () => {
+    const app = createApp({ readinessProvider: new MockReadinessProvider(true) });
+    const res = await request(app).get('/api/v1/plans');
+    expect(res.status).toBe(200);
+    const data = GetPlansResponseSchema.parse(res.body).data;
+    expect(data.plans.map(p => p.creditsPerPeriod)).toEqual([1, 10, 25, 50, null]);
+    expect(data.checkoutEnabled).toBe(false);
+    expect(data.premiumActivationEnabled).toBe(false);
+    expect((await request(app).get('/api/v1/plans?plan=VIP')).status).toBe(400);
+    expect((await request(app).get('/api/v1/plans').set('Sec-Fetch-Site', 'cross-site')).status).toBe(403);
   });
 
   it('P1-T08: Shared contracts reject malformed response fixtures', () => {
