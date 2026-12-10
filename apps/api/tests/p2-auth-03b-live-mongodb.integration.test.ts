@@ -1113,6 +1113,66 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     } finally { a.runtime.dispose(); b.runtime.dispose(); }
   }, 30000);
 
+  it('P2 purge refuses later-domain records before provider dispatch and preserves ownership', async () => {
+    const f = await pendingFixture(), other = await fixture();
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
+    const db = conn.db!;
+    const target = String(f.user._id);
+    const cases = [
+      ['interviews', { userId: f.user._id }],
+      ['evaluations', { userId: target }],
+      ['generationAttempts', { privateAuthorization: { userId: target } }],
+      ['usageLedger', { actorId: f.user._id, userId: other.user._id }],
+      ['authOperations', { userId: f.user._id, operationId: crypto.randomUUID(), state: 'RESERVED' }],
+      ['authExportSnapshots', { userId: f.user._id, exportId: crypto.randomUUID() }],
+    ] as const;
+    try {
+      for (const [name, data] of cases) {
+        const rows = db.collection(name);
+        const inserted = await rows.insertOne({ ...data });
+        try {
+          await expect(purgePendingAccount(conn, target, cleanup)).rejects.toMatchObject({ statusCode: 503 });
+          await expectQuarantined(f);
+          expect(await rows.findOne({ _id: inserted.insertedId })).toBeTruthy();
+          expect(cleanup.revokeRefreshTokens).not.toHaveBeenCalled();
+          expect(cleanup.deleteUser).not.toHaveBeenCalled();
+        } finally { await rows.deleteOne({ _id: inserted.insertedId }); }
+      }
+      const unknown = 'unclassifiedPurgeFixture';
+      await db.createCollection(unknown);
+      try {
+        await expect(purgePendingAccount(conn, target, cleanup)).rejects.toMatchObject({ statusCode: 503 });
+        expect(cleanup.deleteUser).not.toHaveBeenCalled();
+      } finally { await db.dropCollection(unknown); }
+      const unrelated = await db.collection('interviews').insertOne({ userId: other.user._id });
+      try {
+        await purgePendingAccount(conn, target, cleanup);
+        expect((await getUserModel(conn).findById(f.user._id))?.accountStatus).toBe('DELETED');
+        expect(await db.collection('interviews').findOne({ _id: unrelated.insertedId })).toBeTruthy();
+        expect(cleanup.deleteUser).toHaveBeenCalledTimes(1);
+      } finally { await db.collection('interviews').deleteOne({ _id: unrelated.insertedId }); }
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('P2 purge rechecks later-domain ownership after a settled synthetic provider operation', async () => {
+    const f = await pendingFixture();
+    const rows = conn.db!.collection('interviews');
+    let inserted: Types.ObjectId | undefined;
+    const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {
+      inserted = (await rows.insertOne({ userId: f.user._id })).insertedId;
+    }) };
+    try {
+      await expect(purgePendingAccount(conn, String(f.user._id), cleanup)).rejects.toMatchObject({ statusCode: 503 });
+      expect((await getUserModel(conn).findById(f.user._id))?.accountStatus).toBe('PENDING_DELETION');
+      expect(await getAuthIdentityModel(conn).exists({ userId: f.user._id, provider: 'FIREBASE_GOOGLE' })).toBeTruthy();
+      expect(await getSecurityAuditEventModel(conn).exists({ eventId: 'firebase-cleanup-confirmed-v1:' + String(f.user._id) })).toBeTruthy();
+      if (!inserted) throw Error('Missing synthetic domain fixture');
+      await rows.deleteOne({ _id: inserted });
+      await purgePendingAccount(conn, String(f.user._id), cleanup);
+      expect(cleanup.deleteUser).toHaveBeenCalledTimes(1);
+    } finally { if (inserted) await rows.deleteOne({ _id: inserted }); f.runtime.dispose(); }
+  }, 30000);
+
   it('R1: durable confirmation allows local-only retry after final transaction failure; no provider work repeats', async () => {
     const f = await pendingFixture();
     const cleanup = { revokeRefreshTokens: vi.fn(async () => {}), deleteUser: vi.fn(async () => {}) };
