@@ -19,6 +19,8 @@ let initializingPromise: Promise<{
   device: KokoroDevice;
 }> | null = null;
 let activeDevice: KokoroDevice = 'wasm';
+let synthesisBusy = false;
+const cancelledPlayers = new WeakSet<HTMLAudioElement>();
 
 export function getActiveKokoroDevice(): string {
   if (!loadedModel) return 'not loaded';
@@ -54,8 +56,8 @@ export async function initializeKokoro(): Promise<{
         activeDevice = 'webgpu';
         loadedModel = tts;
         return { tts, device: activeDevice };
-      } catch (error) {
-        console.warn('WebGPU Kokoro initialization failed; falling back to WASM.', error);
+      } catch {
+        // No provider/library exception details in logs.
       }
     }
 
@@ -81,79 +83,66 @@ export async function initializeKokoro(): Promise<{
 export async function synthesizeKokoro(
   text: string,
   voice: string,
+  signal?: AbortSignal,
 ): Promise<TTSOutput> {
-  const start = performance.now();
-  const { tts, device } = await initializeKokoro();
-  const modelLoadMs = performance.now() - start;
-
-  // The kokoro-js library types voice as a union of specific strings
-  const audio = await tts.generate(text, {
-    voice: voice as Parameters<KokoroTTS['generate']>[1] extends { voice?: infer V }
-      ? V
-      : never,
-  });
-  const blob = audio.toBlob();
-  return { blob, device, modelLoadMs };
+  if (signal?.aborted || !text.trim() || text.length > 4000) throw new Error('Voice synthesis unavailable');
+  // Native inference cannot be reliably interrupted. Keep the ownership
+  // until it actually settles; never queue stale private question text.
+  if (synthesisBusy) throw new Error('Voice synthesis busy');
+  synthesisBusy = true;
+  try {
+    const start = performance.now();
+    const { tts, device } = await initializeKokoro();
+    if (signal?.aborted) throw new Error('Voice synthesis cancelled');
+    const modelLoadMs = performance.now() - start;
+    const audio = await tts.generate(text, {
+      voice: voice as Parameters<KokoroTTS['generate']>[1] extends { voice?: infer V } ? V : never,
+    });
+    if (signal?.aborted) throw new Error('Voice synthesis cancelled');
+    return { blob: audio.toBlob(), device, modelLoadMs };
+  } finally { synthesisBusy = false; }
 }
 
 export function cancelAudio(active: ActiveAudio | null): void {
-  if (!active) return;
-  try {
-    active.player.onended = null;
-    active.player.onerror = null;
-    active.player.onplaying = null;
-    active.player.pause();
-    active.player.src = '';
-  } catch {
-    // noop
-  }
-  try {
-    URL.revokeObjectURL(active.url);
-  } catch {
-    // noop
-  }
+  if (!active || cancelledPlayers.has(active.player)) return;
+  cancelledPlayers.add(active.player);
+  active.player.onended = null;
+  active.player.onerror = null;
+  active.player.onplaying = null;
+  try { active.player.pause(); } catch { /* best effort */ }
+  try { active.player.src = ''; } catch { /* best effort */ }
+  try { URL.revokeObjectURL(active.url); } catch { /* best effort */ }
 }
 
 export function playAudioBlob(
   blob: Blob,
-  callbacks?: {
-    onPlaying?: () => void;
-    onEnded?: () => void;
-    onError?: (error: unknown) => void;
-  },
+  callbacks?: { onPlaying?: () => void; onEnded?: () => void; onError?: (error: unknown) => void },
 ): ActiveAudio {
   const url = URL.createObjectURL(blob);
-  const player = new Audio(url);
-
-  if (callbacks?.onPlaying) {
-    player.onplaying = () => {
-      callbacks.onPlaying?.();
-    };
-  }
-
-  if (callbacks?.onEnded) {
-    player.onended = () => {
-      cancelAudio({ player, url });
-      callbacks.onEnded?.();
-    };
-  }
-
-  if (callbacks?.onError) {
-    player.onerror = (e) => {
-      cancelAudio({ player, url });
-      callbacks.onError?.(e);
-    };
-  }
-
-  player.play().catch((err) => {
-    callbacks?.onError?.(err);
-  });
-
-  return { player, url };
+  let player: HTMLAudioElement;
+  try { player = new Audio(url); }
+  catch (error) { URL.revokeObjectURL(url); throw error; }
+  const active = { player, url };
+  const live = () => !cancelledPlayers.has(player);
+  const fail = (error: unknown) => {
+    if (!live()) return;
+    cancelAudio(active);
+    callbacks?.onError?.(error);
+  };
+  player.onplaying = () => { if (live()) callbacks?.onPlaying?.(); };
+  player.onended = () => {
+    if (!live()) return;
+    cancelAudio(active);
+    callbacks?.onEnded?.();
+  };
+  player.onerror = fail;
+  try { void player.play().catch(fail); } catch (error) { fail(error); }
+  return active;
 }
 
 export function resetKokoroStateForTesting(): void {
   loadedModel = null;
   initializingPromise = null;
   activeDevice = 'wasm';
+  synthesisBusy = false;
 }

@@ -304,6 +304,28 @@ describe('VADAdapter (Silero VAD Web Adapter - R1 Lifecycle & Race Invalidation)
       expect(adapter.getStatus().hasInstance).toBe(false);
     });
 
+    it('does not clear a newer running detector when a stale start rejects', async () => {
+      let reject!: (error: Error) => void;
+      const a = { start: vi.fn().mockImplementation(() => new Promise<void>((_, r) => { reject = r; })), pause: vi.fn(), destroy: vi.fn().mockResolvedValue(undefined) };
+      const b = { start: vi.fn().mockResolvedValue(undefined), pause: vi.fn(), destroy: vi.fn().mockResolvedValue(undefined) };
+      vi.mocked(MicVAD.new).mockResolvedValueOnce(a as unknown as Awaited<ReturnType<typeof MicVAD.new>>)
+        .mockResolvedValueOnce(b as unknown as Awaited<ReturnType<typeof MicVAD.new>>);
+      const adapter = new VADAdapter(); await adapter.initialize(); const pending = adapter.start();
+      await adapter.initialize(); await adapter.start();
+      reject(new Error('stale start'));
+      expect(await pending).toBe(false);
+      expect(adapter.getStatus().isRunning).toBe(true);
+      expect(b.destroy).not.toHaveBeenCalled();
+    });
+    it('re-disposes a native start that resolves after its generation is destroyed', async () => {
+      let resolve!: () => void;
+      mockVADInstance.start.mockImplementationOnce(() => new Promise<void>(r => { resolve = r; }));
+      const adapter = new VADAdapter(); await adapter.initialize();
+      const pending = adapter.start(); await adapter.destroy(); resolve();
+      expect(await pending).toBe(false);
+      expect(adapter.getStatus().isRunning).toBe(false);
+      expect(mockVADInstance.destroy).toHaveBeenCalledTimes(2);
+    });
     it('returns false from start(olderGen) if generation is already superseded (R2-02)', async () => {
       const adapter = new VADAdapter();
       await adapter.initialize();

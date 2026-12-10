@@ -112,6 +112,39 @@ describe('Kokoro TTS Adapter (Local Speech Synthesis)', () => {
     expect(KokoroTTS.from_pretrained).toHaveBeenCalledTimes(1);
   });
 
+  it('does not overlap native model inference after local cancellation', async () => {
+    vi.stubGlobal('navigator', {});
+    vi.mocked(KokoroTTS.from_pretrained).mockResolvedValue(mockTTSInstance as unknown as KokoroTTS);
+    let settle!: (value: unknown) => void;
+    mockTTSInstance.generate.mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
+    const abort = new AbortController();
+    const first = synthesizeKokoro('First', 'af_heart', abort.signal);
+    await vi.waitFor(() => expect(mockTTSInstance.generate).toHaveBeenCalledTimes(1));
+    abort.abort();
+    await expect(synthesizeKokoro('Second', 'af_heart')).rejects.toThrow('busy');
+    settle({ toBlob: () => new Blob(['late']) });
+    await expect(first).rejects.toThrow('cancelled');
+    await expect(synthesizeKokoro('Third', 'af_heart')).resolves.toMatchObject({ device: 'wasm' });
+  });
+  it('revokes audio on rejected play and ignores late events after cancellation', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    let reject!: (reason: Error) => void;
+    const play = vi.fn().mockImplementation(() => new Promise<void>((_, r) => { reject = r; }));
+    vi.stubGlobal('Audio', function (this: HTMLAudioElement, src: string) {
+      this.src = src; this.play = play; this.pause = vi.fn(); return this;
+    });
+    const error = vi.fn(), ended = vi.fn();
+    const audio = playAudioBlob(new Blob(['fixture']), { onError: error, onEnded: ended });
+    const lateEnd = audio.player.onended;
+    reject(new Error('autoplay denied'));
+    await Promise.resolve(); await Promise.resolve();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(revoke).toHaveBeenCalledWith(audio.url);
+    lateEnd?.call(audio.player, new Event('ended'));
+    expect(ended).not.toHaveBeenCalled();
+    cancelAudio(audio);
+    expect(revoke).toHaveBeenCalledTimes(1);
+  });
   it('cancelAudio stops playback, removes listeners, resets src and revokes URL', () => {
     const mockAudio: ActiveAudio = {
       player: {
