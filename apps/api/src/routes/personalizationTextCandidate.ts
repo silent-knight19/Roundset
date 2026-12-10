@@ -1,7 +1,7 @@
-import { Router, type RequestHandler } from 'express';
+import { Router, json, type RequestHandler } from 'express';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { isIP } from 'node:net';
-import { InterviewEmptyQuerySchema, ResumeTextCandidateResponseSchema, JdCandidateResponseSchema } from '@roundset/contracts';
+import { PERSONALIZATION_CANDIDATE_LIMITS as L, InterviewEmptyQuerySchema, ResumeTextCandidateResponseSchema, JdCandidateResponseSchema } from '@roundset/contracts';
 import { InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
 import { getRequestId } from '../core/request-id.js';
 import { createOriginAndFetchMetadataMiddleware } from '../modules/auth/session/middleware.js';
@@ -49,8 +49,15 @@ export function createPersonalizationTextCandidateRouter(options: {
       } catch (error) { next(error); }
     };
   }
-  // App's existing bounded JSON parser applies; no multipart or binary parser.
-  router.post('/personalization/resume', headers, origin, flood, limiter, handle(true));
-  router.post('/personalization/jd', headers, origin, flood, limiter, handle(false));
+  const jsonOnly: RequestHandler = (req, _res, next) => {
+    if (!req.is('application/json') ||
+        (req.headers['content-encoding'] !== undefined && req.headers['content-encoding'] !== 'identity'))
+      return next(new InvalidInputError());
+    next();
+  };
+  // Fixture routes precede the app-wide parser. Parse only after admission.
+  const parse = json({ limit: L.maxRequestBytes, inflate: false });
+  router.post('/personalization/resume', headers, origin, flood, limiter, jsonOnly, parse, handle(true));
+  router.post('/personalization/jd', headers, origin, flood, limiter, jsonOnly, parse, handle(false));
   return router;
 }

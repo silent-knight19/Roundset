@@ -257,8 +257,10 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     const grant = await grantModel(conn).create({ userId: f.row.userId, grantId: randomUUID(),
       plan: 'VIP', startsAt: new Date(), endsAt: null, revokedAt: null });
     expect((await post('resume').set('Origin', 'https://evil.example.test').send(text)).status).toBe(403);
+    expect((await post('resume').type('text/plain').send('not JSON')).status).toBe(400);
+    expect((await post('resume').set('Content-Encoding', 'gzip').send(text)).status).toBe(400);
     const result = await post('resume').send(text);
-    expect(result.status).toBe(200);
+    expect(result.status, result.body?.error?.code).toBe(200);
     expect(result.headers['cache-control']).toBe('no-store');
     expect(result.body.data).toMatchObject({ detectedSkills: ['REST_API', 'NODE_JS', 'REDIS'], reviewRequired: true });
     expect(JSON.stringify(result.body)).not.toContain('private-fixture-marker');
