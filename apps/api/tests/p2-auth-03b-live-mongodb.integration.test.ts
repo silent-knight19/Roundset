@@ -816,6 +816,9 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
         revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt,
         idleExpiresAt: new Date(Date.now() + 60_000), absoluteExpiresAt: new Date(Date.now() + 120_000),
       });
+      const held = await getSessionModel(conn).findOne({ sessionId: markerId }).lean().orFail();
+      expect(held.replayAuditState).toBe('PENDING');
+      expect(held.physicalDeleteAt).toBeUndefined();
       const calls: string[] = [];
       const cleanup = { revokeRefreshTokens: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('revoke'); },
         deleteUser: async (uid: string) => { expect(uid).toBe(f.proof.uid); calls.push('delete'); } };
@@ -879,7 +882,7 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
 
-  it('bounds replay audit batches, skips legacy audits and drains the backlog', async () => {
+  it('bounds replay audit batches, recognizes legacy audits and drains the backlog', async () => {
     const f = await fixture(['PASSWORD']);
     const sessions = getSessionModel(conn);
     const audit = getSecurityAuditEventModel(conn);
@@ -900,7 +903,7 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       expect(first).toMatchObject({ scanned: 100, confirmed: 100, failed: 0, more: true });
       expect(await audit.countDocuments({ targetId: ids[101], eventType: 'SESSION_REPLAY_DETECTED' })).toBe(0);
       const next = await reconcileReplayAuditBatch(conn, service);
-      expect(next).toMatchObject({ scanned: 1, confirmed: 1, failed: 0, more: false });
+      expect(next).toMatchObject({ scanned: 2, confirmed: 2, failed: 0, more: false });
       expect(await audit.countDocuments({ targetId: { $in: ids }, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(102);
       expect(await reconcileReplayAuditBatch(conn, service)).toMatchObject({ scanned: 0, more: false, failed: 0 });
     } finally {
@@ -909,6 +912,46 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       f.runtime.dispose();
     }
   }, 120000);
+
+  it('keeps an expired replay marker beyond logical expiry and releases only after exact audit', async () => {
+    const f = await fixture(['PASSWORD']);
+    const sessions = getSessionModel(conn);
+    const audit = getSecurityAuditEventModel(conn);
+    const sessionId = crypto.randomUUID();
+    const ordinaryId = crypto.randomUUID();
+    const expired = new Date(Date.now() - 60_000);
+    const revokedAt = new Date(Date.now() - 120_000);
+    try {
+      await sessions.create([
+        { sessionId, userId: f.user._id, status: 'REVOKED', generation: 2, epochAtIssue: 1,
+          revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt,
+          idleExpiresAt: expired, absoluteExpiresAt: expired },
+        { sessionId: ordinaryId, userId: f.user._id, status: 'EXPIRED', generation: 1, epochAtIssue: 1,
+          idleExpiresAt: expired, absoluteExpiresAt: expired },
+      ]);
+      const deadline = Date.now() + 85_000;
+      while (await sessions.exists({ sessionId: ordinaryId })) {
+        if (Date.now() >= deadline) throw Error('TTL monitor did not delete ordinary expired fixture');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      const held = await sessions.findOne({ sessionId }).lean().orFail();
+      expect(held.replayAuditState).toBe('PENDING');
+      expect(held.physicalDeleteAt).toBeUndefined();
+      expect(await audit.countDocuments({ targetId: sessionId })).toBe(0);
+      const service = new SessionService(f.local, keyring, conn);
+      await service.reconcileReplayAuditForSession(sessionId, crypto.randomUUID());
+      expect(await audit.countDocuments({ targetId: sessionId, eventType: 'SESSION_REPLAY_DETECTED',
+        actorId: String(f.user._id), outcome: 'FAILURE', at: revokedAt })).toBe(1);
+      const released = await sessions.findOne({ sessionId }).lean();
+      if (released) {
+        expect(released.replayAuditState).toBe('CONFIRMED');
+        expect(released.physicalDeleteAt).toEqual(expired);
+      }
+    } finally {
+      await sessions.deleteMany({ sessionId: { $in: [sessionId, ordinaryId] } });
+      f.runtime.dispose();
+    }
+  }, 100000);
 
   it('fails closed when the deterministic replay audit ID is occupied by mismatched evidence', async () => {
     const f = await fixture(['PASSWORD']);

@@ -1,0 +1,11 @@
+# P2-SEC-CLOSE-04 — replay retention implementation candidate
+
+Stacked on PR #77 at c0bd2bbaad487035810dc393eb6e30db47feea11. Owner expressly authorized coordinated implementation. Review branch only, not an accepted amendment or migration authorization. Proposal A in P2-DESIGN-02 is the candidate basis.
+
+- Logical absolute expiry unchanged; new physical TTL date; atomically hold replay marker and scrub refresh digest/device label at revocation. Confirm exact immutable evidence by primary-majority read, then release via guarded majority write; never restore session authority.
+- Index readiness rejects old/unexpected session TTL. Startup index creation refuses legacy TTL. Isolated recovery checks pending holds, reports aggregate outcomes; purge requires CONFIRMED and matching audit.
+- Explicit loopback-only CLI migration, maximum 100 rows per invocation, validates exact database and replica set, refuses unrecognized TTL, checks count before/after old index removal, backfills and verifies persisted shapes before new indexes. Existing lock and all-writers-stopped precondition. Nonzero/incomplete must not enable application startup. Re-run until completed. This does not reconstruct previously expired evidence. No rollback restoring old TTL with unresolved holds.
+- Run from built isolated repository: node apps/api/dist/scripts/auth-operator.js migrate-session-retention all MIGRATE_SESSION_RETENTION_V2 --exclusive-isolated-maintenance. Never point at Atlas. Reconcile using existing reconcile-replay-audits command. Migration must be independently tested before real use.
+- Automated candidate tests extend exact post-image, legacy reconciliation, purge guard and actual disposable TTL monitor behavior. No local run claimed; CI required. No live migration, credentials, production activation or merge.
+
+Remaining release gates: exact frozen contracts, database validator/direct writer fencing and old-binary deployment controls, audit-retention/purge serialization and approved retention, monitored capacity and recovery authority/cadence, fairness/continuation under persistent failed oldest holds, confirmed failover and migration interruption evidence. Current candidate is not a production closure claim. The owner has approved direction; independent acceptance must be separately recorded. No production provider changes.
