@@ -24,6 +24,7 @@ export class VADAdapter {
   private currentGeneration = 0;
   private isInitializing = false;
   private isRunning = false;
+  private starting = false;
   private callbacks: VADCallbacks = {};
 
   constructor(callbacks?: VADCallbacks) {
@@ -38,6 +39,7 @@ export class VADAdapter {
 
   public async initialize(options?: VADAdapterOptions): Promise<boolean> {
     const sessionGeneration = ++this.currentGeneration;
+    this.starting = false;
 
     // Dispose any previous instance permanently before creating a new one
     if (this.detector) {
@@ -114,44 +116,44 @@ export class VADAdapter {
 
   public async start(generation?: number): Promise<boolean> {
     const targetGeneration = generation ?? this.detectorGeneration;
-    if (!this.detector || (targetGeneration !== 0 && this.detectorGeneration !== targetGeneration)) {
-      return false;
-    }
-
+    const detector = this.detector;
+    if (!detector || this.detectorGeneration !== targetGeneration || this.currentGeneration !== targetGeneration || this.starting) return false;
+    if (this.isRunning) return true;
+    this.starting = true;
+    const owns = () => this.detector === detector && this.detectorGeneration === targetGeneration && this.currentGeneration === targetGeneration;
     try {
-      await this.detector.start();
-      // Re-validate that ownership has not changed during asynchronous startup
-      if (!this.detector || (targetGeneration !== 0 && this.detectorGeneration !== targetGeneration)) {
+      await detector.start();
+      if (!owns()) {
+        // Native start may acquire resources after an earlier destroy.
+        try { await detector.destroy(); } catch { /* best effort */ }
         return false;
       }
       this.isRunning = true;
       return true;
     } catch {
-      this.isRunning = false;
-      // If startup fails, destroy the failed detector to prevent audio context / mic resource leaks
-      if (this.detector && (targetGeneration === 0 || this.detectorGeneration === targetGeneration)) {
-        const failedInstance = this.detector;
+      if (owns()) {
+        this.isRunning = false;
         this.detector = null;
         this.detectorGeneration = 0;
-        try {
-          await failedInstance.destroy();
-        } catch {
-          // Safe disposal
-        }
       }
+      try { await detector.destroy(); } catch { /* best effort */ }
       return false;
+    } finally {
+      if (this.currentGeneration === targetGeneration) this.starting = false;
     }
   }
 
   public async pause(): Promise<void> {
-    if (!this.detector) return;
-    try {
-      await this.detector.pause();
-    } catch {
-      // safe pause
-    } finally {
-      this.isRunning = false;
-    }
+    const detector = this.detector;
+    const generation = this.detectorGeneration;
+    if (!detector) return;
+    this.isRunning = false;
+    // A pending native start cannot safely be paused; invalidate it.
+    if (this.starting) { await this.destroy(generation); return; }
+    this.starting = true;
+    try { await detector.pause(); }
+    catch { if (this.detector === detector) await this.destroy(generation); }
+    finally { if (this.detector === detector && this.currentGeneration === generation) this.starting = false; }
   }
 
   public async destroy(generation?: number): Promise<void> {
@@ -171,12 +173,14 @@ export class VADAdapter {
       if (this.currentGeneration === generation) {
         ++this.currentGeneration;
         this.isInitializing = false;
+        this.starting = false;
       }
       return;
     }
 
     // Unscoped destruction: permanently dispose active detector and advance generation
     ++this.currentGeneration;
+    this.starting = false;
     this.isRunning = false;
     this.isInitializing = false;
 

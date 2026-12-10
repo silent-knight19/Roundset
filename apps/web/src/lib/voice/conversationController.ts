@@ -96,6 +96,8 @@ export class ConversationController {
   private draftEdited = false;
   private audioEnabled = true;
   private currentAudio: ActiveAudio | null = null;
+  private synthesisAbort: AbortController | null = null;
+  private playbackTimer: ReturnType<typeof setTimeout> | null = null;
   private finalizeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private onStateChange?: (state: VoiceControllerState) => void;
@@ -215,6 +217,9 @@ export class ConversationController {
 
   private cancelPlayback(): void {
     ++this.playbackToken;
+    this.synthesisAbort?.abort(); this.synthesisAbort = null;
+    if (this.playbackTimer !== null) clearTimeout(this.playbackTimer);
+    this.playbackTimer = null;
     this.clearActiveAudio();
   }
 
@@ -511,6 +516,7 @@ export class ConversationController {
       return;
     }
     const currentToken = ++this.playbackToken;
+    const synthesis = new AbortController(); this.synthesisAbort = synthesis;
 
     this.setStage('generating');
     if (this.inputMode === 'voice') {
@@ -521,7 +527,21 @@ export class ConversationController {
     if (!this.isCurrent(sessionGen) || this.playbackToken !== currentToken) return;
     const startMs = performance.now();
     try {
-      const output = await synthesizeKokoro(text, this.voice);
+      let rejectAbort: (() => void) | undefined;
+      const timer = setTimeout(() => synthesis.abort(), 30_000);
+      let output: Awaited<ReturnType<typeof synthesizeKokoro>>;
+      try {
+        const cancelled = new Promise<never>((_, reject) => {
+          rejectAbort = () => reject(new Error('Synthesis cancelled'));
+          synthesis.signal.addEventListener('abort', rejectAbort, { once: true });
+        });
+        if (synthesis.signal.aborted) throw new Error('Synthesis cancelled');
+        output = await Promise.race([synthesizeKokoro(text, this.voice, synthesis.signal), cancelled]);
+      } finally {
+        clearTimeout(timer);
+        if (rejectAbort) synthesis.signal.removeEventListener('abort', rejectAbort);
+        if (this.synthesisAbort === synthesis) this.synthesisAbort = null;
+      }
 
       if (
         !this.isCurrent(sessionGen) ||
@@ -530,9 +550,19 @@ export class ConversationController {
         return;
       }
 
+      const playbackFailed = () => {
+        if (this.playbackToken !== currentToken || !this.isCurrent(sessionGen)) return;
+        this.cancelPlayback();
+        this.setStage('listening');
+        this.setStatus('Kokoro audio playback failed or timed out. Continue with your answer.');
+        if (this.inputMode === 'voice') this.startRecognition();
+      };
+      this.playbackTimer = setTimeout(playbackFailed, 15_000);
       const audio = playAudioBlob(output.blob, {
         onPlaying: () => {
           if (this.playbackToken !== currentToken || !this.isCurrent(sessionGen)) return;
+          if (this.playbackTimer !== null) clearTimeout(this.playbackTimer);
+          this.playbackTimer = setTimeout(playbackFailed, 180_000);
           this.setStage('speaking');
           this.setStatus(
             this.inputMode === 'voice'
@@ -565,17 +595,7 @@ export class ConversationController {
             this.startRecognition();
           }
         },
-        onError: () => {
-          if (this.playbackToken !== currentToken || !this.isCurrent(sessionGen)) return;
-          this.cancelPlayback();
-          this.setStage('listening');
-          this.setStatus(
-            'Kokoro audio playback failed. You can still answer by typing below.',
-          );
-          if (this.inputMode === 'voice') {
-            this.startRecognition();
-          }
-        },
+        onError: playbackFailed,
       });
       if (this.playbackToken === currentToken && this.isCurrent(sessionGen)) {
         this.currentAudio = audio;
@@ -589,6 +609,7 @@ export class ConversationController {
       ) {
         return;
       }
+      this.cancelPlayback();
       this.setStage('listening');
       this.setStatus('Kokoro synthesis unavailable. Please type your answer below.');
       if (this.inputMode === 'voice') {

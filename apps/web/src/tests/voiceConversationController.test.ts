@@ -824,6 +824,31 @@ describe('ConversationController', () => {
     controller.cleanup();
   });
 
+  it('recovers from hung synthesis without playing late audio', async () => {
+    let settle!: (value: ttsModule.TTSOutput) => void;
+    vi.spyOn(ttsModule, 'synthesizeKokoro').mockReturnValueOnce(new Promise(r => { settle = r; }));
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource() });
+    const start = controller.startSession();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await start;
+    expect(controller.getState().stage).toBe('listening');
+    expect(ttsModule.playAudioBlob).not.toHaveBeenCalled();
+    settle({ blob: new Blob(['late']), device: 'wasm', modelLoadMs: 0 });
+    await Promise.resolve();
+    expect(ttsModule.playAudioBlob).not.toHaveBeenCalled();
+    controller.cleanup();
+  });
+  it('recovers from a playback startup stall and ignores obsolete onplaying', async () => {
+    const controller = new ConversationController({ turnSource: createScriptedTurnSource() });
+    await controller.startSession();
+    const late = audioCallbacks.onPlaying;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(controller.getState().stage).toBe('listening');
+    expect(ttsModule.cancelAudio).toHaveBeenCalled();
+    late?.();
+    expect(controller.getState().stage).toBe('listening');
+    controller.cleanup();
+  });
   it('suppresses synthesis that completes after an authorization or deadline fence changes', async () => {
     let allowed = true;
     const delayed = deferred<ttsModule.TTSOutput>();
