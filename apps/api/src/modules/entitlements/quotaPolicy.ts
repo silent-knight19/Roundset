@@ -9,7 +9,7 @@ export function assertQuotaState(row: UsagePeriod): void {
   const base = planDefinition(plan).creditsPerPeriod;
   if (row.limit !== (base ?? 0) || !Number.isSafeInteger(row.adjustment) ||
       !Number.isSafeInteger(row.consumed) || row.consumed < 0 || ![0, 1].includes(row.reserved) ||
-      row.reservations.length !== row.reserved || new Set(row.reservations).size !== row.reservations.length ||
+      !Array.isArray(row.reservations) || row.reservations.length !== row.reserved || new Set(row.reservations).size !== row.reservations.length ||
       row.reservations.some(id => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) fail();
   if (base === null) { if (row.adjustment !== 0) fail(); }
   else if (base + row.adjustment < row.reserved + row.consumed || base + row.adjustment > MAX_ADJUSTED_CREDITS) fail();

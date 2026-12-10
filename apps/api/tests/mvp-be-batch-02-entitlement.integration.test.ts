@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
+import request from 'supertest';
+import { createApp } from '../src/app.js';
+import { loadEnv } from '../src/config/env.js';
+import { UnauthorizedError } from '../src/core/errors.js';
+import { GetEntitlementV2ResponseSchema } from '@roundset/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EntitlementService } from '../src/modules/entitlements/service.js';
 import { Phase3EntitlementCandidate } from '../src/modules/entitlements/phase3Candidate.js';
@@ -246,15 +251,103 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-02 real replica-set entitlement', () => 
     expect(await svc.lookup(free.claims)).toMatchObject({ available: 3 });
   }, 30000);
 
+  it('P3 candidate admin HTTP boundary: authenticated persisted role, origin, idempotency and no default mounting', async () => {
+    const svc = new Phase3EntitlementCandidate(conn); await svc.initialize();
+    const admin = await fixture(), f = await fixture();
+    await getUserModel(conn).updateOne({ _id: admin.user._id }, { $set: { role: 'ADMIN' } });
+    const config = loadEnv();
+    const app = createApp({ env: config, phase3Candidate: { service: svc, authenticate: async raw => {
+      // Synthetic signed-claims adapter: DB authority checks are real.
+      if (raw === 'Bearer fixture-admin') return admin.claims;
+      if (raw === 'Bearer fixture-user') return f.claims;
+      throw new UnauthorizedError();
+    } } });
+    const base = '/api/v1/admin/users/' + f.claims.sub, key = randomUUID(), body = {
+      plan: 'PAID_500', startsAt: new Date(Date.now() - 1000).toISOString(),
+      endsAt: new Date(Date.now() + 86400000).toISOString(), reason: 'Synthetic sandbox grant',
+    };
+    const send = (token: string, data: object, origin = config.WEB_ORIGIN) => request(app).put(base + '/entitlement')
+      .set('Origin', origin).set('Authorization', token).set('Idempotency-Key', key).send(data);
+    expect((await request(createApp({ env: config })).get('/api/v1/entitlements/me/v2')).status).toBe(404);
+    expect(() => createApp({ env: config, phase3Candidate: { service: svc, authenticate: async () => admin.claims },
+      entitlements: { assertReady: async () => undefined, authenticate: async () => admin.claims, lookup: service.lookup.bind(service) } })).toThrow('Invalid Phase 3 test composition');
+    expect((await request(app).get('/api/v1/entitlements/me/v2')).status).toBe(401);
+    expect((await send('Bearer fixture-user', body)).status).toBe(400); // self-grant forbidden
+    expect((await request(app).put('/api/v1/admin/users/' + admin.claims.sub + '/entitlement')
+      .set('Origin', config.WEB_ORIGIN).set('Authorization', 'Bearer fixture-user').set('Idempotency-Key', key).send(body)).status).toBe(403);
+    expect((await send('Bearer fixture-admin', body, 'https://foreign.example')).status).toBe(403);
+    expect((await send('Bearer fixture-admin', { ...body, userId: admin.claims.sub })).status).toBe(400);
+    const first = await send('Bearer fixture-admin', body);
+    expect(first.status).toBe(200);
+    expect((await send('Bearer fixture-admin', body)).body.data).toEqual(first.body.data);
+    expect((await send('Bearer fixture-admin', { ...body, plan: 'PAID_1000' })).status).toBe(409);
+    const read = await request(app).get('/api/v1/entitlements/me/v2').set('Authorization', 'Bearer fixture-user');
+    expect(GetEntitlementV2ResponseSchema.parse(read.body).data).toMatchObject({ plan: 'PAID_500', available: 25, candidateOnly: true });
+    const revoked = await request(app).post(base + '/entitlement/revoke').set('Origin', config.WEB_ORIGIN)
+      .set('Authorization', 'Bearer fixture-admin').set('Idempotency-Key', randomUUID()).send({ reason: 'Synthetic revoke' });
+    expect(revoked.status).toBe(200);
+    expect((await request(app).get('/api/v1/entitlements/me/v2').set('Authorization', 'Bearer fixture-user')).body.data.plan).toBe('FREE');
+  }, 30000);
+
+  it('P3 candidate 100-way last-credit race and admin adjustment preserve one ledger effect', async () => {
+    const svc = new Phase3EntitlementCandidate(conn), peer = new Phase3EntitlementCandidate(other);
+    await svc.initialize(); await peer.initialize();
+    const f = await fixture(), admin = await fixture();
+    await getUserModel(conn).updateOne({ _id: admin.user._id }, { $set: { role: 'ADMIN' } });
+    const ids = Array.from({ length: 100 }, () => randomUUID());
+    const outcomes = await Promise.allSettled(ids.map((id, i) => runAuthTransaction(i % 2 ? conn : other,
+      tx => (i % 2 ? svc : peer).reserve(f.claims, tx, id, 15, required))));
+    const winners = outcomes.flatMap((outcome, i) => outcome.status === 'fulfilled' ? [i] : []);
+    expect(winners).toHaveLength(1);
+    const id = ids[winners[0]!]!, first = await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, id, 15, required));
+    await runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, first.periodKey, required));
+    expect(await svc.lookup(f.claims)).toMatchObject({ consumed: 1, available: 0 });
+    const nextId = randomUUID(), adjustment = randomUUID();
+    const [adjusted, reserved] = await Promise.allSettled([
+      svc.adjust(admin.claims, f.claims.sub, adjustment, 'Synthetic extra credit', 1),
+      runAuthTransaction(other, tx => peer.reserve(f.claims, tx, nextId, 15, required)),
+    ]);
+    if (adjusted.status === 'rejected') await svc.adjust(admin.claims, f.claims.sub, adjustment, 'Synthetic extra credit', 1);
+    if (reserved.status === 'rejected') await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, nextId, 15, required));
+    expect(await svc.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 1, available: 0 });
+    expect(await runAuthTransaction(conn, tx => svc.reconcile(f.claims, tx, first.periodKey))).toMatchObject({ ok: true });
+    await runAuthTransaction(conn, tx => svc.release(f.claims, tx, nextId, first.periodKey));
+    expect(await svc.lookup(f.claims)).toMatchObject({ available: 1 });
+  }, 45000);
+
+  it('P3 candidate paid renewal and VIP expiry never carry unspent credits or authorize old reservations', async () => {
+    let clock = new Date();
+    const svc = new Phase3EntitlementCandidate(conn, () => clock); await svc.initialize();
+    const admin = await fixture(), f = await fixture(), vip = await fixture();
+    await getUserModel(conn).updateOne({ _id: admin.user._id }, { $set: { role: 'ADMIN' } });
+    const start = new Date(clock), end = new Date(clock.getTime() + 10000);
+    await svc.grant(admin.claims, f.claims.sub, randomUUID(), 'Synthetic paid period', { plan: 'PAID_250', startsAt: start, endsAt: end });
+    await svc.grant(admin.claims, vip.claims.sub, randomUUID(), 'Synthetic VIP period', { plan: 'VIP', startsAt: start, endsAt: end });
+    const a = randomUUID(), b = randomUUID();
+    const paid = await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, a, 45, required));
+    const unlimited = await runAuthTransaction(conn, tx => svc.reserve(vip.claims, tx, b, 60, required));
+    clock = end;
+    for (const [owner, id, receipt] of [[f, a, paid], [vip, b, unlimited]] as const) {
+      await expect(runAuthTransaction(conn, tx => svc.consume(owner.claims, tx, id, receipt.periodKey, required))).rejects.toMatchObject({ code: 'RESERVATION_EXPIRED' });
+      await runAuthTransaction(conn, tx => svc.release(owner.claims, tx, id, receipt.periodKey));
+      await expect(runAuthTransaction(conn, tx => svc.requirePremium(owner.claims, tx))).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    }
+    await svc.grant(admin.claims, f.claims.sub, randomUUID(), 'Synthetic renewal', { plan: 'PAID_250', startsAt: end, endsAt: new Date(end.getTime() + 86400000) });
+    const next = await svc.lookup(f.claims);
+    expect(next).toMatchObject({ plan: 'PAID_250', available: 10, consumed: 0, reserved: 0 });
+    expect(next.periodKey).not.toBe(paid.periodKey);
+    expect(await runAuthTransaction(conn, tx => svc.reconcile(f.claims, tx, paid.periodKey))).toMatchObject({ ok: true });
+  }, 30000);
+
   it('P3 candidate refund requires durable system-abort evidence, never integrity termination', async () => {
     const svc = new Phase3EntitlementCandidate(conn); await svc.initialize();
     const f = await fixture(), id = randomUUID();
     const r = await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, id, 15, required));
-    await runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, r.periodKey, required));
+    const committed = await runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, r.periodKey, required));
     const refund = () => runAuthTransaction(conn, tx => svc.refundVerified(f.claims, tx, id, r.periodKey));
     await expect(refund()).rejects.toMatchObject({ statusCode: 409 });
     const now = new Date(), row = { userId: f.user._id, interviewId: id, reservationId: id, periodKey: r.periodKey,
-      slotActive: false, status: 'ABORTED_SYSTEM', startedAt: now, publicSequence: 4 };
+      slotActive: false, status: 'ABORTED_SYSTEM', startedAt: committed.createdAt, publicSequence: 4 };
     await conn.db!.collection('interviews').insertOne(row);
     await conn.db!.collection('interviewEvents').insertOne({ userId: f.user._id, interviewId: id, publicSequence: 4, type: 'TERMINATED_INTEGRITY', at: now });
     await expect(refund()).rejects.toMatchObject({ statusCode: 409 });
