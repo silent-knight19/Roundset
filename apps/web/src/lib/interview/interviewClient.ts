@@ -65,13 +65,14 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
     if (!current()) throw new InterviewClientError('stale');
   }
 
-  async function exchange<T>(path: string, specs: readonly ResponseSpec<T>[], signal?: AbortSignal, mutation?: { key: string; body: string }): Promise<T> {
+  async function exchange<T>(path: string, specs: readonly ResponseSpec<T>[], signal?: AbortSignal, mutation?: { key?: string; body: string; method?: 'PUT' }): Promise<T> {
     assertCurrent();
     if (signal?.aborted) throw new InterviewClientError('cancelled');
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, timeoutMs);
+    const codeRequest = /\/code(?:\?|$)/.test(path);
     let dispatched = false;
     let rejectAbort: (() => void) | undefined;
     try {
@@ -83,20 +84,21 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
         assertCurrent();
         if (controller.signal.aborted) throw new InterviewClientError(dispatched && mutation ? 'uncertain' : 'cancelled');
         const privateCommand = mutation && (path === '/interviews' || /\/(preflight|start|finalize|advance|evaluate)$/.test(path));
-        if (privateCommand && options.processingAllowed && !options.processingAllowed(path.endsWith('/evaluate') ? 'evaluation' : 'interview')) throw new InterviewClientError('rejected', 'AI_PRIVACY_INELIGIBLE');
+        if ((privateCommand || codeRequest) && options.processingAllowed && !options.processingAllowed(path.endsWith('/evaluate') ? 'evaluation' : 'interview')) throw new InterviewClientError('rejected', 'AI_PRIVACY_INELIGIBLE');
         dispatched = true;
         const response = await fetcher('/api/v1' + path, {
-          method: mutation ? 'POST' : 'GET',
+          method: mutation ? mutation.method ?? 'POST' : 'GET',
           cache: 'no-store', credentials: 'omit', redirect: 'error',
           headers: {
             Accept: 'application/json', Authorization: 'Bearer ' + token,
-            ...(mutation ? { 'Content-Type': 'application/json', 'Idempotency-Key': mutation.key } : {}),
+            ...(mutation ? { 'Content-Type': 'application/json' } : {}),
+            ...(mutation?.key ? { 'Idempotency-Key': mutation.key } : {}),
           },
           body: mutation?.body, signal: controller.signal,
         });
         assertCurrent();
         if (controller.signal.aborted) throw new InterviewClientError(mutation ? 'uncertain' : 'cancelled');
-        const raw: unknown = await response.json();
+        const raw: unknown = codeRequest ? await readBoundedCodeResponse(response, controller.signal) : await response.json();
         assertCurrent();
         return { status: response.status, raw };
       };
@@ -270,6 +272,71 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
     return new Blob([bytes.slice().buffer], { type: 'application/pdf' });
   }
 
+  async function readBoundedCodeResponse(response: Response, signal: AbortSignal): Promise<unknown> {
+    const limit = c.CODE_CANDIDATE_LIMITS.maxResponseBytes;
+    const media = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    const length = response.headers.get('content-length');
+    if (media !== 'application/json' || !response.body ||
+        (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) ||
+        (response.status === 200 && !response.headers.get('cache-control')?.split(',')
+          .some(s => s.trim().toLowerCase() === 'no-store'))) throw new InterviewClientError('unavailable');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let total = 0, raw = '';
+    try {
+      for (;;) {
+        const part = await reader.read();
+        assertCurrent();
+        if (signal.aborted) throw new InterviewClientError('cancelled');
+        if (part.done) break;
+        total += part.value.byteLength;
+        if (total > limit) throw new InterviewClientError('unavailable');
+        raw += decoder.decode(part.value, { stream: true });
+      }
+      return JSON.parse(raw + decoder.decode()) as unknown;
+    } finally {
+      void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+  }
+  function verifyCodeBinding(snapshot: c.CodeCandidateSnapshot, id: string, input: c.ReadCodeCandidate) {
+    if (snapshot.interviewId !== id || snapshot.questionId !== input.questionId ||
+        snapshot.turnId !== input.turnId || snapshot.publicSequence !== input.expectedSequence)
+      throw new InterviewClientError('unavailable');
+  }
+  async function readCode(id: string, raw: c.ReadCodeCandidate, signal?: AbortSignal) {
+    const input = validated(c.ReadCodeCandidateSchema, raw);
+    const query = new URLSearchParams({ questionId: input.questionId, turnId: input.turnId,
+      expectedSequence: String(input.expectedSequence) });
+    const result = await exchange(interview(id) + '/code?' + query.toString(),
+      [spec(200, c.ReadCodeCandidateResponseSchema)], signal);
+    assertCurrent();
+    if (result) verifyCodeBinding(result, id, input);
+    return result;
+  }
+  async function saveCode(id: string, raw: c.SaveCodeCandidate, signal?: AbortSignal) {
+    const input = validated(c.SaveCodeCandidateSchema, raw);
+    const body = JSON.stringify(input);
+    if (new TextEncoder().encode(body).byteLength > c.CODE_CANDIDATE_LIMITS.maxRequestBytes)
+      throw new InterviewClientError('invalid_input');
+    try {
+      const result = await exchange(interview(id) + '/code', [spec(200, c.SaveCodeCandidateResponseSchema)],
+        signal, { method: 'PUT', body });
+      assertCurrent();
+      verifyCodeBinding(result, id, input);
+      if (result.source !== input.source || result.language !== input.language ||
+          (result.revision !== input.expectedRevision && result.revision !== input.expectedRevision + 1))
+        throw new InterviewClientError('uncertain');
+      return result;
+    } catch (error) {
+      // Invalid/mismatched success may follow a committed write. Reconcile
+      // with a fresh read before sending a different revision.
+      if (error instanceof InterviewClientError && ['unavailable', 'cancelled'].includes(error.kind))
+        throw new InterviewClientError('uncertain');
+      throw error;
+    }
+  }
+
   function get<T>(path: string, schema: Parser<Envelope<T>>, signal?: AbortSignal) {
     return exchange(path, [spec(200, schema)], signal);
   }
@@ -291,7 +358,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
   type Evaluate = c.EvaluateInterviewResponse['data'] | c.EvaluateInterviewPendingResponse['data'];
   return {
     isCurrent: current,
-    report, reportPdf,
+    report, reportPdf, readCode, saveCode,
     entitlements: (signal?: AbortSignal) => get('/entitlements/me', c.GetEntitlementsMeResponseSchema, signal),
     list: (input: Partial<c.ListInterviewsQuery> = {}, signal?: AbortSignal) => {
       const query = validated(c.ListInterviewsQuerySchema, input);
