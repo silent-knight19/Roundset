@@ -190,6 +190,30 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
+  it.each(['invalid-json', 'truncated', 'wrong-model', 'inconsistent-usage'] as const)('accounts for %s without publishing a question or repeating a send', async kind => {
+    const f = await setup();
+    f.transport.mockResolvedValueOnce(new Response(JSON.stringify({
+      model: kind === 'wrong-model' ? 'unapproved' : GROQ_MODEL_ID,
+      choices: [{ finish_reason: kind === 'truncated' ? 'length' : 'stop', message: { content: 'not valid question JSON' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: kind === 'inconsistent-usage' ? 201 : 200 },
+    })));
+    await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toMatchObject({
+      code: kind === 'truncated' ? 'AI_OUTPUT_TRUNCATED' : 'AI_SCHEMA_INVALID',
+    });
+    const known = kind === 'invalid-json' || kind === 'truncated';
+    const attempt = await conn.db!.collection('generationAttempts').findOne({ accountId: f.c.budget.accountId });
+    expect(attempt?.state).toBe(known ? 'SETTLED' : 'UNKNOWN');
+    const usage = await conn.db!.collection('providerUsage').findOne({ accountId: f.c.budget.accountId });
+    if (known) expect(usage).toMatchObject({ actualTokens: 200 });
+    else expect(usage).toBeNull();
+    const account = await conn.db!.collection('providerBudgets').findOne({ 'config.accountId': f.c.budget.accountId });
+    expect(account?.entries[0]).toMatchObject({ active: !known, tokens: attempt?.reservedTokens });
+    expect(await f.read()).toMatchObject({ status: 'READY', stateVersion: 3, attemptsUsedTotal: 1, publicSequence: 1 });
+    expect(await conn.db!.collection('questions').countDocuments({ interviewId: f.row.interviewId })).toBe(0);
+    await expect(f.runtime.generateAndPublish(f.claims, f.command)).rejects.toThrow();
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
   it('budget rejection rolls back real P2 user/session and interview attempt writes', async () => {
     const f = await setup(1);
     const now = Date.now();
