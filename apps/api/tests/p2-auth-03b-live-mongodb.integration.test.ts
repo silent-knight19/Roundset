@@ -27,6 +27,7 @@ import { getReauthTicketModel } from '../src/modules/identity/models/index.js';
 import { signAccessToken } from '../src/modules/auth/session/jwt.js';
 import { bootstrapAdmin, purgePendingAccount } from '../src/modules/auth/privacy/operator.js';
 import { reconcileReplayAuditBatch } from '../src/modules/auth/privacy/replay-audit-operator.js';
+import { closeExpiredAccountOperations } from '../src/modules/auth/privacy/operation-maintenance.js';
 import { MockSmsSender } from '../src/modules/auth/phone/mock-sms.sender.js';
 import { computeSubjectDigest } from '../src/modules/auth/otp/crypto.js';
 
@@ -751,6 +752,35 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
       const wrongAction = c.body.data.operationId;
       expect((await patch(wrongAction)).status).toBe(409);
       expect((await cancel(wrongAction)).body.data.state).toBe('CANCELLED');
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
+  it('P2 isolated maintenance atomically closes expired reservations and never commits or cancels a live action', async () => {
+    const f = await fixture(['PASSWORD']), other = await fixture(['PASSWORD']);
+    const rows = conn.db!.collection('authOperations');
+    const bearer = 'Bearer ' + f.first.token, base = '/api/v1/auth/operations';
+    const reserve = (x: typeof f) => request(x.app).post(base).set('Authorization', 'Bearer ' + x.first.token).set('Origin', origin).send({ action: 'PATCH_PROFILE' });
+    try {
+      const expired = await reserve(f), live = await reserve(other);
+      expect(expired.status).toBe(201); expect(live.status).toBe(201);
+      const expiredId = expired.body.data.operationId, liveId = live.body.data.operationId;
+      await rows.updateOne({ operationId: expiredId }, { $set: { expiresAt: new Date(Date.now() - 60_000) } });
+      // No TTL before the durable CAS.
+      expect(await rows.findOne({ operationId: expiredId })).not.toHaveProperty('physicalDeleteAt');
+      const result = await closeExpiredAccountOperations(conn);
+      expect(result).toMatchObject({ scanned: 1, cancelled: 1, failed: 0, more: false });
+      const cancelled = await rows.findOne({ operationId: expiredId });
+      expect(cancelled?.state).toBe('CANCELLED');
+      expect(cancelled?.physicalDeleteAt.getTime() - cancelled?.resolvedAt.getTime()).toBe(24 * 60 * 60_000);
+      expect((await rows.findOne({ operationId: liveId }))?.state).toBe('RESERVED');
+      const late = await request(f.app).patch('/api/v1/me').set('Authorization', bearer).set('Origin', origin)
+        .set('X-Roundset-Operation-Id', expiredId).send({ displayName: 'Late synthetic mutation' });
+      expect(late.status).toBe(409);
+      expect((await getUserModel(conn).findById(f.user._id))?.displayName).not.toBe('Late synthetic mutation');
+      const before = await rows.findOne({ operationId: expiredId });
+      expect(await closeExpiredAccountOperations(conn)).toMatchObject({ scanned: 0, cancelled: 0, more: false });
+      expect(await rows.findOne({ operationId: expiredId })).toEqual(before);
+      await request(other.app).post(base + '/' + liveId + '/cancel').set('Authorization', 'Bearer ' + other.first.token).set('Origin', origin).send({});
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
 
