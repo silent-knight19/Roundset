@@ -65,6 +65,6 @@ describe.skipIf(process.env.RUN_SESSION_RETENTION_REHEARSAL !== 'true')('isolate
     expect(await current.findOne({ sessionId: held.sessionId })).toMatchObject({ replayAuditState: 'PENDING' });
     // A valid v2 shape is admitted. Validator is not an authorization fence:
     // it cannot prove the separate immutable audit or prevent privileged DDL.
-    await current.insertOne({ ...normal[0]!, sessionId: randomUUID(), physicalDeleteAt: future });
+    await current.insertOne({ ...normal[0]!, _id: new Types.ObjectId(), sessionId: randomUUID(), physicalDeleteAt: future });
   }, 60000);
 });
