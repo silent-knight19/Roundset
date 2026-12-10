@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { isIP } from 'node:net';
 import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/rate-limit/types.js';
-import { GetEntitlementsMeResponseSchema, InterviewEmptyQuerySchema } from '@roundset/contracts';
+import { GetEntitlementsMeResponseSchema, InterviewEmptyQuerySchema, GetPlansResponseSchema, publicPlanCatalog } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
 import { getRequestId } from '../core/request-id.js';
 import { createFloodShedderMiddleware, type InProcessFloodShedder } from '../modules/auth/rate-limit/flood-shedder.js';
@@ -21,6 +21,20 @@ export function createEntitlementRouter(options: { allowedOrigin: string; admiss
     windowMs: 60_000, limit: 60, legacyHeaders: false, standardHeaders: false, passOnStoreError: false,
     keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
     handler: (_req, res, next) => { res.setHeader('Retry-After', '60'); next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED')); },
+  });
+  // Static public specifications: no account lookup, provider call or checkout.
+  router.get('/plans', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.headers['sec-fetch-site'] === 'cross-site' ||
+        (req.headers.origin !== undefined && req.headers.origin !== options.allowedOrigin)) {
+      return next(new HttpError(403, 'FORBIDDEN', 'Forbidden origin'));
+    }
+    next();
+  }, createFloodShedderMiddleware(options.admission), subnetLimit, (req, res, next) => {
+    try {
+      if (!InterviewEmptyQuerySchema.safeParse(req.query).success) throw new InvalidInputError('Invalid plan request');
+      res.json(GetPlansResponseSchema.parse({ data: publicPlanCatalog(), meta: { requestId: getRequestId(res, req) } }));
+    } catch (error) { next(error); }
   });
   let active = 0;
   router.get('/entitlements/me', (req, res, next) => {
