@@ -8,6 +8,7 @@ import { SessionKeyring, SessionService } from '../modules/auth/session/index.js
 import { reconcileReplayAuditBatch } from '../modules/auth/privacy/replay-audit-operator.js';
 import { migrateSessionRetentionBatch } from '../modules/auth/privacy/session-retention-migration.js';
 import { replayCursorPath, loadReplayCursor, saveReplayCursor } from './replay-cursor-file.js';
+import { closeExpiredAccountOperations } from '../modules/auth/privacy/operation-maintenance.js';
 
 /** Explicit standalone CLI, never imported/mounted by the application.
  * Only loopback rs0/roundset_test; operator must stop every writer first.
@@ -15,12 +16,13 @@ import { replayCursorPath, loadReplayCursor, saveReplayCursor } from './replay-c
 async function main(): Promise<void> {
   const [action, userId, reason, confirmation, ...extra] = process.argv.slice(2);
   const reconcile = action === 'reconcile-replay-audits' && userId === 'all' && reason === 'RECONCILE_REPLAY_AUDIT';
+  const closeOperations = action === 'close-expired-operations' && userId === 'all' && reason === 'CLOSE_EXPIRED_OPERATIONS';
   const migrate = action === 'migrate-session-retention' && userId === 'all' && reason === 'MIGRATE_SESSION_RETENTION_V2';
   const accountAction = Boolean(userId && /^[a-f0-9]{24}$/.test(userId) &&
     ((action === 'bootstrap-admin' && reason === 'INITIAL_ADMIN_BOOTSTRAP') ||
       (action === 'purge-account' && reason === 'DELETE_PENDING_ACCOUNT')));
   if (extra.length || !userId || confirmation !== '--exclusive-isolated-maintenance' ||
-      !(migrate || reconcile || accountAction)) throw new Error('Invalid operator arguments');
+      !(migrate || reconcile || closeOperations || accountAction)) throw new Error('Invalid operator arguments');
   const config = loadEnv();
   if (!isIsolatedMockAuthConfig(config) || !config.MONGODB_URI) throw new Error('Isolated configuration required');
   if (process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new Error('Emulator not supported');
@@ -41,7 +43,11 @@ async function main(): Promise<void> {
       return;
     }
     await assertIsolatedOperatorDatabase(connection);
-    if (reconcile) {
+    if (closeOperations) {
+      const report = await closeExpiredAccountOperations(connection);
+      process.stdout.write(JSON.stringify(report) + '\n');
+      if (report.failed || report.more) throw new Error('Operation maintenance batch incomplete');
+    } else if (reconcile) {
       // Recovery requires no token issuance, provider operation or keyring initialization.
       const service = new SessionService(config, new SessionKeyring(config), connection);
       try {
