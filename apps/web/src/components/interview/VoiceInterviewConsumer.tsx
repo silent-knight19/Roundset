@@ -22,13 +22,14 @@ const stageText: Record<VoiceControllerState['stage'], string> = {
 /** Candidate voice workspace; only injected/test callers until the activation gate passes.
  * The parent must mount one consumer per owner/interview and never run a parallel text writer.
  */
-export function VoiceInterviewConsumer({ client, initial, runtime, processingAllowed, activationAllowed, onSnapshot, onRecovery }: {
+export function VoiceInterviewConsumer({ client, initial, runtime, processingAllowed, activationAllowed, onSnapshot, onRecovery, onSubmission }: {
   client: InterviewClient;
   initial: CandidateInterviewSnapshot;
   runtime: VoiceRuntime;
   processingAllowed: () => boolean;
   activationAllowed: boolean;
   onSnapshot: (snapshot: CandidateInterviewSnapshot) => void;
+  onSubmission?: (questionId: string, sequence: number) => void;
   onRecovery: (unknownOutcome?: boolean, submittedQuestionId?: string, submittedSequence?: number) => void;
 }) {
   const authoritative = useRef(initial);
@@ -170,7 +171,14 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
         <p className="text-xs text-slate-600">Editing pauses dictation for this answer. Check the transcript before selecting Done answering.</p>
         <div className="flex flex-wrap gap-2"><button className={primary} type="button" disabled={!canAnswer || !draft.trim() || draft.length > INTERVIEW_MVP_POLICY.maxAnswerCharacters} onClick={() => {
           if (!canAnswer || submitted.current || !controller.current || !permitted() || currentTime() === 0) return;
-          submitted.current = true; unknownOutcome.current = true; submittedQuestion.current = authoritative.current.currentQuestion?.questionId; submittedSequence.current = authoritative.current.publicSequence; void controller.current.submitAnswer(draft);
+          const current = authoritative.current;
+          if (!current.currentQuestion) return;
+          // Parent owns the cross-workspace mutation fence, even when this
+          // component is removed before the operation acknowledgement.
+          onSubmission?.(current.currentQuestion.questionId, current.publicSequence);
+          submitted.current = true; unknownOutcome.current = true;
+          submittedQuestion.current = current.currentQuestion.questionId; submittedSequence.current = current.publicSequence;
+          void controller.current.submitAnswer(draft);
         }}>Done answering</button>
           <button className={secondary} type="button" disabled={state?.stage !== 'speaking' && state?.stage !== 'generating'} onClick={() => controller.current?.manualInterrupt()}>Interrupt Ellis</button>
           <button className={secondary} type="button" disabled={!state || state.stage === 'setup' || state.stage === 'error' || state.stage === 'completed' || state.inputMode === 'typed_only'} onClick={() => controller.current?.useTypedFallback()}>Use typed answers</button></div>

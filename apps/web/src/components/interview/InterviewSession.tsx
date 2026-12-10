@@ -24,8 +24,8 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
   const [voiceAllowed, setVoiceAllowed] = useState(false);
   const voiceOwnsTurn = useRef(false);
   const voiceLoad = useRef<AbortController | null>(null);
-  const liveVoiceAccess = useRef({ processingApproved, loadVoiceRuntime });
-  liveVoiceAccess.current = { processingApproved, loadVoiceRuntime };
+  const liveVoiceAccess = useRef({ processingApproved, loadVoiceRuntime, integrityBlocked: false });
+  liveVoiceAccess.current = { processingApproved, loadVoiceRuntime, integrityBlocked: Boolean(integrity?.recoveryRequired || integrity?.terminated) };
   const microphoneBusy = useRef(false);
   const [microphoneCheckBusy, setMicrophoneCheckBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
@@ -75,8 +75,11 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
 
   useEffect(() => {
     if (recoveryRequired && (voiceOwnsTurn.current || voiceRuntime || voiceLoading)) {
+      // Retain a pending voice mutation marker across integrity-forced
+      // unmount. A local abort does not prove the server rolled back.
       voiceLoad.current?.abort();
       voiceLoad.current = null;
+      if (voiceUncertain.current) markUncertain('generation');
       voiceOwnsTurn.current = false;
       setVoiceRuntime(null);
       setVoiceLoading(false);
@@ -111,6 +114,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     authoritative.current = incoming;
     const sample = performance.now();
     setObservedAt(sample); setNow(sample); setSnapshot(incoming);
+    if (voiceOwnsTurn.current && voiceUncertain.current && voiceResolved(incoming)) voiceUncertain.current = null;
     if (isTerminalInterviewStatus(incoming.status)) {
       clearUncertainty(); setClosedTurn(null); setDurableRetry(null); setGenerationStatus(null);
       voiceLoad.current?.abort(); voiceLoad.current = null;
@@ -399,16 +403,17 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
     }
   }
   useEffect(() => {
-    if (voiceLoading && (!processingApproved || !loadVoiceRuntime || expired)) {
+    if ((voiceLoading || voiceRuntime) && (!processingApproved || !loadVoiceRuntime || expired)) {
       voiceLoad.current?.abort(); voiceLoad.current = null;
-      voiceOwnsTurn.current = false; setVoiceLoading(false);
-      setError('Voice access or deadline changed during setup. Check server state.');
+      if (voiceUncertain.current) markUncertain('generation');
+      voiceOwnsTurn.current = false; setVoiceLoading(false); setVoiceRuntime(null);
+      setError('Voice access or deadline changed. Check server state.');
     }
-  }, [processingApproved, loadVoiceRuntime, expired, voiceLoading]);
+  }, [processingApproved, loadVoiceRuntime, expired, voiceLoading, voiceRuntime]);
   function leaveVoice(unknownOutcome = false, submittedQuestionId?: string, submittedSequence?: number) {
     voiceLoad.current?.abort(); voiceLoad.current = null;
     voiceOwnsTurn.current = false; setVoiceRuntime(null); setVoiceLoading(false);
-    if (unknownOutcome) voiceUncertain.current = { questionId: submittedQuestionId, sequence: submittedSequence };
+    if (unknownOutcome && !voiceUncertain.current) voiceUncertain.current = { questionId: submittedQuestionId, sequence: submittedSequence };
     markUncertain('generation');
     // Release media first, then read authoritative state; never launch a
     // replacement FINALIZE/ADVANCE from the fallback transition.
@@ -423,7 +428,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
   const seconds = clock === null ? null : Math.ceil(clock / 1000) % 60;
   const durableStart = snapshot?.recovery?.kind === 'START' && durableRetry !== null && durableRetry === recoveryIdentity(snapshot);
   const durableAdvance = snapshot?.recovery?.kind === 'ADVANCE' && durableRetry !== null && durableRetry === recoveryIdentity(snapshot);
-  const canAnswer = !!question && snapshot?.status === 'ACTIVE' && !expired && !busy && !uncertain && !recoveryRequired && processingApproved && !voiceOwnsTurn.current;
+  const canAnswer = !!question && snapshot?.status === 'ACTIVE' && !expired && !busy && !uncertain && !recoveryRequired && processingApproved && !voiceOwnsTurn.current && !voiceUncertain.current;
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div ref={workspaceRef} data-interview-workspace className="mx-auto max-w-5xl space-y-5">
     <header className="flex flex-wrap items-end justify-between gap-4">
@@ -441,7 +446,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
       <section className={panel + ' space-y-5'} aria-labelledby="session-heading">
         <h2 ref={heading} tabIndex={-1} id="session-heading" className="text-xl font-semibold focus:outline-none">{terminal ? 'Interview finished' : question ? 'Current question' : 'Session readiness'}</h2>
         {terminal ? <div className="space-y-4"><p className="text-sm text-slate-600">Server-confirmed outcome: {readable(snapshot.status)}.</p>{snapshot.status === 'COMPLETED' && <Link to={'/interview/' + id + '/result'} className={primary}>Open evaluation</Link>}<Link to="/dashboard" className={secondary}>Return to dashboard</Link></div> :
-          voiceRuntime ? <VoiceInterviewConsumer client={client} initial={snapshot} runtime={voiceRuntime} activationAllowed={!!loadVoiceRuntime && voiceAllowed} processingAllowed={() => liveVoiceAccess.current.processingApproved && !!liveVoiceAccess.current.loadVoiceRuntime && client.isCurrent()} onSnapshot={publish} onRecovery={leaveVoice} /> : voiceLoading ? <Notice>Loading local voice runtime… <button type="button" className="underline" onClick={() => leaveVoice()}>Cancel voice setup</button></Notice> : question ? <>
+          voiceRuntime ? <VoiceInterviewConsumer client={client} initial={snapshot} runtime={voiceRuntime} activationAllowed={!!loadVoiceRuntime && voiceAllowed} processingAllowed={() => liveVoiceAccess.current.processingApproved && !!liveVoiceAccess.current.loadVoiceRuntime && !liveVoiceAccess.current.integrityBlocked && voiceOwnsTurn.current && client.isCurrent()} onSnapshot={publish} onSubmission={(questionId, sequence) => { voiceUncertain.current = { questionId, sequence }; }} onRecovery={leaveVoice} /> : voiceLoading ? <Notice>Loading local voice runtime… <button type="button" className="underline" onClick={() => leaveVoice()}>Cancel voice setup</button></Notice> : question ? <>
             <div className="rounded-xl border border-blue-100 bg-blue-50/50 p-4 sm:p-5"><p className="text-xs font-semibold uppercase tracking-widest text-blue-700">Ellis · {readable(question.type)}</p><p className="mt-3 whitespace-pre-wrap break-words text-lg leading-relaxed">{question.text}</p></div>
             <label className="block space-y-2 text-sm font-semibold">Your answer<textarea className={field + ' min-h-44 resize-y font-normal leading-relaxed'} value={draft} maxLength={INTERVIEW_MVP_POLICY.maxAnswerCharacters} onChange={event => setDraft(event.target.value)} disabled={!canAnswer} placeholder="Explain your reasoning clearly." /></label>
             <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-slate-500">{draft.length} / {INTERVIEW_MVP_POLICY.maxAnswerCharacters} characters</span><button className={primary} disabled={!canAnswer || !draft.trim()} onClick={finalize}>Done answering</button></div>
