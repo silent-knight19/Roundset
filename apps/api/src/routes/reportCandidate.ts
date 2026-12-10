@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { isIP } from 'node:net';
-import { InterviewIdParamsSchema, InterviewEmptyQuerySchema } from '@roundset/contracts';
+import { InterviewIdParamsSchema, InterviewEmptyQuerySchema, GetPremiumReportCandidateResponseSchema, REPORT_CANDIDATE_MAX_JSON_BYTES } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
 import { getRequestId } from '../core/request-id.js';
 import type { AccessTokenPayload } from '../modules/auth/session/types.js';
@@ -10,10 +10,11 @@ import { createFloodShedderMiddleware, type InProcessFloodShedder } from '../mod
 import { ReportCandidateService } from '../modules/evaluation/reportCandidate.js';
 import { renderReportPdfCandidate } from '../modules/evaluation/reportPdfCandidate.js';
 
-/** Explicit test-only router. Not imported by app.ts or server.ts. */
+/** Explicit test-only router; never mounted in the default application. */
 export function createReportCandidateRouter(options: {
   service: ReportCandidateService; allowedOrigin: string; admission: InProcessFloodShedder;
   authenticate(raw: string | undefined): Promise<AccessTokenPayload>;
+  assertReady(): Promise<void>;
 }) {
   if (process.env.NODE_ENV !== 'test' || !(options.service instanceof ReportCandidateService))
     throw new ServiceUnavailableError('Report unavailable');
@@ -38,6 +39,7 @@ export function createReportCandidateRouter(options: {
       if (!params.success || !InterviewEmptyQuerySchema.safeParse(req.query).success) throw new InvalidInputError();
       active++;
       try {
+        await options.assertReady();
         const claims = await options.authenticate(req.headers.authorization);
         const report = await options.service.read(claims, params.data.id);
         if (pdf) {
@@ -45,7 +47,12 @@ export function createReportCandidateRouter(options: {
           res.setHeader('Content-Type', 'application/pdf');
           res.setHeader('Content-Disposition', 'attachment; filename="roundset-report.pdf"');
           res.status(200).end(bytes);
-        } else res.status(200).json({ data: report, meta: { requestId: getRequestId(res, req) } });
+        } else {
+          const payload = GetPremiumReportCandidateResponseSchema.parse({ data: report, meta: { requestId: getRequestId(res, req) } });
+          const body = JSON.stringify(payload);
+          if (Buffer.byteLength(body) > REPORT_CANDIDATE_MAX_JSON_BYTES) throw new ServiceUnavailableError('Report unavailable');
+          res.status(200).type('application/json').end(body);
+        }
       } finally { active--; }
     } catch (error) { next(error); }
   });
