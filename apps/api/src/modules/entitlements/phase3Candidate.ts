@@ -9,7 +9,7 @@ import { getUserModel } from '../identity/models/index.js';
 import { IntegrityService } from '../integrity/service.js';
 import { EntitlementService } from './service.js';
 import { freePeriod } from './period.js';
-import { usageModels, type UsagePeriod, type UsageReceipt, type UsageKind } from './models.js';
+import { usageModels, type UsageReceipt, type UsageKind } from './models.js';
 import { grantModel, type PlanGrant } from './grants.js';
 import { assertQuotaState, quotaAvailable, assertPlanDuration, assertPremiumPlan, MAX_ADJUSTED_CREDITS } from './quotaPolicy.js';
 
@@ -192,7 +192,7 @@ export class Phase3EntitlementCandidate {
   private async admin(claims: AccessTokenPayload, target: string, requestId: string, reason: string,
     kind: 'GRANT' | 'REVOKE' | 'ADJUST', payload: unknown,
     effect: (userId: Types.ObjectId, now: Date, tx: ClientSession) => Promise<{ periodKey: string; delta: number }>) {
-    if (!UUID.test(requestId) || typeof reason !== 'string' || reason.trim().length < 5 || reason.length > 120 || /[\u0000-\u001f\u007f]/.test(reason)) invalid();
+    if (!UUID.test(requestId) || typeof reason !== 'string' || reason.trim().length < 5 || reason.length > 120 || Array.from(reason).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) invalid();
     return runAuthTransaction(this.conn, async tx => {
       const userId = await this.adminFence(claims, target, tx), now = this.clock();
       const id = adminId(claims.sub, requestId), requestDigest = hash([kind, target, reason, payload]);
