@@ -1,5 +1,5 @@
 import type { Connection } from 'mongoose';
-import { InterviewResourceIdSchema } from '@roundset/contracts';
+import { InterviewResourceIdSchema, PremiumReportCandidateSchema, type PremiumReportCandidateData } from '@roundset/contracts';
 import { HttpError, NotFoundError, ServiceUnavailableError } from '../../core/errors.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
@@ -115,7 +115,7 @@ export function buildReportCandidate(row: InterviewRecord, completedAt: number,
     return { questionId: q.questionId, score: d.scoreTenths / 10, criteria,
       modelAnswer: example, modelAnswerSource: 'RESTRICTED_REFERENCE_V1' as const };
   });
-  return { schemaVersion: 'PremiumReportCandidate.v1' as const, interviewId: row.interviewId,
+  return PremiumReportCandidateSchema.parse({ schemaVersion: 'PremiumReportCandidate.v1', interviewId: row.interviewId,
     completedAt: new Date(completedAt).toISOString(), overallScore: aggregateGroupedScore(details),
     transcript: transcript.map(t => {
       const score = scores.find(s => s.questionId === (t.parentQuestionId ?? t.questionId));
@@ -123,13 +123,14 @@ export function buildReportCandidate(row: InterviewRecord, completedAt: number,
       return { ...t, scoredQuestionId: score.questionId,
         annotations: score.criteria.flatMap(c => c.evidence.filter(e => e.turnId === t.turnId)
           .map(e => ({ criterion: c.criterion, quote: e.quote }))) };
-    }), scores, scoringPolicy: 'MAIN_QUESTIONS_WITH_FOLLOW_UP_EVIDENCE' as const };
+    }), scores, scoringPolicy: 'MAIN_QUESTIONS_WITH_FOLLOW_UP_EVIDENCE' });
 }
-export type PremiumReportCandidate = ReturnType<typeof buildReportCandidate>;
+export type PremiumReportCandidate = PremiumReportCandidateData;
 
 /** Explicit disposable-replica composition. No application/server mounting.
  * The same transaction checks fresh session, current entitlement and ownership.
- * Reads never create scores or make AI requests. */
+ * Reads never create scores or make AI requests. No additional stored report
+ * copies; existing purge guard continues to block unhandled source data. */
 export class ReportCandidateService {
   private constructor(private readonly conn: Connection, private readonly entitlements: Phase3EntitlementCandidate,
     private readonly interviews: InterviewStore, private readonly evaluations: DurableEvaluationStore) {}

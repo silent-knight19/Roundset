@@ -1,11 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import express from 'express';
 import { ReportCandidateService, buildReportCandidate } from '../src/modules/evaluation/reportCandidate.js';
 import { renderReportPdfCandidate } from '../src/modules/evaluation/reportPdfCandidate.js';
-import { createReportCandidateRouter } from '../src/routes/reportCandidate.js';
 import { grantModel } from '../src/modules/entitlements/grants.js';
-import { InProcessFloodShedder } from '../src/modules/auth/rate-limit/flood-shedder.js';
-import { createErrorHandler } from '../src/core/errors.js';
+import { GetPremiumReportCandidateResponseSchema } from '@roundset/contracts';
+import { assertNoUnhandledAccountData } from '../src/modules/auth/privacy/purge-domain-guard.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
@@ -511,15 +509,18 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     f.transport.mockImplementationOnce(async () => e.response());
     await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input);
     const svc = await ReportCandidateService.createFixture(conn);
-    const app = express();
     const stranger = await setup();
-    app.use('/api/v1', createReportCandidateRouter({ service: svc, allowedOrigin: 'https://roundset.example.test',
-      admission: new InProcessFloodShedder(), authenticate: async raw => {
-        if (raw === 'Bearer fixture-owner') return f.claims;
-        if (raw === 'Bearer fixture-stranger') return stranger.claims;
-        throw new UnauthorizedError();
-      } }));
-    app.use(createErrorHandler());
+    const origin = 'https://roundset.example.test';
+    const env = loadEnv({ NODE_ENV: 'test', MOCK_DATABASE: true, WEB_ORIGIN: origin });
+    const reportFixture = { service: svc, assertReady: async () => {}, authenticate: async (raw: string | undefined) => {
+      if (raw === 'Bearer fixture-owner') return f.claims;
+      if (raw === 'Bearer fixture-stranger') return stranger.claims;
+      throw new UnauthorizedError();
+    } };
+    const app = createApp({ env, reportFixture });
+    const unmounted = createApp({ env });
+    expect((await request(unmounted).get('/api/v1/interviews/' + f.row.interviewId + '/report')).status).toBe(404);
+    expect(() => createApp({ env: { ...env, NODE_ENV: 'production' }, reportFixture })).toThrow('Invalid report test composition');
     const get = (suffix = '', token = 'fixture-owner', id = f.row.interviewId) =>
       request(app).get('/api/v1/interviews/' + id + '/report' + suffix).set('Authorization', 'Bearer ' + token);
     const deny = await get();
@@ -538,6 +539,7 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect((await get('.pdf', 'fixture-stranger')).status).toBe(404);
     const report = await get();
     expect(report.status).toBe(200);
+    expect(GetPremiumReportCandidateResponseSchema.safeParse(report.body).success).toBe(true);
     expect(report.body.data).toMatchObject({ overallScore: 10, transcript: [{ turnId: e.turnId,
       answer: 'Use a unique key and replay the stored outcome; reject conflicting payloads.',
       scoredQuestionId: e.questionId, annotations: [{ criterion: 'correctness', quote: 'unique key' },
@@ -583,6 +585,12 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
         e.completed, qs, rs, details)).toThrow();
       expect(() => buildReportCandidate(row, e.completed, qs, [{ ...rs[0]!, turnId: 'wrong-turn' }], details)).toThrow();
     });
+    // Existing lifecycle cannot claim a complete purge while this domain remains unhandled.
+    await expect(assertNoUnhandledAccountData(conn, f.row.userId, new Set(['evaluations']))).rejects.toThrow();
+    await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { accountStatus: 'PENDING_DELETION' } });
+    expect((await get()).status).toBe(401);
+    expect((await get('.pdf')).status).toBe(401);
+    await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { accountStatus: 'ACTIVE' } });
     // An aggregate-only historical result is not reconstructed or rescored.
     await conn.db!.collection('evaluations').updateOne({ interviewId: f.row.interviewId }, { $unset: { scoreDetails: '' } });
     expect((await get()).status).toBe(409);

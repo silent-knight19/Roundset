@@ -4,6 +4,7 @@ import { InterviewResourceIdSchema, type FreeInterviewResultData, type Candidate
 import { useInterviewClient } from '../lib/interview/useInterviewClient';
 import { InterviewClientError, type InterviewClient } from '../lib/interview/interviewClient';
 import { newerSnapshot, pollResult } from '../lib/interview/recovery';
+import { PremiumReportPanel } from '../components/interview/PremiumReportPanel';
 import { Notice, panel, primary, secondary, safeMessage, useCandidateLoad } from '../components/interview/CandidateUi';
 
 export function InterviewResult({ client, id, processingApproved }: { client: InterviewClient; id: string; processingApproved: boolean }) {
@@ -108,7 +109,7 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
   }
   if (!client.isCurrent()) return <Notice error>Session changed. Sign in again.</Notice>;
   return <div className="mx-auto max-w-3xl space-y-5">
-    <header><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 ref={heading} tabIndex={-1} className="mt-3 text-3xl font-bold tracking-tight focus:outline-none">Interview result</h1><p className="mt-2 text-sm text-slate-600">Free plan · Aggregate evaluation only</p></header>
+    <header><Link to="/dashboard" className="text-sm font-medium text-blue-700">← Dashboard</Link><h1 ref={heading} tabIndex={-1} className="mt-3 text-3xl font-bold tracking-tight focus:outline-none">Interview result</h1><p className="mt-2 text-sm text-slate-600">Aggregate evaluation only · Detailed report access checked separately</p></header>
     <section className={panel + ' space-y-5'} aria-labelledby="evaluation-heading">
       <h2 ref={outcome} tabIndex={-1} id="evaluation-heading" className="text-lg font-semibold focus:outline-none">Overall assessment</h2>
       {data.kind === 'loading' && <Notice>Checking authorized result…</Notice>}
@@ -129,6 +130,8 @@ export function InterviewResult({ client, id, processingApproved }: { client: In
       {busy && <Notice>Waiting for evaluation… <button type="button" className="font-semibold underline" onClick={stopWaiting}>Stop waiting</button></Notice>}
       <div className="flex flex-wrap gap-3"><button className={secondary} disabled={busy} onClick={() => { setUpdated(null); setReconciledSnapshot(null); setRevision(value => value + 1); }}>Refresh result</button><Link className={secondary} to="/dashboard">Return to dashboard</Link></div>
     </section>
+    {data.kind === 'ready' && data.data.snapshot.status === 'COMPLETED' && result?.status === 'AVAILABLE' && result.overallScore !== null &&
+      <PremiumReportPanel key={id + ':' + revision} client={client} id={id} overallScore={result.overallScore} />}
   </div>;
 }
 export function InterviewResultPage() {

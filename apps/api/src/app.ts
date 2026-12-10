@@ -23,6 +23,8 @@ import { createPhoneRouter, type PhoneRouteServices } from './routes/phone.js';
 
 import { createEntitlementRouter, type EntitlementRouteServices } from './routes/entitlements.js';
 import { createInterviewRouter } from './routes/interviews.js';
+import { createReportCandidateRouter } from './routes/reportCandidate.js';
+import { ReportCandidateService } from './modules/evaluation/reportCandidate.js';
 import { createPhase3CandidateRouter, type Phase3RouteServices } from './routes/phase3Candidate.js';
 import { Phase3EntitlementCandidate } from './modules/entitlements/phase3Candidate.js';
 import type { PersistentInterviewFixture } from './modules/interview/controller.js';
@@ -43,6 +45,7 @@ export interface CreateAppOptions {
   entitlements?: EntitlementRouteServices;
   phase3Candidate?: Phase3RouteServices;
   aiCapacityFixture?: AiCapacityFixtureServices;
+  reportFixture?: { service: ReportCandidateService; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   interviewFixture?: { service: PersistentInterviewFixture; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   interviewLocal?: { capability: RestrictedLocalInterviewCapability; service: PersistentInterviewFixture;
     authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
@@ -55,6 +58,8 @@ export interface CreateAppOptions {
 export function createApp(options: CreateAppOptions = {}): Express {
   const config = options.env ?? loadEnv();
   const local = options.interviewLocal;
+  if (options.reportFixture && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' || local ||
+      !(options.reportFixture.service instanceof ReportCandidateService))) throw new Error('Invalid report test composition');
   if (options.aiCapacityFixture && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' || local ||
       !(options.aiCapacityFixture.ledger instanceof RuntimeProviderBudgetLedger) || !options.aiCapacityFixture.ledger.fixtureOnly)) throw Error('Invalid AI capacity test composition');
   if (options.phase3Candidate && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' ||
@@ -142,6 +147,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   }
 
   if (options.aiCapacityFixture) app.use('/api/v1', createAiCapacityFixtureRouter(config.WEB_ORIGIN, options.aiCapacityFixture));
+
+  if (options.reportFixture) app.use('/api/v1', createReportCandidateRouter({ ...options.reportFixture,
+    allowedOrigin: config.WEB_ORIGIN, admission: authAdmission }));
 
   // Interview fixture is never mounted outside test composition.
   if (config.NODE_ENV === 'test' && process.env.NODE_ENV === 'test' && options.interviewFixture) {
