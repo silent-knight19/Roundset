@@ -16,6 +16,7 @@ import { extractTrustedClientIp, RateLimitExceededError } from '../modules/auth/
 import { InProcessFloodShedder, createFloodShedderMiddleware } from '../modules/auth/rate-limit/flood-shedder.js';
 import type { StepUpService } from '../modules/auth/step-up/step-up.service.js';
 import type { AccessTokenPayload } from '../modules/auth/session/types.js';
+import { accountOperationId } from '../modules/auth/privacy/operation-header.js';
 
 export interface StepUpRouteServices {
   service: StepUpService;
@@ -88,28 +89,29 @@ export function createStepUpRouter(options: {
     res.status(200).json(ReauthResponseSchema.parse({ data, meta: { requestId: getRequestId(res, req) } }));
   });
   route('/password/change', PasswordChangeRequestSchema, async (service, claims, body, req, res) => {
-    await service.changePassword(claims, body, getRequestId(res, req));
+    await service.changePassword(claims, body, getRequestId(res, req), accountOperationId(req));
     clear(req, res); res.status(204).end();
   });
   route('/identities/link-google', LinkGoogleRequestSchema, async (service, claims, body, req, res) => {
     const requestId = getRequestId(res, req);
-    const data = await service.linkGoogle(claims, body, requestId);
+    const data = await service.linkGoogle(claims, body, requestId, accountOperationId(req));
     res.status(200).json(LinkIdentityResponseSchema.parse({ data, meta: { requestId } }));
   });
   route('/identities/link-password/start', LinkPasswordStartRequestSchema, async (service, claims, body, req, res) => {
+    if (accountOperationId(req) !== undefined) throw new InvalidInputError('Operation receipts do not cover email dispatch');
     await service.startLinkPassword(claims, body, extractTrustedClientIp(req));
     res.status(202).json(GenericMessageResponseSchema.parse({ data: { message: 'If eligible, a verification code may be sent.' },
       meta: { requestId: getRequestId(res, req) } }));
   });
   route('/identities/link-password', LinkPasswordRequestSchema, async (service, claims, body, req, res) => {
     const requestId = getRequestId(res, req);
-    const data = await service.linkPassword(claims, body, requestId);
+    const data = await service.linkPassword(claims, body, requestId, accountOperationId(req));
     res.status(200).json(LinkIdentityResponseSchema.parse({ data, meta: { requestId } }));
   });
   route('/identities/:provider/unlink', UnlinkIdentityRequestSchema, async (service, claims, body, req, res) => {
     const provider = AuthProviderSchema.safeParse(req.params.provider);
     if (!provider.success) throw new InvalidInputError('Invalid identity provider');
-    await service.unlink(claims, provider.data, body, getRequestId(res, req));
+    await service.unlink(claims, provider.data, body, getRequestId(res, req), accountOperationId(req));
     clear(req, res); res.status(204).end();
   });
   return router;

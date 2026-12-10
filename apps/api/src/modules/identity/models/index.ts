@@ -10,3 +10,4 @@ export * from './security-audit-event.model.js';
 export * from './registration-allowlist.model.js';
 export * from './index-manager.js';
 export * from './auth-export-snapshot.model.js';
+export * from './auth-operation.model.js';

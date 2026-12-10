@@ -714,6 +714,46 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     } finally { f.runtime.dispose(); other.runtime.dispose(); }
   }, 30000);
 
+  it('atomically commits operation receipts, fences cancellation and rejects foreign or mismatched operations', async () => {
+    const f = await fixture(['PASSWORD']), other = await fixture(['PASSWORD']);
+    const base = '/api/v1/auth/operations';
+    const bearer = 'Bearer ' + f.first.token;
+    const reserve = (body: object) => request(f.app).post(base).set('Authorization', bearer).set('Origin', origin).send(body);
+    const status = (id: string, token = f.first.token) => request(f.app).get(base + '/' + id).set('Authorization', 'Bearer ' + token);
+    const cancel = (id: string) => request(f.app).post(base + '/' + id + '/cancel').set('Authorization', bearer).set('Origin', origin).send({});
+    const patch = (id?: string) => {
+      const req = request(f.app).patch('/api/v1/me').set('Authorization', bearer).set('Origin', origin);
+      if (id) req.set('X-Roundset-Operation-Id', id);
+      return req.send({ displayName: 'Operation fixture' });
+    };
+    try {
+      expect((await reserve({ action: 'REVOKE_SESSION', target: other.first.sessionId })).status).toBe(404);
+      const a = await reserve({ action: 'PATCH_PROFILE' });
+      expect(a.status).toBe(201);
+      const id = a.body.data.operationId;
+      expect((await status(id, other.first.token)).status).toBe(404);
+      expect((await status(id, f.second.token)).body.data.state).toBe('RESERVED');
+      expect((await patch()).status).toBe(409);
+      expect((await patch(crypto.randomUUID())).status).toBe(409);
+      expect((await status(id)).body.data.state).toBe('RESERVED');
+      expect((await patch(id)).status).toBe(200);
+      expect((await status(id)).body.data.state).toBe('COMMITTED');
+      expect((await patch(id)).status).toBe(409);
+      expect((await cancel(id)).body.data.state).toBe('COMMITTED');
+      const b = await reserve({ action: 'PATCH_PROFILE' });
+      expect(b.status).toBe(201);
+      const cancelled = b.body.data.operationId;
+      expect((await cancel(cancelled)).body.data.state).toBe('CANCELLED');
+      expect((await patch(cancelled)).status).toBe(409);
+      expect((await status(cancelled)).body.data.state).toBe('CANCELLED');
+      const c = await reserve({ action: 'ACCEPT_CONSENT' });
+      expect(c.status).toBe(201);
+      const wrongAction = c.body.data.operationId;
+      expect((await patch(wrongAction)).status).toBe(409);
+      expect((await cancel(wrongAction)).body.data.state).toBe('CANCELLED');
+    } finally { f.runtime.dispose(); other.runtime.dispose(); }
+  }, 30000);
+
   it('exports more than 1000 consent events by bound cursor without disclosing another principal', async () => {
     const f = await fixture(['PASSWORD']), other = await fixture(['PASSWORD']);
     const audit = getSecurityAuditEventModel(conn);

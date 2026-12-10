@@ -10,6 +10,7 @@ import { getEmailSendBudgetModel } from './email-send-budget.model.js';
 import { getSecurityAuditEventModel } from './security-audit-event.model.js';
 import { getRegistrationAllowlistModel } from './registration-allowlist.model.js';
 import { getAuthExportSnapshotModel } from './auth-export-snapshot.model.js';
+import { getAuthOperationModel } from './auth-operation.model.js';
 
 export interface ExpectedIndexSpec {
   key: Record<string, number | string>;
@@ -118,6 +119,17 @@ export const REQUIRED_IDENTITY_INDEXES: CollectionIndexRequirement[] = [
       { key: { targetId: 1, at: -1 } },
       { key: { targetId: 1, eventType: 1, outcome: 1, at: 1, eventId: 1 } },
       { key: { at: -1 } },
+    ],
+  },
+  {
+    collectionName: 'authOperations',
+    modelGetter: getAuthOperationModel as (conn: Connection) => Model<unknown>,
+    criticalIndexes: [
+      { key: { operationId: 1 }, unique: true },
+      { key: { userId: 1, state: 1 }, unique: true, partialFilterExpression: { state: 'RESERVED' } },
+      { key: { userId: 1, reservedAt: -1 } },
+      { key: { state: 1, expiresAt: 1 } },
+      { key: { physicalDeleteAt: 1 }, expireAfterSeconds: 0 },
     ],
   },
   {

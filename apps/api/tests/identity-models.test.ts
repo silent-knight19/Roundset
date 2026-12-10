@@ -559,9 +559,10 @@ describe('Phase 2 Auth Identity & Persistence Models (P2-AUTH-01)', () => {
   });
 
   describe('Critical Index Definitions & Inventory Verification', () => {
-    it('defines exactly the 11 required identity collections in inventory', () => {
+    it('defines exactly the 12 required identity collections in inventory', () => {
       const collectionNames = REQUIRED_IDENTITY_INDEXES.map((r) => r.collectionName);
-      expect(collectionNames).toHaveLength(11);
+      expect(collectionNames).toHaveLength(12);
+      expect(collectionNames).toContain('authOperations');
       expect(collectionNames).toContain('authExportSnapshots');
       expect(collectionNames).toContain('pendingRegistrations');
       expect(collectionNames).toContain('users');
@@ -681,6 +682,7 @@ describe('Phase 2 Auth Identity & Persistence Models (P2-AUTH-01)', () => {
           SecurityAuditEvent: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
           RegistrationAllowlist: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
           AuthExportSnapshot: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
+          AuthOperation: { collection: { indexes: async () => [{ key: { _id: 1 } }] } },
         },
       } as unknown as Connection;
 

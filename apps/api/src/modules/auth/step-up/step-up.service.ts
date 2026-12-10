@@ -6,11 +6,12 @@ import {
   type LinkPasswordRequest, type LinkPasswordStartRequest, type UnlinkIdentityRequest,
   type PatchMeRequest, type UserIdentityProfile, type DeleteAccountRequest, ConsentAuditEventMetadataSchema,
   hasControlCharacters, type AccountExportDescriptor, type AccountExportPage,
+  AccountOperationReserveSchema, type AccountOperationReserve, type AccountOperationStatus, type AccountOperationAction,
 } from '@roundset/contracts';
 import { HttpError, InvalidInputError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../../core/errors.js';
 import {
   getUserModel, getSessionModel, getAuthIdentityModel, getReauthTicketModel,
-  getVerificationChallengeModel, getSecurityAuditEventModel, getAuthExportSnapshotModel,
+  getVerificationChallengeModel, getSecurityAuditEventModel, getAuthExportSnapshotModel, getAuthOperationModel, type IAuthOperation,
 } from '../../identity/models/index.js';
 import type { SessionKeyring } from '../session/keyring.js';
 import { verifyAccessToken } from '../session/jwt.js';
@@ -57,6 +58,7 @@ export class StepUpService {
   private get sessions() { return getSessionModel(this.options.connection); }
   private get identities() { return getAuthIdentityModel(this.options.connection); }
   private get tickets() { return getReauthTicketModel(this.options.connection); }
+  private get operations() { return getAuthOperationModel(this.options.connection); }
 
   async authenticate(raw: string | undefined): Promise<AccessTokenPayload> {
     if (!raw || raw.length > 16384 || !raw.startsWith('Bearer ')) throw new UnauthorizedError();
@@ -124,6 +126,99 @@ export class StepUpService {
       { session, timestamps: false }).exec();
       if (changed.modifiedCount !== 1) throw conflict();
     }
+  }
+
+  private operationStatus(row: IAuthOperation): AccountOperationStatus {
+    return { operationId: row.operationId, action: row.action, state: row.state, expiresAt: row.expiresAt.toISOString(),
+      ...(row.resolvedAt ? { resolvedAt: row.resolvedAt.toISOString() } : {}) };
+  }
+
+  async reserveAccountOperation(claims: AccessTokenPayload, input: AccountOperationReserve, ip: string): Promise<AccountOperationStatus> {
+    const parsed = AccountOperationReserveSchema.safeParse(input);
+    if (!parsed.success) throw new InvalidInputError('Invalid operation target');
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_RESERVE_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_RESERVE_USER', claims.sub);
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_RESERVE_GLOBAL', 'GLOBAL');
+    const operationId = randomUUID();
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      await this.fence(claims, state, session);
+      if (input.action === 'REVOKE_SESSION' &&
+          !(await this.sessions.exists({ userId: state.user._id, sessionId: input.target }).session(session).exec())) throw new NotFoundError();
+      if (input.action === 'UNLINK_IDENTITY' && (state.factors.length < 2 || !state.factors.some(f => f.provider === input.target))) throw conflict();
+      if (input.action === 'CHANGE_PASSWORD' && !state.factors.some(f => f.provider === 'PASSWORD')) throw required();
+      if (input.action === 'LINK_GOOGLE' && state.factors.some(f => f.provider === 'FIREBASE_GOOGLE')) throw alreadyLinked();
+      if (input.action === 'LINK_PASSWORD_COMPLETE' && state.factors.some(f => f.provider === 'PASSWORD')) throw alreadyLinked();
+      const now = new Date();
+      // Expiry alone is not a receipt. This transaction explicitly fences
+      // an expired reservation against any late transaction before replacement.
+      await this.operations.updateMany({ userId: state.user._id, state: 'RESERVED', expiresAt: { $lte: now },
+        $expr: { $lte: ['$expiresAt', '$NOW'] } }, {
+        $set: { state: 'CANCELLED', resolvedAt: now, physicalDeleteAt: new Date(now.getTime() + 24 * 60 * 60_000) },
+      }, { session }).exec();
+      if (await this.operations.exists({ userId: state.user._id, state: 'RESERVED' }).session(session).exec()) throw conflict();
+      if (await this.operations.countDocuments({ userId: state.user._id }).session(session).maxTimeMS(5000).exec() >= 100) throw conflict();
+      const [row] = await this.operations.create([{
+        operationId, userId: state.user._id, initiatingSessionId: claims.sid,
+        action: input.action, ...(input.target === undefined ? {} : { target: input.target }),
+        expectedSessionEpoch: claims.epoch, expectedIdentityVersion: state.user.identityVersion,
+        state: 'RESERVED', reservedAt: now, expiresAt: new Date(now.getTime() + TTL),
+      }], { session });
+      if (!row) throw new ServiceUnavailableError('Operation reservation unavailable');
+      return this.operationStatus(row);
+    });
+  }
+
+  async readAccountOperation(claims: AccessTokenPayload, operationId: string, ip: string): Promise<AccountOperationStatus> {
+    if (!UUID.test(operationId)) throw new NotFoundError();
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_STATUS_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_STATUS_USER', claims.sub);
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      const row = await this.operations.findOne({ operationId, userId: state.user._id }, null, { session }).exec();
+      if (!row) throw new NotFoundError();
+      return this.operationStatus(row);
+    });
+  }
+
+  async cancelAccountOperation(claims: AccessTokenPayload, operationId: string, ip: string): Promise<AccountOperationStatus> {
+    if (!UUID.test(operationId)) throw new NotFoundError();
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_STATUS_IP', ip);
+    await this.options.rateLimits.consumeOrThrow('AUTH_OP_STATUS_USER', claims.sub);
+    return runAuthTransaction(this.options.connection, async session => {
+      const state = await this.authority(claims, session);
+      await this.fence(claims, state, session);
+      const now = new Date();
+      const closed = await this.operations.findOneAndUpdate({ operationId, userId: state.user._id, state: 'RESERVED' },
+        { $set: { state: 'CANCELLED', resolvedAt: now, physicalDeleteAt: new Date(now.getTime() + 24 * 60 * 60_000) } },
+        { session, new: true }).exec();
+      if (closed) return this.operationStatus(closed);
+      const row = await this.operations.findOne({ operationId, userId: state.user._id }, null, { session }).exec();
+      if (!row) throw new NotFoundError();
+      if (row.state === 'RESERVED') throw conflict();
+      return this.operationStatus(row);
+    });
+  }
+
+  /** Called INSIDE the same transaction as the domain write and proof
+   * consumption, after the live user/session fence. No receipt on rollback. */
+  private async commitAccountOperation(claims: AccessTokenPayload, state: Awaited<ReturnType<StepUpService['authority']>>,
+    session: ClientSession, action: AccountOperationAction, target: string | undefined, operationId: string | undefined) {
+    if (!operationId) {
+      // Compatibility only while no unresolved reservation exists. The
+      // candidate rollout must enforce required IDs per migrated action.
+      if (await this.operations.exists({ userId: state.user._id, state: 'RESERVED' }).session(session).exec()) throw conflict();
+      return;
+    }
+    if (!UUID.test(operationId)) throw new InvalidInputError('Invalid operation identifier');
+    const now = new Date();
+    const changed = await this.operations.updateOne({
+      operationId, userId: state.user._id, initiatingSessionId: claims.sid, action,
+      ...(target === undefined ? { target: { $exists: false } } : { target }),
+      state: 'RESERVED', expectedSessionEpoch: claims.epoch, expectedIdentityVersion: state.user.identityVersion,
+      expiresAt: { $gt: now }, $expr: { $gt: ['$expiresAt', '$NOW'] },
+    }, { $set: { state: 'COMMITTED', resolvedAt: now, physicalDeleteAt: new Date(now.getTime() + 24 * 60 * 60_000) } }, { session }).exec();
+    if (changed.modifiedCount !== 1) throw conflict();
   }
 
   private digest(raw: string): string {
@@ -247,7 +342,7 @@ export class StepUpService {
     return runAuthTransaction(this.options.connection, async session => this.profile(await this.authority(claims, session)));
   }
 
-  async patchProfile(claims: AccessTokenPayload, input: PatchMeRequest) {
+  async patchProfile(claims: AccessTokenPayload, input: PatchMeRequest, operationId?: string) {
     const displayName = input.displayName?.trim();
     if (input.displayName !== undefined && (!displayName || hasControlCharacters(input.displayName))) {
       throw new InvalidInputError('Invalid display name');
@@ -255,6 +350,7 @@ export class StepUpService {
     return runAuthTransaction(this.options.connection, async session => {
       const state = await this.authority(claims, session);
       await this.fence(claims, state, session);
+      await this.commitAccountOperation(claims, state, session, 'PATCH_PROFILE', undefined, operationId);
       // Build only explicitly allowed dotted paths; never spread client keys into a DB update.
       const changes: Record<string, string | boolean> = {};
       if (displayName !== undefined) changes.displayName = displayName;
@@ -267,11 +363,12 @@ export class StepUpService {
   }
 
   async acceptConsent(claims: AccessTokenPayload, consentVersion: string,
-    policy: { id: string; version: string }, requestId: string) {
+    policy: { id: string; version: string }, requestId: string, operationId?: string) {
     if (consentVersion !== policy.version) throw new HttpError(400, 'CONSENT_REQUIRED', 'Current consent version is required');
     return runAuthTransaction(this.options.connection, async session => {
       const state = await this.authority(claims, session);
       await this.fence(claims, state, session);
+      await this.commitAccountOperation(claims, state, session, 'ACCEPT_CONSENT', undefined, operationId);
       const consentAt = new Date();
       const userId = String(state.user._id);
       await this.users.updateOne({ _id: state.user._id }, { $set: { consentVersion: policy.version, consentAt }, $inc: { consentExportRevision: 1 } }, { session }).exec();
@@ -301,7 +398,7 @@ export class StepUpService {
     });
   }
 
-  async revokeDevice(claims: AccessTokenPayload, target: string, raw: string | undefined, requestId: string): Promise<boolean> {
+  async revokeDevice(claims: AccessTokenPayload, target: string, raw: string | undefined, requestId: string, operationId?: string): Promise<boolean> {
     if (!UUID.test(target)) throw new NotFoundError();
     const self = target === claims.sid;
     await runAuthTransaction(this.options.connection, async session => {
@@ -311,6 +408,7 @@ export class StepUpService {
       if (!owned) throw new NotFoundError();
       const proof = self ? undefined : await this.ticket(claims, raw ?? '', 'REVOKE_OTHER_SESSION', target, session);
       await this.fence(claims, state, session);
+      await this.commitAccountOperation(claims, state, session, 'REVOKE_SESSION', target, operationId);
       if (proof) await this.consume(proof, session);
       await this.sessions.updateOne({ sessionId: target, userId: state.user._id, status: 'ACTIVE' }, {
         $set: { status: 'REVOKED', revokedAt: new Date(), revokedReason: 'DEVICE_REVOKED' },
@@ -444,7 +542,7 @@ export class StepUpService {
     });
   }
 
-  async requestDeletion(claims: AccessTokenPayload, input: DeleteAccountRequest, requestId: string) {
+  async requestDeletion(claims: AccessTokenPayload, input: DeleteAccountRequest, requestId: string, operationId?: string) {
     if (input.confirmation !== 'DELETE MY ACCOUNT') throw new InvalidInputError('Explicit confirmation required');
     return runAuthTransaction(this.options.connection, async session => {
       const proof = await this.ticket(claims, input.reauthTicket, 'DELETE_ACCOUNT', null, session);
@@ -464,6 +562,7 @@ export class StepUpService {
         }
       }
       await this.fence(claims, state, session, true, true);
+      await this.commitAccountOperation(claims, state, session, 'DELETE_ACCOUNT', undefined, operationId);
       await this.consume(proof, session);
       const requestedAt = new Date();
       const changed = await this.users.updateOne({ _id: state.user._id, accountStatus: 'ACTIVE',
@@ -483,12 +582,13 @@ export class StepUpService {
     });
   }
 
-  async changePassword(claims: AccessTokenPayload, input: PasswordChangeRequest, requestId: string): Promise<void> {
+  async changePassword(claims: AccessTokenPayload, input: PasswordChangeRequest, requestId: string, operationId?: string): Promise<void> {
     await this.ticket(claims, input.reauthTicket, 'CHANGE_PASSWORD', null);
     const passwordHash = await this.options.passwords.hashPassword(input.newPassword);
     await runAuthTransaction(this.options.connection, async session => {
       const ctx = await this.ticket(claims, input.reauthTicket, 'CHANGE_PASSWORD', null, session);
       await this.fence(claims, ctx.state, session, true, true);
+      await this.commitAccountOperation(claims, ctx.state, session, 'CHANGE_PASSWORD', undefined, operationId);
       await this.consume(ctx, session);
       const result = await this.identities.updateOne({ userId: ctx.state.user._id, provider: 'PASSWORD',
         subject: ctx.state.email }, { $set: { passwordHash } }, { session }).exec();
@@ -498,7 +598,7 @@ export class StepUpService {
     });
   }
 
-  async linkGoogle(claims: AccessTokenPayload, input: LinkGoogleRequest, requestId: string) {
+  async linkGoogle(claims: AccessTokenPayload, input: LinkGoogleRequest, requestId: string, operationId?: string) {
     await this.ticket(claims, input.reauthTicket, 'LINK_GOOGLE', null);
     const proof = await this.verifyGoogle(input.firebaseIdToken);
     return runAuthTransaction(this.options.connection, async session => {
@@ -506,6 +606,7 @@ export class StepUpService {
       if (!fresh(proof) || proof.email !== ctx.state.email) throw required();
       if (await this.identities.exists({ provider: 'FIREBASE_GOOGLE', subject: proof.uid }).session(session).exec()) throw alreadyLinked();
       await this.fence(claims, ctx.state, session, true);
+      await this.commitAccountOperation(claims, ctx.state, session, 'LINK_GOOGLE', undefined, operationId);
       if (!fresh(proof)) throw required();
       await this.consume(ctx, session);
       const now = new Date();
@@ -532,6 +633,7 @@ export class StepUpService {
     await rateLimits.consumeOrThrow('LINK_PASSWORD_IP', ip);
     await rateLimits.consumeOrThrow('LINK_PASSWORD_USER', claims.sub);
     const binding = await this.linkBinding(claims, input.reauthTicket);
+    if (await this.operations.exists({ userId: binding.userId, state: 'RESERVED' }).exec()) throw conflict();
     const issued = await otp.issueChallenge(binding);
     // Check ticket/authority once more before external delivery. A subsequent
     // state change cannot authorize completion: ticket/version/OTP bind there.
@@ -545,7 +647,7 @@ export class StepUpService {
     if (!accepted || !recorded) throw new HttpError(503, 'AUTH_PROVIDER_UNAVAILABLE', 'Email verification is unavailable');
   }
 
-  async linkPassword(claims: AccessTokenPayload, input: LinkPasswordRequest, requestId: string) {
+  async linkPassword(claims: AccessTokenPayload, input: LinkPasswordRequest, requestId: string, operationId?: string) {
     const { connection, otp, hmacSecret, passwords } = this.options;
     const binding = await this.linkBinding(claims, input.reauthTicket);
     const challenge = await getVerificationChallengeModel(connection).findOne({
@@ -559,6 +661,7 @@ export class StepUpService {
     return runAuthTransaction(connection, async session => {
       const ctx = await this.ticket(claims, input.reauthTicket, 'LINK_PASSWORD', null, session);
       await this.fence(claims, ctx.state, session, true);
+      await this.commitAccountOperation(claims, ctx.state, session, 'LINK_PASSWORD_COMPLETE', undefined, operationId);
       await this.consume(ctx, session);
       await otp.consumeVerifiedChallenge(proof, session);
       const now = new Date();
@@ -569,10 +672,11 @@ export class StepUpService {
     });
   }
 
-  async unlink(claims: AccessTokenPayload, provider: AuthProvider, input: UnlinkIdentityRequest, requestId: string): Promise<void> {
+  async unlink(claims: AccessTokenPayload, provider: AuthProvider, input: UnlinkIdentityRequest, requestId: string, operationId?: string): Promise<void> {
     await runAuthTransaction(this.options.connection, async session => {
       const ctx = await this.ticket(claims, input.reauthTicket, 'UNLINK_IDENTITY', provider, session);
       await this.fence(claims, ctx.state, session, true, true);
+      await this.commitAccountOperation(claims, ctx.state, session, 'UNLINK_IDENTITY', provider, operationId);
       await this.consume(ctx, session);
       const result = await this.identities.deleteOne({ userId: ctx.state.user._id, provider }, { session }).exec();
       if (result.deletedCount !== 1) throw conflict();
