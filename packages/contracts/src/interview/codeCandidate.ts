@@ -9,7 +9,7 @@ export const CODE_CANDIDATE_LIMITS = Object.freeze({ maxCharacters: 12_000, maxU
 export const CodeCandidateLanguageSchema = z.enum(['JAVA', 'JAVASCRIPT', 'TYPESCRIPT', 'PYTHON', 'CPP']);
 const source = z.string().max(CODE_CANDIDATE_LIMITS.maxCharacters).refine(s =>
   new TextEncoder().encode(s).byteLength <= CODE_CANDIDATE_LIMITS.maxUtf8Bytes &&
-  !/[\u0000\uD800-\uDFFF]/u.test(s), 'Invalid source encoding or size');
+  !s.includes(String.fromCharCode(0)) && !/[\uD800-\uDFFF]/u.test(s), 'Invalid source encoding or size');
 const revision = z.number().int().min(0).max(CODE_CANDIDATE_LIMITS.maxRevisionsPerTurn);
 const binding = { questionId: id, turnId: id, expectedSequence: sequence };
 export const ReadCodeCandidateSchema = z.object(binding).strict();
