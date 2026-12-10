@@ -95,11 +95,11 @@ export async function purgePendingAccount(connection: Connection, userId: string
   const provider = await identities.findOne({ userId: target, provider: 'FIREBASE_GOOGLE' }, { subject: 1 }, majority).exec();
   // Never delete a surviving replay marker before its immutable audit exists.
   const replayMarkers = await sessions.find({ userId: target, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' },
-    { sessionId: 1, userId: 1, revokedAt: 1 }, majority).limit(1001).exec();
+    { sessionId: 1, userId: 1, revokedAt: 1, replayAuditState: 1 }, majority).limit(1001).exec();
   if (replayMarkers.length > 1000) throw new ServiceUnavailableError('Replay audit reconciliation required');
   for (const marker of replayMarkers) {
     const evidence = replayAuditEvidenceFilter(marker);
-    if (!evidence || !(await audit.findOne(evidence, { _id: 1 }, majority).exec())) {
+    if (marker.replayAuditState !== 'CONFIRMED' || !evidence || !(await audit.findOne(evidence, { _id: 1 }, majority).exec())) {
       throw new ServiceUnavailableError('Replay audit reconciliation required');
     }
   }
@@ -184,11 +184,11 @@ export async function purgePendingAccount(connection: Connection, userId: string
     // Re-check inside transaction. The account is pending; accepted auth
     // routes cannot create new active sessions or change its identities.
     const markers = await sessions.find({ userId: target, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' },
-      { sessionId: 1, userId: 1, revokedAt: 1 }, { session }).limit(1001).exec();
+      { sessionId: 1, userId: 1, revokedAt: 1, replayAuditState: 1 }, { session }).limit(1001).exec();
     if (markers.length > 1000) throw new ServiceUnavailableError('Replay audit reconciliation required');
     for (const marker of markers) {
       const evidence = replayAuditEvidenceFilter(marker);
-      if (!evidence || !(await audit.exists(evidence).session(session).exec())) {
+      if (marker.replayAuditState !== 'CONFIRMED' || !evidence || !(await audit.exists(evidence).session(session).exec())) {
         throw new ServiceUnavailableError('Replay audit reconciliation required');
       }
     }
