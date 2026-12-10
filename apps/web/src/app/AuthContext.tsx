@@ -7,15 +7,15 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import type { AuthSessionDto, AuthUserDto, SessionData, GoogleExchangeRequest, LoginRequest, AuthProvider as IdentityProvider, UnlinkIdentityRequest } from '@roundset/contracts';
+import type { AuthSessionDto, AuthUserDto, SessionData, GoogleExchangeRequest, LoginRequest, AuthProvider as IdentityProvider, UnlinkIdentityRequest, AccountOperationReserve, AccountOperationStatus } from '@roundset/contracts';
 import {
-  exchangeGoogleProof, loginWithPassword, unlinkIdentity,
+  exchangeGoogleProof, loginWithPassword, unlinkIdentity, operationReceiptsEnabled, reserveAccountOperation, cancelAccountOperation, readAccountOperationStatus,
   type IdentityMutationResult, type AuthRequestOptions, type LogoutAllResult, type LogoutResult,
 } from '../lib/auth/authClient';
 import {
   SessionCoordinator,
   type CoordinatorRefreshOptions,
-  type SessionFence,
+  type SessionFence, type ReceiptProtocol,
 } from '../lib/auth/sessionCoordinator';
 
 export type AuthStatus =
@@ -44,8 +44,9 @@ export interface AuthState {
 export interface AuthContextValue extends AuthState {
   getAccessToken: () => string | null;
   identityChangesAvailable: () => boolean;
-  mutateIdentity: <T>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
-  terminateAccountMutation: <T>(fence: SessionFence, action: 'revoke' | 'delete' | 'change-password', request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) => Promise<IdentityMutationResult<T>>;
+  mutateIdentity: <T>(fence: SessionFence, request: (id?: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal, spec?: AccountOperationReserve) => Promise<IdentityMutationResult<T>>;
+  recoverIdentityOperation: (fence: SessionFence, cancel: boolean, signal?: AbortSignal) => Promise<IdentityMutationResult<AccountOperationStatus>>;
+  terminateAccountMutation: <T>(fence: SessionFence, action: 'revoke' | 'delete' | 'change-password', request: (bearer: string, id?: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal, spec?: AccountOperationReserve) => Promise<IdentityMutationResult<T>>;
   captureFence: () => SessionFence | null;
   isFenceCurrent: (fence: SessionFence) => boolean;
   authenticateGoogle: (fence: SessionFence, input: GoogleExchangeRequest, signal?: AbortSignal) => Promise<IdentityMutationResult<void>>;
@@ -56,6 +57,11 @@ export interface AuthContextValue extends AuthState {
   logoutAll: (options?: AuthRequestOptions) => Promise<LogoutAllResult>;
 }
 
+function receiptProtocol(bearer: string | null, spec?: AccountOperationReserve, signal?: AbortSignal): ReceiptProtocol | undefined {
+  if (!operationReceiptsEnabled() || !bearer || !spec) return undefined;
+  return { action: spec.action, reserve: () => reserveAccountOperation(bearer, spec, { signal }),
+    cancel: id => cancelAccountOperation(bearer, id, { signal }) };
+}
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export interface AuthProviderProps {
@@ -334,8 +340,18 @@ export function AuthProvider({
   const getAccessToken = useCallback(() =>
     coordinatorRef.current?.hasCurrentBoundary() ? accessTokenRef.current : null, []);
   const identityChangesAvailable = useCallback(() => coordinatorRef.current?.identityChangesAvailable() === true, []);
-  const mutateIdentity = useCallback(<T,>(fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal) =>
-    coordinatorRef.current?.identityMutation(fence, request, signal) ?? Promise.resolve({ kind: 'aborted' } as const), []);
+  const mutateIdentity = useCallback(<T,>(fence: SessionFence, request: (id?: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal, spec?: AccountOperationReserve) =>
+    coordinatorRef.current?.identityMutation(fence, request, signal, receiptProtocol(getAccessToken(), spec, signal)) ?? Promise.resolve({ kind: 'aborted' } as const), [getAccessToken]);
+  const recoverIdentityOperation = useCallback(async (fence: SessionFence, cancel: boolean, signal?: AbortSignal): Promise<IdentityMutationResult<AccountOperationStatus>> => {
+    const bearer = getAccessToken();
+    const coordinator = coordinatorRef.current;
+    if (!operationReceiptsEnabled() || !bearer || !coordinator) return { kind: 'aborted' };
+    const result = await coordinator.recoverIdentityOperation(fence,
+      id => readAccountOperationStatus(bearer, id, { signal }),
+      cancel ? id => cancelAccountOperation(bearer, id, { signal }) : undefined, signal);
+    if (result.kind === 'success' && mountedRef.current) setState(prev => ({ ...prev }));
+    return result;
+  }, [getAccessToken]);
   const captureFence = useCallback(() => coordinatorRef.current?.captureFence() ?? null, []);
   const isFenceCurrent = useCallback((fence: SessionFence) =>
     coordinatorRef.current?.isFenceCurrent(fence) === true, []);
@@ -372,7 +388,7 @@ export function AuthProvider({
     const bearer = getAccessToken();
     if (!coordinator || !bearer || !coordinator.isFenceCurrent(fence)) return { kind: 'aborted' };
     const outcome = await coordinator.explicitMutation(fence, 'unlink',
-      () => unlinkIdentity(bearer, provider, input, { signal }), signal);
+      operationId => unlinkIdentity(bearer, provider, input, { signal, operationId }), signal, receiptProtocol(bearer, { action: 'UNLINK_IDENTITY', target: provider }, signal));
     if (outcome.result.kind === 'success') {
       clearInMemorySession('unauthenticated');
     } else if (outcome.result.kind === 'uncertain') {
@@ -382,11 +398,11 @@ export function AuthProvider({
   }, [clearInMemorySession, getAccessToken]);
 
   const terminateAccountMutation = useCallback(async <T,>(fence: SessionFence, action: 'revoke' | 'delete' | 'change-password',
-    request: (bearer: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal): Promise<IdentityMutationResult<T>> => {
+    request: (bearer: string, id?: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal, spec?: AccountOperationReserve): Promise<IdentityMutationResult<T>> => {
     const coordinator = coordinatorRef.current;
     const bearer = getAccessToken();
     if (!coordinator || !bearer || !coordinator.isFenceCurrent(fence)) return { kind: 'aborted' };
-    const outcome = await coordinator.explicitMutation(fence, 'terminate', () => request(bearer), signal);
+    const outcome = await coordinator.explicitMutation(fence, 'terminate', id => request(bearer, id), signal, receiptProtocol(bearer, spec, signal));
     // Never clear a newer sign-in's credentials on a late response.
     if (accessTokenRef.current === bearer) {
       if (outcome.result.kind === 'success') clearInMemorySession('relogin_required', null,
@@ -400,12 +416,12 @@ export function AuthProvider({
   const value = useMemo<AuthContextValue>(
     () => ({
       ...state,
-      getAccessToken, identityChangesAvailable, mutateIdentity, terminateAccountMutation, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
+      getAccessToken, identityChangesAvailable, mutateIdentity, recoverIdentityOperation, terminateAccountMutation, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink,
       refresh,
       logout,
       logoutAll,
     }),
-    [state, getAccessToken, identityChangesAvailable, mutateIdentity, terminateAccountMutation, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
+    [state, getAccessToken, identityChangesAvailable, mutateIdentity, recoverIdentityOperation, terminateAccountMutation, captureFence, isFenceCurrent, authenticateGoogle, authenticatePassword, unlink, refresh, logout, logoutAll],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

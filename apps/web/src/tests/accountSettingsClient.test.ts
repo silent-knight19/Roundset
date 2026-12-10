@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { acceptAccountConsent, changeAccountPassword, exportAccountData, listAccountSessions, patchAccountProfile, requestAccountDeletion, revokeAccountSession } from '../lib/auth/authClient';
+import { downloadPagedAccountData, acceptAccountConsent, changeAccountPassword, exportAccountData, listAccountSessions, patchAccountProfile, requestAccountDeletion, revokeAccountSession } from '../lib/auth/authClient';
 const original = globalThis.fetch;
 const meta = { requestId: '00000000-0000-4000-8000-000000000001' };
 const token = 'test.access.token';
@@ -70,5 +70,35 @@ describe('P2-FE-04 account transport', () => {
     expect((await exportAccountData(token)).kind).toBe('uncertain');
     response(503, {});
     expect(await exportAccountData(token)).toEqual({ kind: 'rejected', status: 503 });
+  });
+});
+
+describe('P2-FE-03-R2 paginated export', () => {
+  const exportId = '00000000-0000-4000-8000-000000000022';
+  const owner = 'candidate-1';
+  const descriptor = { exportId, expiresAt: '2099-01-01T00:00:00.000Z', exportedAt: '2026-12-07T00:00:00.000Z',
+    totalRecords: 2, identityProfile: { id: owner, email: 'candidate@example.test', displayName: 'Candidate',
+      role: 'CANDIDATE', emailVerified: true, accountStatus: 'ACTIVE', linkedProviders: ['PASSWORD'], consentVersion: 'v1', preferences: {} },
+    linkedProviderTypes: ['PASSWORD'], accountStatus: 'ACTIVE' };
+  const event = (eventId: string, userId = owner) => ({ eventId, userId, policyId: 'policy-v1', consentVersion: 'v1', consentAt: '2026-12-07T00:00:00.000Z' });
+  const page = (offset: number, item: ReturnType<typeof event>) => ({ exportId, offset, totalRecords: 2, consentHistory: [item], done: offset === 1, nextCursor: offset === 1 ? null : 'next-signed-cursor' });
+  const result = (status: number, data: unknown) => ({ status, json: async () => ({ data, meta }) });
+  it('returns a complete ordered export and deletes the snapshot', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(result(201, descriptor))
+      .mockResolvedValueOnce(result(200, page(0, event('one'))))
+      .mockResolvedValueOnce(result(200, page(1, event('two'))))
+      .mockResolvedValueOnce(result(204, {}));
+    globalThis.fetch = fetch;
+    const output = await downloadPagedAccountData(token, owner, () => true);
+    expect(output.kind).toBe('success');
+    if (output.kind === 'success') expect(output.data.consentHistory.map(item => item.eventId)).toEqual(['one', 'two']);
+    expect(fetch.mock.calls[2]?.[0]).toContain('cursor=next-signed-cursor');
+    expect(fetch.mock.calls[3]?.[1].method).toBe('DELETE');
+  });
+  it.each([event('one'), event('two', 'foreign-user')])('rejects duplicate or foreign events and returns no partial data', async item => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(result(201, descriptor))
+      .mockResolvedValueOnce(result(200, page(0, event('one'))))
+      .mockResolvedValueOnce(result(200, page(1, item))).mockResolvedValueOnce(result(204, {}));
+    expect(await downloadPagedAccountData(token, owner, () => true)).toEqual({ kind: 'uncertain', reason: 'invalid_response' });
   });
 });

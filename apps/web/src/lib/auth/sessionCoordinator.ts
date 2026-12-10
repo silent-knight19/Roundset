@@ -1,3 +1,4 @@
+import { AccountOperationIdSchema, AccountOperationActionSchema, type AccountOperationAction, type AccountOperationStatus } from '@roundset/contracts';
 import {
   logoutAllSessions,
   logoutSession,
@@ -15,6 +16,21 @@ export const AUTH_SYNC_MARKER_KEY = 'roundset:auth:sync_marker';
 // Noncredential random event boundary; never a user ID, session ID or token.
 export const AUTH_SESSION_BOUNDARY_KEY = 'roundset:auth:boundary';
 export const AUTH_IDENTITY_PENDING_KEY = 'roundset:auth:identity_pending';
+export interface ReceiptProtocol {
+  action: AccountOperationAction;
+  reserve: () => Promise<IdentityMutationResult<AccountOperationStatus>>;
+  cancel: (id: string) => Promise<IdentityMutationResult<AccountOperationStatus>>;
+}
+type OperationLookup = (id: string) => Promise<IdentityMutationResult<AccountOperationStatus>>;
+function parsePendingReceipt(raw: string | null): { operationId: string; action: AccountOperationAction } | null {
+  try {
+    const data = JSON.parse(raw ?? 'null');
+    if (!data || Object.keys(data).length !== 2) return null;
+    const id = AccountOperationIdSchema.safeParse(data.operationId);
+    const action = AccountOperationActionSchema.safeParse(data.action);
+    return id.success && action.success ? { operationId: id.data, action: action.data } : null;
+  } catch { return null; }
+}
 export interface SessionFence { generation: number; boundary: string | null }
 export const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 
@@ -350,7 +366,7 @@ export class SessionCoordinator {
    * prior uncertainty marker. Never retry an ambiguous cookie write. */
   public async explicitMutation<T>(
     fence: SessionFence, kind: 'login' | 'unlink' | 'terminate',
-    request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal,
+    request: (operationId?: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal, protocol?: ReceiptProtocol,
   ): Promise<{ result: IdentityMutationResult<T>; fence: SessionFence | null }> {
     this.ensureChannel();
     const blocked = { result: { kind: 'aborted' } as const, fence: null };
@@ -369,7 +385,7 @@ export class SessionCoordinator {
           }
         }
         let result: IdentityMutationResult<T>;
-        try { result = await request(); }
+        try { result = protocol ? await this.requestWithReceipt(fence, request, protocol, signal) : await request(); }
         catch { result = { kind: 'uncertain', reason: 'network' }; }
 
         if (kind !== 'login' && result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
@@ -405,6 +421,53 @@ export class SessionCoordinator {
     }
   }
 
+  private async requestWithReceipt<T>(fence: SessionFence, request: (id?: string) => Promise<IdentityMutationResult<T>>,
+    protocol: ReceiptProtocol, signal?: AbortSignal): Promise<IdentityMutationResult<T>> {
+    const invalid = { kind: 'uncertain', reason: 'invalid_response' } as const;
+    const reservation = await protocol.reserve();
+    // No sensitive mutation has been dispatched; an orphan reservation expires server-side.
+    if (reservation.kind !== 'success') return { kind: 'aborted' };
+    const r = reservation.data;
+    if (r.action !== protocol.action || r.state !== 'RESERVED' || Date.parse(r.expiresAt) <= Date.now()) return { kind: 'aborted' };
+    if (!this.isFenceCurrent(fence) || signal?.aborted) return { kind: 'aborted' };
+    const marker = JSON.stringify({ operationId: r.operationId, action: r.action });
+    try { localStorage.setItem(AUTH_IDENTITY_PENDING_KEY, marker); }
+    catch { return { kind: 'aborted' }; }
+    const current = () => this.isFenceCurrent(fence) && !signal?.aborted && localStorage.getItem(AUTH_IDENTITY_PENDING_KEY) === marker;
+    if (!current()) return invalid;
+    const result = await request(r.operationId);
+    if (!current()) return invalid;
+    if (result.kind === 'success' || result.kind === 'uncertain') return result;
+    // A rejection alone does not prove that a prior concurrent execution failed.
+    const cancelled = await protocol.cancel(r.operationId);
+    return current() && cancelled.kind === 'success' && cancelled.data.operationId === r.operationId &&
+      cancelled.data.action === r.action && cancelled.data.state === 'CANCELLED' ? result : invalid;
+  }
+
+  public async recoverIdentityOperation(fence: SessionFence, read: OperationLookup, cancel?: OperationLookup,
+    signal?: AbortSignal): Promise<IdentityMutationResult<AccountOperationStatus>> {
+    this.ensureChannel();
+    const blocked = { kind: 'aborted' } as const;
+    const invalid = { kind: 'uncertain', reason: 'invalid_response' } as const;
+    if (!this.crossTabSupported || !this.isFenceCurrent(fence)) return blocked;
+    return this.withCookieLock<IdentityMutationResult<AccountOperationStatus>>(async () => {
+      try {
+        const raw = localStorage.getItem(AUTH_IDENTITY_PENDING_KEY);
+        const pending = parsePendingReceipt(raw);
+        const current = () => this.isFenceCurrent(fence) && !signal?.aborted && localStorage.getItem(AUTH_IDENTITY_PENDING_KEY) === raw;
+        if (!pending || !current()) return blocked;
+        let result = await read(pending.operationId);
+        const matches = (value: IdentityMutationResult<AccountOperationStatus>) => value.kind === 'success' &&
+          value.data.operationId === pending.operationId && value.data.action === pending.action;
+        if (!current() || !matches(result) || result.kind !== 'success') return invalid;
+        if (result.data.state === 'RESERVED' && cancel) result = await cancel(pending.operationId);
+        if (!current() || !matches(result) || result.kind !== 'success') return invalid;
+        if (result.data.state === 'COMMITTED' || result.data.state === 'CANCELLED') localStorage.removeItem(AUTH_IDENTITY_PENDING_KEY);
+        return result;
+      } catch { return invalid; }
+    }, blocked, signal);
+  }
+
   public identityChangesAvailable(): boolean {
     try { return this.crossTabSupported && localStorage.getItem(AUTH_IDENTITY_PENDING_KEY) === null; }
     catch { return false; }
@@ -413,7 +476,7 @@ export class SessionCoordinator {
   /** No existing API can settle a possibly outstanding identity write.
    * Keep a browser-wide, noncredential gate across navigation/reload/sign-in. */
   public async identityMutation<T>(
-    fence: SessionFence, request: () => Promise<IdentityMutationResult<T>>, signal?: AbortSignal,
+    fence: SessionFence, request: (operationId?: string) => Promise<IdentityMutationResult<T>>, signal?: AbortSignal, protocol?: ReceiptProtocol,
   ): Promise<IdentityMutationResult<T>> {
     this.ensureChannel();
     const blocked = { kind: 'aborted' } as const;
@@ -423,7 +486,7 @@ export class SessionCoordinator {
       try { localStorage.setItem(AUTH_IDENTITY_PENDING_KEY, 'pending'); }
       catch { return blocked; }
       let result: IdentityMutationResult<T>;
-      try { result = await request(); }
+      try { result = protocol ? await this.requestWithReceipt(fence, request, protocol, signal) : await request(); }
       catch { result = { kind: 'uncertain', reason: 'network' }; }
       if (result.kind !== 'uncertain' && this.isFenceCurrent(fence)) {
         try { localStorage.removeItem(AUTH_IDENTITY_PENDING_KEY); return result; }

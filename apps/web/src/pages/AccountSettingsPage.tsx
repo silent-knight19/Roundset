@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type { AuthMetaResponseData, UserIdentityProfile, SessionListItem, ReauthRequest, AuthProvider } from '@roundset/contracts';
 import { useAuth } from '../app/AuthContext';
-import { acceptAccountConsent, changeAccountPassword, exportAccountData, getAuthMeta, getIdentityProfile, listAccountSessions,
+import { acceptAccountConsent, changeAccountPassword, exportAccountData, downloadPagedAccountData, pagedExportEnabled, getAuthMeta, getIdentityProfile, listAccountSessions,
   patchAccountProfile, requestAccountDeletion, requestReauthTicket, revokeAccountSession,
   type IdentityMutationResult } from '../lib/auth/authClient';
 import { approvedConsentText } from '../lib/auth/consentPolicy';
 import { prepareGoogleProofClient, type GoogleProofClient } from '../lib/auth/firebaseProof';
 import { identityError } from '../components/auth/GoogleAuthButton';
+import { PendingOperationRecovery } from '../components/auth/PendingOperationRecovery';
 import { validateNewPassword } from '../lib/validation';
 
 const panel = 'rounded-xl border border-slate-200 bg-white p-5 space-y-3';
@@ -128,19 +129,19 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
       }
       if (signal.aborted || !isFenceCurrent(fence)) return;
       if (selected.kind === 'change-password' && ticket) {
-        const result = await auth.terminateAccountMutation(fence, 'change-password', bearer => changeAccountPassword(bearer, { reauthTicket: ticket!, newPassword: replacement }, { signal }), signal);
+        const result = await auth.terminateAccountMutation(fence, 'change-password', (bearer, operationId) => changeAccountPassword(bearer, { reauthTicket: ticket!, newPassword: replacement }, { signal, operationId }), signal, { action: 'CHANGE_PASSWORD' });
         if (result.kind === 'success' && active.current && !signal.aborted) navigate('/login', { replace: true });
         else show(result, '', signal, fence);
       } else if (selected.kind === 'delete' && ticket) {
-        const result = await auth.terminateAccountMutation(fence, 'delete', bearer => requestAccountDeletion(bearer, { reauthTicket: ticket!, confirmation: 'DELETE MY ACCOUNT' }, { signal }), signal);
+        const result = await auth.terminateAccountMutation(fence, 'delete', (bearer, operationId) => requestAccountDeletion(bearer, { reauthTicket: ticket!, confirmation: 'DELETE MY ACCOUNT' }, { signal, operationId }), signal, { action: 'DELETE_ACCOUNT' });
         if (result.kind === 'success' && active.current && !signal.aborted) navigate('/login', { replace: true });
         else show(result, '', signal, fence);
       } else if (self) {
-        const result = await auth.terminateAccountMutation(fence, 'revoke', bearer => revokeAccountSession(bearer, sessionId, {}, { signal }), signal);
+        const result = await auth.terminateAccountMutation(fence, 'revoke', (bearer, operationId) => revokeAccountSession(bearer, sessionId, {}, { signal, operationId }), signal, { action: 'REVOKE_SESSION', target: sessionId });
         if (result.kind === 'success' && active.current && !signal.aborted) navigate('/login', { replace: true });
         else show(result, '', signal, fence);
       } else if (selected.kind === 'revoke' && ticket) {
-        const result = await auth.mutateIdentity(fence, () => revokeAccountSession(token, selected.sessionId, { reauthTicket: ticket }, { signal }), signal);
+        const result = await auth.mutateIdentity(fence, operationId => revokeAccountSession(token, selected.sessionId, { reauthTicket: ticket }, { signal, operationId }), signal, { action: 'REVOKE_SESSION', target: selected.sessionId });
         if (show(result, 'Device session revoked.', signal, fence)) {
           setSessions(previous => previous?.filter(item => item.id !== selected.sessionId) ?? null);
         }
@@ -153,6 +154,7 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
     <h1 className="text-2xl font-bold text-slate-900">Account settings</h1>
     <Link to="/account/identities" className="text-blue-700 underline">Manage sign-in methods</Link>
     {notice && <p role="status" className="rounded-lg bg-slate-100 p-3 text-sm">{notice}</p>}
+    <PendingOperationRecovery onResolved={() => setRevision(n => n + 1)} />
     {loading && <p role="status">Loading account settings…</p>}
     <button type="button" className={button} disabled={busy || loading} onClick={() => setRevision(n => n + 1)}>Refresh account information</button>
     {!loading && !profile && <p>Account settings unavailable. Sign in again or check service availability.</p>}
@@ -167,10 +169,10 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
           event.preventDefault();
           if (!name.trim()) { setNotice('Display name is required.'); return; }
           run(async (token, signal, fence) => {
-            const result = await auth.mutateIdentity(fence, async () => {
-              const saved = await patchAccountProfile(token, { displayName: name.trim(), preferences: { ...profile.preferences, reducedMotion, ...(timezone.trim() ? { timezone: timezone.trim() } : {}) } }, { signal });
+            const result = await auth.mutateIdentity(fence, async operationId => {
+              const saved = await patchAccountProfile(token, { displayName: name.trim(), preferences: { ...profile.preferences, reducedMotion, ...(timezone.trim() ? { timezone: timezone.trim() } : {}) } }, { signal, operationId });
               return saved.kind === 'success' && (saved.data.id !== userId || saved.data.accountStatus !== 'ACTIVE' || !saved.data.emailVerified) ? { kind: 'uncertain', reason: 'invalid_response' } : saved;
-            }, signal);
+            }, signal, { action: 'PATCH_PROFILE' });
             if (show(result, 'Profile saved.', signal, fence) && result.kind === 'success') setProfile(result.data);
           });
         }}>
@@ -195,10 +197,10 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
         <button className={button} disabled={!writable || !policyText || !accepted || !policy || profile.consentVersion === policy.activeConsentVersion} onClick={() => {
           if (!policy || !policyText || !accepted) return;
           run(async (token, signal, fence) => {
-            const result = await auth.mutateIdentity(fence, async () => {
-              const saved = await acceptAccountConsent(token, { consentVersion: policy.activeConsentVersion }, { signal });
+            const result = await auth.mutateIdentity(fence, async operationId => {
+              const saved = await acceptAccountConsent(token, { consentVersion: policy.activeConsentVersion }, { signal, operationId });
               return saved.kind === 'success' && saved.data.consentVersion !== policy.activeConsentVersion ? { kind: 'uncertain', reason: 'invalid_response' } : saved;
-            }, signal);
+            }, signal, { action: 'ACCEPT_CONSENT' });
             if (show(result, 'Policy acceptance recorded.', signal, fence) && result.kind === 'success') { setProfile(p => p ? { ...p, consentVersion: result.data.consentVersion } : null); setConsentTime(result.data.consentAt); setAccepted(false); }
           });
         }}>Accept current policy</button>
@@ -220,11 +222,11 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
         <h2 id="export-title" className="font-semibold">Data export</h2>
         <p className="text-sm">Download the account profile and consent history supported by the current export contract. Other interview data is not included.</p>
         <button className={button} disabled={busy || loading} onClick={() => run(async (token, signal, fence) => {
-          const result = await exportAccountData(token, { signal });
+          const result = pagedExportEnabled() ? await downloadPagedAccountData(token, userId, () => isFenceCurrent(fence), { signal }) : await exportAccountData(token, { signal });
           if (signal.aborted || !active.current || !isFenceCurrent(fence)) return;
           if (result.kind !== 'success') { setNotice(errorMessage(result)); return; }
           const data = result.data;
-          if (data.identityProfile.id !== userId || data.accountStatus !== 'ACTIVE' || data.identityProfile.accountStatus !== 'ACTIVE' || data.consentHistory.length > 1000 || data.consentHistory.some(item => item.userId !== userId)) { setNotice('Export ownership or completeness could not be verified. Nothing downloaded.'); return; }
+          if (data.identityProfile.id !== userId || data.accountStatus !== 'ACTIVE' || data.identityProfile.accountStatus !== 'ACTIVE' || data.consentHistory.length > (pagedExportEnabled() ? 10000 : 1000) || data.consentHistory.some(item => item.userId !== userId)) { setNotice('Export ownership or completeness could not be verified. Nothing downloaded.'); return; }
           const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
           try { const link = document.createElement('a'); link.href = url; link.download = 'roundset-account-export.json'; link.click(); setNotice('Account export download requested.'); }
           finally { URL.revokeObjectURL(url); }
