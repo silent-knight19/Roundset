@@ -214,6 +214,28 @@ export class DurableEvaluationStore {
       scoreDetails: { $exists: false } }, { $set: { result, committedAt: now, ...(details ? { scoreDetails: details } : {}) } }, { session });
     return write.modifiedCount === 1;
   }
+  /** Isolated report reader. Caller must establish fresh owner, completed state
+   * and premium authority in this same transaction before reading private evidence. */
+  async reportDetailsForFixture(userId: string, interviewId: string, completedAt: number,
+    generationEpoch: number, session: ClientSession): Promise<GroupedScoreDetails | null> {
+    const now = this.#check(session);
+    if (!this.#fixture || !session.inTransaction() || !id.safeParse(userId).success ||
+        !id.safeParse(interviewId).success || !time.safeParse(completedAt).success ||
+        !Number.isSafeInteger(generationEpoch)) throw denied();
+    const row = await this.rows.findOne({ _id: this.key(interviewId), userId, interviewId,
+      completedAt, generationEpoch, questionId: '__aggregate__', version: 'restricted-grouped-v1' },
+    { session, projection: { result: 1, scoreDetails: 1, committedAt: 1, admittedAttemptId: 1, sendStateVersion: 1 } });
+    if (!row || row.scoreDetails === undefined) return null;
+    const result = terminal(row.result);
+    const details = parseGroupedScoreDetails(row.scoreDetails);
+    if (result.status !== 'AVAILABLE' || !time.safeParse(row.committedAt).success ||
+        row.committedAt! < completedAt || row.committedAt! > now ||
+        !id.safeParse(row.admittedAttemptId).success || !Number.isSafeInteger(row.sendStateVersion) ||
+        details.interviewId !== interviewId || details.completedAt !== completedAt ||
+        aggregateGroupedScore(details) !== result.overallScore) throw conflict();
+    return details;
+  }
+
   /** Owner-scoped aggregate only; caller must authorize the current completed
    * interview before read. Missing/foreign result is indistinguishable. */
   async resultForOwner(userId: string, interviewId: string, session?: ClientSession): Promise<FreeInterviewResultData> {
