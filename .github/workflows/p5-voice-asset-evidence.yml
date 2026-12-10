@@ -1,0 +1,51 @@
+name: P5 pinned voice asset evidence
+
+on:
+  push:
+    branches:
+      - task/p5-voice-04-native-asset-evidence
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the existing locked dependencies
+        run: npm ci
+      - name: Retrieve only the pinned public model assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout="$RUNNER_TEMP/roundset-p5-model"
+          git lfs version
+          git init "$checkout"
+          git -C "$checkout" remote add origin https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX
+          GIT_LFS_SKIP_SMUDGE=1 git -C "$checkout" fetch --depth=1 origin 1939ad2a8e416c0acfeecc08a694d14ef25f2231
+          GIT_LFS_SKIP_SMUDGE=1 git -C "$checkout" checkout --detach FETCH_HEAD
+          git -C "$checkout" lfs pull --include='onnx/model.onnx,onnx/model_quantized.onnx,voices/af_heart.bin,voices/af_bella.bin,voices/am_michael.bin' --exclude=''
+          test "$(git -C "$checkout" rev-parse HEAD)" = 1939ad2a8e416c0acfeecc08a694d14ef25f2231
+      - name: Verify actual assets against Git objects and LFS pointers
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/web/scripts/prepare-voice-assets.mjs inventory "$RUNNER_TEMP/roundset-p5-model" > "$RUNNER_TEMP/roundset-p5-candidate.json"
+          sha256sum "$RUNNER_TEMP/roundset-p5-candidate.json"
+          cat "$RUNNER_TEMP/roundset-p5-candidate.json"
+      - name: Native CPU synthesis with networking disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- "$(command -v node)" apps/web/scripts/p5-native-kokoro-smoke.mjs "$RUNNER_TEMP/roundset-p5-model"
+      - name: Remove the temporary model checkout
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/roundset-p5-model" "$RUNNER_TEMP/roundset-p5-candidate.json"
