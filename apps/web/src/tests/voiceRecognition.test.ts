@@ -168,6 +168,59 @@ describe('VoiceRecognitionAdapter and Speech Recognition Utilities', () => {
       expect(mockInstance.abort).toHaveBeenCalled();
     });
 
+    it('preserves cumulative final and interim words across native restarts without repeating earlier results', () => {
+      const transcript = vi.fn(), adapter = new VoiceRecognitionAdapter({ onTranscript: transcript });
+      adapter.initialize(); adapter.start(); mockInstance.onstart?.();
+      const event = (final: string, interim = '') => ({ results: [
+        { isFinal: true, length: 1, 0: { transcript: final } },
+        { isFinal: false, length: 1, 0: { transcript: interim } },
+      ] });
+      mockInstance.onresult?.(event('first part', 'tentative'));
+      mockInstance.onresult?.(event('first part confirmed', 'next'));
+      const stale = mockInstance.onresult;
+      mockInstance.onend?.();
+      vi.advanceTimersByTime(350); mockInstance.onstart?.();
+      stale?.(event('stale words'));
+      mockInstance.onresult?.(event('second part'));
+      expect(transcript).toHaveBeenLastCalledWith({ final: 'first part confirmed second part', interim: 'next', display: 'first part confirmed next second part' });
+      expect(transcript).toHaveBeenCalledTimes(3);
+      mockInstance.onresult?.(event('second part again'));
+      expect(transcript.mock.lastCall?.[0].display).toBe('first part confirmed next second part again');
+      adapter.cleanup();
+    });
+    it('bounds empty restarts and native startup timeout instead of silently waiting', () => {
+      const error = vi.fn(), adapter = new VoiceRecognitionAdapter({ onError: error });
+      adapter.initialize(); adapter.start();
+      vi.advanceTimersByTime(8000);
+      expect(error).toHaveBeenCalledWith('start-timeout', false);
+      expect(adapter.getStatus().isWanted).toBe(false);
+      adapter.initialize(); adapter.start();
+      for (let i = 0; i < 4; i++) {
+        mockInstance.onstart?.(); mockInstance.onend?.(); vi.advanceTimersByTime(350);
+      }
+      expect(error).toHaveBeenLastCalledWith('restart-limit', false);
+      expect(adapter.getStatus().hasInstance).toBe(false);
+    });
+    it('never restarts after authorization revocation and rejects late callbacks', () => {
+      let allowed = true;
+      const transcript = vi.fn(), adapter = new VoiceRecognitionAdapter({ canContinue: () => allowed, onTranscript: transcript });
+      adapter.initialize(); adapter.start(); mockInstance.onstart?.();
+      const stale = mockInstance.onresult;
+      mockInstance.onend?.(); allowed = false;
+      vi.advanceTimersByTime(350);
+      stale?.({ results: [{ isFinal: true, length: 1, 0: { transcript: 'late' } }] });
+      expect(transcript).not.toHaveBeenCalled();
+      expect(mockInstance.start).toHaveBeenCalledTimes(1);
+      expect(adapter.getStatus().isWanted).toBe(false);
+    });
+    it('rejects an oversized native draft without replacing the previous editable text', () => {
+      const transcript = vi.fn(), error = vi.fn(), adapter = new VoiceRecognitionAdapter({ onTranscript: transcript, onError: error });
+      adapter.initialize(); adapter.start(); mockInstance.onstart?.();
+      mockInstance.onresult?.({ results: [{ isFinal: true, length: 1, 0: { transcript: 'keep me' } }] });
+      mockInstance.onresult?.({ results: [{ isFinal: true, length: 1, 0: { transcript: 'x'.repeat(4001) } }] });
+      expect(transcript).toHaveBeenCalledTimes(1);
+      expect(error).toHaveBeenCalledWith('transcript-limit', false);
+    });
     it('cleanup completely tears down recognition instance and listeners', () => {
       const adapter = new VoiceRecognitionAdapter();
       adapter.initialize();
