@@ -30,6 +30,7 @@ import { SanitizedAiError } from '../ai/contracts.js';
 import { fixtureProviderAuthority } from './fixtureProviderAuthority.js';
 import { RestrictedLocalInterviewCapability } from './localCapability.js';
 import { IntegrityService } from '../integrity/service.js';
+import { CodeSnapshotCandidate } from './codeSnapshotCandidate.js';
 
 const P = C.INTERVIEW_MVP_POLICY;
 type Route = IdempotencyRecord['route'];
@@ -528,10 +529,31 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
   start(ctx: Ctx, id: string, input: C.InterviewExpectedVersionRequest) { return this.generation(ctx, id, input, null); }
   advance(ctx: Ctx, id: string, turnId: string, input: C.AdvanceInterviewTurnRequest) { return this.generation(ctx, id, input, turnId); }
   finalize(ctx: Ctx, id: string, turnId: string, input: C.FinalizeInterviewTurnRequest): Promise<Mutation> {
+    return this.finalizeInternal(ctx, id, turnId, C.FinalizeInterviewTurnRequestSchema.parse(input));
+  }
+
+  /** Explicit storage/controller composition for synthetic coding-submission
+   * rehearsals only. No default router or question policy invokes this method. */
+  finalizeWithCodeCandidate(ctx: Ctx, id: string, turnId: string, raw: unknown,
+    code: CodeSnapshotCandidate): Promise<Mutation> {
+    if (process.env.NODE_ENV !== 'test' || this.local || this.runtime || !(code instanceof CodeSnapshotCandidate)) unavailable();
+    code.assertComposition(this.db, this.consent);
+    const parsed = C.FinalizeCodeCandidateSchema.safeParse(raw);
+    if (!parsed.success) throw new HttpError(400, 'INVALID_INPUT', 'Invalid coding submission');
+    const { codeRevision, ...input } = parsed.data;
+    return this.finalizeInternal(ctx, id, turnId, input, { code, revision: codeRevision });
+  }
+
+  private finalizeInternal(ctx: Ctx, id: string, turnId: string, input: C.FinalizeInterviewTurnRequest,
+    binding?: { code: CodeSnapshotCandidate; revision: number }): Promise<Mutation> {
+    const payload = binding ? { ...input, codeRevision: binding.revision } : input;
     return this.tx(async tx => {
       await this.fence(ctx, tx);
-      const resource = id + ':' + turnId, prior = await this.prior(ctx, 'FINALIZE', resource, input, tx, true);
-      if (prior) return this.replay(ctx, prior, tx);
+      const resource = id + ':' + turnId, prior = await this.prior(ctx, 'FINALIZE', resource, payload, tx, true);
+      if (prior) {
+        if (binding) await binding.code.assertFinalizedReplay(owner(ctx), id, turnId, binding.revision, prior.operationId, tx);
+        return this.replay(ctx, prior, tx);
+      }
       this.requireNewProcessing();
       const row = await this.store.get(owner(ctx), id, tx);
       if (row.publicSequence !== input.expectedSequence || row.currentQuestionId !== input.questionId) conflict();
@@ -543,6 +565,10 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       if (await this.integrity.isRecoveryRequired(owner(ctx), id, tx)) {
         throw new InterviewBoundaryError(409, 'INTEGRITY_RECOVERY_REQUIRED');
       }
+      const operationId = randomUUID();
+      if (binding) await binding.code.bindFinalization(ctx.claims, id, {
+        questionId: input.questionId, turnId, expectedSequence: input.expectedSequence,
+      }, binding.revision, operationId, now, tx);
       // Deterministic fixture progression: one canonical CLARIFY for each of first
       // two main slots, then next main. Live selection stays with accepted AI policy.
       const follow = q.proposal.schemaVersion === 'QuestionProposal.v1' && row.mainQuestions < P.maxMainQuestions &&
@@ -552,7 +578,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
           purpose: follow ? 'FOLLOW_UP' : 'QUESTION' } }, 'ANSWER_FINALIZED', now, tx, { questionId: q.questionId, turnId });
       await this.store.appendResponse({ userId: row.userId, interviewId: id, questionId: q.questionId, turnId,
         answerText: input.answerText, revision: input.revision, finalizedAt: now, publicSequence: next.publicSequence }, tx);
-      const receipt = this.receipt(ctx, next, 'FINALIZE', resource, input, randomUUID(), 'ANSWER_FINALIZED', now, true);
+      const receipt = this.receipt(ctx, next, 'FINALIZE', resource, payload, operationId, 'ANSWER_FINALIZED', now, true);
       await this.store.insertReceipt(receipt, tx);
       return { operationReceipt: receipt.receipt!, interview: await this.snapshot(next, tx) };
     });

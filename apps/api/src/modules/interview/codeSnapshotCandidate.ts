@@ -1,17 +1,31 @@
+import { createHash } from 'node:crypto';
 import { Types, type ClientSession, type Connection } from 'mongoose';
 import { z } from 'zod';
 import { CODE_CANDIDATE_LIMITS as L, CodeCandidateSnapshotSchema, ReadCodeCandidateSchema,
-  SaveCodeCandidateSchema, type CodeCandidateSnapshot, type ReadCodeCandidate } from '@roundset/contracts';
+  SaveCodeCandidateSchema, CodeSubmissionCandidateSchema,
+  type CodeCandidateSnapshot, type ReadCodeCandidate } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../../core/errors.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authorizationFence.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import { IntegrityService } from '../integrity/service.js';
 import { InterviewStore } from './store.js';
+import { describeStaticCode } from './staticCodeCandidate.js';
 
 const collectionName = 'codeSnapshotsCandidate';
+const submissionsName = 'codeSubmissionsCandidate';
 const storedSchema = CodeCandidateSnapshotSchema.extend({ userId: z.instanceof(Types.ObjectId) }).strict();
 type Stored = z.infer<typeof storedSchema>;
+const storedSubmission = z.object({ userId: z.instanceof(Types.ObjectId),
+  submission: CodeSubmissionCandidateSchema }).strict();
+type StoredSubmission = z.infer<typeof storedSubmission>;
+const submissionIndex = { userId: 1, 'submission.interviewId': 1, 'submission.turnId': 1 } as const;
+function sourceDigest(snapshot: CodeCandidateSnapshot) {
+  return createHash('sha256').update(JSON.stringify([
+    'CodeSnapshotCandidate.v1', snapshot.interviewId, snapshot.questionId, snapshot.turnId,
+    snapshot.publicSequence, snapshot.revision, snapshot.language, snapshot.source, snapshot.savedAt,
+  ])).digest('hex');
+}
 const unavailable = () => new ServiceUnavailableError('Code workspace unavailable');
 const conflict = () => new HttpError(409, 'INTERVIEW_STATE_CONFLICT', 'Code workspace state conflict');
 const invalid = () => new InvalidInputError('Invalid code snapshot');
@@ -52,9 +66,97 @@ export class CodeSnapshotCandidate {
         !i.sparse && !i.collation && !i.partialFilterExpression && i.expireAfterSeconds === undefined) ||
         indexes.some(i => i.expireAfterSeconds !== undefined || (i.unique && i.name !== '_id_' &&
           JSON.stringify(i.key) !== JSON.stringify(exactIndex)))) throw unavailable();
+    const submissions = conn.db.collection<StoredSubmission>(submissionsName);
+    await submissions.createIndex(submissionIndex, { unique: true });
+    const submissionIndexes = await submissions.listIndexes().toArray();
+    if (!submissionIndexes.some(i => JSON.stringify(i.key) === JSON.stringify(submissionIndex) &&
+        i.unique === true && !i.sparse && !i.collation && !i.partialFilterExpression && i.expireAfterSeconds === undefined) ||
+        submissionIndexes.some(i => i.expireAfterSeconds !== undefined || (i.unique && i.name !== '_id_' &&
+          JSON.stringify(i.key) !== JSON.stringify(submissionIndex)))) throw unavailable();
     return new CodeSnapshotCandidate(conn, Object.freeze({ ...consent }), interviews, integrity);
   }
   private rows() { return this.check().collection<Stored>(collectionName); }
+  private submissions() { return this.check().collection<StoredSubmission>(submissionsName); }
+  assertComposition(conn: Connection, consent: RequiredConsent) {
+    this.check();
+    if (this.conn !== conn || consent.policyId !== this.consent.policyId ||
+        consent.version !== this.consent.version) throw unavailable();
+  }
+  private async submission(userId: Types.ObjectId, interviewId: string, turnId: string, tx: ClientSession) {
+    if (!tx.inTransaction()) throw unavailable();
+    const row = await this.submissions().findOne({ userId, 'submission.interviewId': interviewId,
+      'submission.turnId': turnId }, { session: tx });
+    if (!row) return null;
+    const { _id: _mongoId, ...raw } = row;
+    const parsed = storedSubmission.safeParse(raw);
+    if (!parsed.success || !parsed.data.userId.equals(userId) ||
+        parsed.data.submission.interviewId !== interviewId || parsed.data.submission.turnId !== turnId)
+      throw unavailable();
+    return parsed.data.submission;
+  }
+
+  /** Called exclusively by the fixture controller inside the same transaction
+   * that finalizes the answer, transitions the interview and inserts its receipt.
+   * The controller must own commit/abort; this is not an HTTP operation. */
+  async bindFinalization(claims: AccessTokenPayload, interviewId: string, raw: ReadCodeCandidate,
+    codeRevision: number, operationId: string, finalizedAt: Date, tx: ClientSession): Promise<void> {
+    if (!tx.inTransaction()) throw unavailable();
+    const input = ReadCodeCandidateSchema.safeParse(raw);
+    if (!input.success) throw invalid();
+    const { row, scope } = await this.current(claims, interviewId, input.data, tx);
+    const snapshot = await this.latest(scope, input.data, tx);
+    if (!snapshot || snapshot.revision !== codeRevision || !snapshot.source.trim() ||
+        !row.effectiveDeadlineAt || finalizedAt >= row.effectiveDeadlineAt ||
+        Date.parse(snapshot.savedAt) > finalizedAt.getTime() ||
+        await this.submission(row.userId, interviewId, scope.turnId, tx)) throw conflict();
+    const submission = CodeSubmissionCandidateSchema.parse({
+      schemaVersion: 'CodeSubmissionCandidate.v1', interviewId, questionId: snapshot.questionId,
+      turnId: snapshot.turnId, sourceRevision: snapshot.revision, sourceSequence: snapshot.publicSequence,
+      finalizedSequence: snapshot.publicSequence + 1, language: snapshot.language,
+      sourceDigest: sourceDigest(snapshot), operationId, finalizedAt: finalizedAt.toISOString(),
+    });
+    await this.submissions().insertOne({ userId: row.userId, submission, _id: new Types.ObjectId() }, { session: tx });
+  }
+  private async verifyFinalized(userId: string, interviewId: string, turnId: string, tx: ClientSession) {
+    const row = await this.interviews.get(userId, interviewId, tx);
+    const submission = await this.submission(row.userId, interviewId, turnId, tx);
+    if (!submission) return null;
+    const snapshot = await this.latest({ userId: row.userId, interviewId, turnId },
+      { questionId: submission.questionId, turnId, expectedSequence: submission.sourceSequence }, tx);
+    const response = await this.interviews.getFinalizedResponse(userId, interviewId, turnId, tx);
+    const receipt = await this.interviews.getReceipt(userId, 'FINALIZE', interviewId + ':' + turnId,
+      createHash('sha256').update('logical:FINALIZE:' + interviewId + ':' + turnId).digest('hex'), tx);
+    if (!snapshot || snapshot.revision !== submission.sourceRevision || snapshot.language !== submission.language ||
+        sourceDigest(snapshot) !== submission.sourceDigest || response.questionId !== submission.questionId ||
+        response.publicSequence !== submission.finalizedSequence ||
+        response.finalizedAt.toISOString() !== submission.finalizedAt ||
+        Date.parse(snapshot.savedAt) > response.finalizedAt.getTime() ||
+        !receipt?.receipt || receipt.operationId !== submission.operationId ||
+        receipt.receipt.committedOutcome !== 'ANSWER_FINALIZED' ||
+        receipt.receipt.committedAt !== submission.finalizedAt) throw unavailable();
+    return { row, snapshot, submission };
+  }
+
+  async assertFinalizedReplay(userId: string, interviewId: string, turnId: string, revision: number,
+    operationId: string, tx: ClientSession): Promise<void> {
+    const result = await this.verifyFinalized(userId, interviewId, turnId, tx);
+    if (!result || result.submission.sourceRevision !== revision ||
+        result.submission.operationId !== operationId) throw unavailable();
+  }
+
+  /** Internal, non-egress review port; deliberately no HTTP or report mount.
+   * Only completed, owner-authorized, receipt-bound source can be inspected. */
+  async completedStaticReview(claims: AccessTokenPayload, interviewId: string, turnId: string) {
+    this.check();
+    return runAuthTransaction(this.conn, async tx => {
+      await fenceAuthorizedMutation(this.conn, claims, tx, this.consent);
+      const row = await this.interviews.get(claims.sub, interviewId, tx);
+      if (row.status !== 'COMPLETED' || row.slotActive) throw conflict();
+      const result = await this.verifyFinalized(claims.sub, interviewId, turnId, tx);
+      if (!result) throw conflict();
+      return describeStaticCode(result.snapshot);
+    });
+  }
   private async current(claims: AccessTokenPayload, interviewId: string, input: ReadCodeCandidate, tx: ClientSession) {
     this.check();
     await fenceAuthorizedMutation(this.conn, claims, tx, this.consent);
@@ -70,6 +172,7 @@ export class CodeSnapshotCandidate {
     // Missing integrity state is not evidence of an eligible active workspace.
     const integrity = await this.integrity.readRecord(claims.sub, interviewId, tx);
     if (!integrity || integrity.recoveryRequired || integrity.policyState.terminatedAt !== null) throw conflict();
+    if (await this.submission(row.userId, interviewId, input.turnId, tx)) throw conflict();
     return { row, scope: { userId: row.userId, interviewId, turnId: input.turnId } };
   }
   private async latest(scope: { userId: Types.ObjectId; interviewId: string; turnId: string },

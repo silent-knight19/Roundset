@@ -16,6 +16,8 @@ import { SessionKeyring } from '../src/modules/auth/session/keyring.js';
 import { signAccessToken, verifyAccessToken } from '../src/modules/auth/session/jwt.js';
 import { RestrictedLocalInterviewCapability } from '../src/modules/interview/localCapability.js';
 import { Types } from 'mongoose';
+import { CodeSnapshotCandidate } from '../src/modules/interview/codeSnapshotCandidate.js';
+import { assertNoUnhandledAccountData } from '../src/modules/auth/privacy/purge-domain-guard.js';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
 import type { InterviewFixtureProvider } from '../src/modules/interview/fixtureGeneration.js';
 import { createApp } from '../src/app.js';
@@ -186,6 +188,55 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect((await get('/interviews?cursor=invalid')).status).toBe(400);
     expect(await service.lookup(f.claims)).toMatchObject({ consumed: 1, reserved: 0 });
   }, 30000);
+  it('binds the latest code revision atomically to a finalized fixture response and rejects altered replay', async () => {
+    const f = await fixture(), foreign = await fixture();
+    const pre = await ready(f.claims), id = pre.interview.interviewId;
+    const started = await controller.start(ctx(f.claims), id, { expectedVersion: pre.interview.version });
+    const state = started.interview, q = state.currentQuestion!;
+    const code = await CodeSnapshotCandidate.createReplicaFixture(conn, required);
+    const input = { questionId: q.questionId, turnId: q.turnId, expectedSequence: state.publicSequence };
+    const source = 'class Synthetic {\n  // review fixture\n}\n';
+    const first = await code.save(f.claims, id, { ...input, expectedRevision: 0, language: 'JAVA', source });
+    const latest = await code.save(f.claims, id, { ...input, expectedRevision: first.revision, language: 'JAVA', source: source + '// revision 2' });
+    const answer = { questionId: q.questionId, expectedSequence: state.publicSequence,
+      revision: 0, answerText: 'Synthetic reasoning', codeRevision: latest.revision };
+    const bindings = conn.db!.collection('codeSubmissionsCandidate');
+    const scope = { 'submission.interviewId': id };
+    await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId,
+      { ...answer, codeRevision: first.revision }, code)).rejects.toThrow();
+    expect(await bindings.countDocuments(scope)).toBe(0);
+    expect(await conn.db!.collection('responses').countDocuments({ interviewId: id })).toBe(0);
+    expect(await controller.get(f.claims, id)).toMatchObject({ publicSequence: state.publicSequence, currentQuestion: q });
+    const finalized = await controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code);
+    expect(finalized.interview.currentQuestion).toBeNull();
+    expect(await bindings.countDocuments(scope)).toBe(1);
+    expect(await bindings.findOne(scope)).toMatchObject({ submission: {
+      sourceRevision: latest.revision, questionId: q.questionId, turnId: q.turnId,
+      operationId: finalized.operationReceipt.operationId, finalizedSequence: finalized.interview.publicSequence,
+      sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    } });
+    const stored = await bindings.findOne(scope);
+    expect(JSON.stringify(stored)).not.toContain(latest.source);
+    expect((await controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code)).operationReceipt)
+      .toEqual(finalized.operationReceipt);
+    await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, { ...answer, codeRevision: 1 }, code)).rejects.toThrow();
+    const { codeRevision: _codeRevision, ...ordinary } = answer;
+    await expect(controller.finalize(ctx(f.claims), id, q.turnId, ordinary)).rejects.toThrow();
+    await expect(code.save(f.claims, id, { ...input, expectedRevision: latest.revision, language: 'JAVA', source: 'late write' })).rejects.toThrow();
+    await expect(code.completedStaticReview(f.claims, id, q.turnId)).rejects.toThrow();
+    await controller.complete(ctx(f.claims), id, { expectedVersion: finalized.interview.version });
+    const facts = await code.completedStaticReview(f.claims, id, q.turnId);
+    expect(facts).toMatchObject({ sourceRevision: 2, language: 'JAVA', lines: 4, nonBlankLines: 4,
+      execution: 'NOT_EXECUTED', correctness: 'NOT_ASSESSED', complexity: 'NOT_ASSESSED' });
+    expect(JSON.stringify(facts)).not.toContain(latest.source);
+    await expect(code.completedStaticReview(foreign.claims, id, q.turnId)).rejects.toThrow();
+    await expect(assertNoUnhandledAccountData(conn, f.user._id, new Set(['codeSubmissionsCandidate']))).rejects.toThrow();
+    // Tamper in a disposable database only: no review from unverified source.
+    await conn.db!.collection('codeSnapshotsCandidate').updateOne({ interviewId: id, revision: 2 }, { $set: { source: 'changed after submission' } });
+    await expect(code.completedStaticReview(f.claims, id, q.turnId)).rejects.toThrow();
+    await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code)).rejects.toThrow();
+  }, 30000);
+
   it('concurrent create and start exactly once; post-start abort does not refund', async () => {
     const f = await fixture();
     const otherController = await PersistentInterviewFixture.createReplicaFixture(other, required, provider);
