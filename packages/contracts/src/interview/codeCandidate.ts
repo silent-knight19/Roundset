@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ResponseMetaSchema } from '../common.js';
+import { FinalizeInterviewTurnRequestSchema } from './requests.js';
 import { InterviewResourceIdSchema as id, InterviewPublicSequenceSchema as sequence,
   InterviewUtcTimestampSchema as timestamp } from './domain.js';
 
@@ -30,3 +31,17 @@ export type CodeCandidateLanguage = z.infer<typeof CodeCandidateLanguageSchema>;
 export type ReadCodeCandidate = z.infer<typeof ReadCodeCandidateSchema>;
 export type SaveCodeCandidate = z.infer<typeof SaveCodeCandidateSchema>;
 export type CodeCandidateSnapshot = z.infer<typeof CodeCandidateSnapshotSchema>;
+
+// Additive fixture-only finalization contract. The existing answer revision
+// remains independent of the source snapshot revision.
+export const FinalizeCodeCandidateSchema = FinalizeInterviewTurnRequestSchema.extend({
+  codeRevision: revision.min(1),
+}).strict();
+export const CodeSubmissionCandidateSchema = z.object({
+  schemaVersion: z.literal('CodeSubmissionCandidate.v1'), interviewId: id, questionId: id, turnId: id,
+  sourceRevision: revision.min(1), sourceSequence: sequence, finalizedSequence: sequence,
+  language: CodeCandidateLanguageSchema, sourceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  operationId: id, finalizedAt: timestamp,
+}).strict().refine(v => v.finalizedSequence === v.sourceSequence + 1, 'Invalid finalization sequence');
+export type FinalizeCodeCandidate = z.infer<typeof FinalizeCodeCandidateSchema>;
+export type CodeSubmissionCandidate = z.infer<typeof CodeSubmissionCandidateSchema>;
