@@ -111,8 +111,11 @@ export class CodeSnapshotCandidate {
       const record = storedSchema.parse({ ...scope, schemaVersion: 'CodeSnapshotCandidate.v1',
         questionId: input.questionId, publicSequence: input.expectedSequence, revision: revision + 1,
         language: input.language, source: input.source, savedAt: now.toISOString() });
-      await this.rows().insertOne(record, { session: tx });
-      return project(record);
+      // The MongoDB driver may attach _id to an insert argument. Validate the
+      // response before insertion and isolate the driver-owned document.
+      const snapshot = project(record);
+      await this.rows().insertOne({ ...record, _id: new Types.ObjectId() }, { session: tx });
+      return snapshot;
     });
   }
 }

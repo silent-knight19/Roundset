@@ -9,3 +9,7 @@ Tests: real disposable replica with owner, wrong turn, cross-owner, stale payloa
 ## CI corrective pass
 
 Initial PR/push monorepo jobs failed ESLint no-control-regex on the intentional NUL rejection. Replaced the NUL regex with explicit string membership, retaining isolated surrogate rejection and byte/character limits. Added contract regressions for NUL, isolated surrogates, valid Unicode and size bounds. No lint disable, policy change or dependency change. Exact new-head checks required.
+
+## Second corrective pass
+
+Head 5b1b562d7af6e2518cb11e42fad0083038de56db passed lint/typecheck and CodeQL/dependency checks. Push job 149357888921 failed the new integration regression at its first save (transaction wrapper sanitized the error to 503; 1055 tests passed, one failed). Source inspection identified a likely deterministic cause: insertOne mutates its argument with _id before strict projection. Validate the DTO before insertion and pass a distinct explicitly identified storage document. The existing real-replica first-save, replay, read and reconnect assertions cover the affected path; no test removed. PR job 149357959230 failed three replica startup hooks independently; no underlying Docker cause is established. Do not weaken readiness, test selection or transaction behavior to hide that failure. New exact-head CI required; no local verification claimed.
