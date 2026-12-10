@@ -483,6 +483,15 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(result).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
     expect(await e.boundary.evaluate(e.ctx, f.row.interviewId, e.input)).toMatchObject({ result: { status: 'AVAILABLE', overallScore: 10 } });
     expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+    expect('result' in result && result.result).toEqual({ status: 'AVAILABLE', overallScore: 10 });
+    expect(JSON.stringify(result)).not.toContain('scoreDetails');
+    expect(JSON.stringify(result)).not.toContain('reject conflicting payloads');
+    const stored = await conn.db!.collection('evaluations').findOne({ interviewId: f.row.interviewId });
+    expect(stored?.scoreDetails).toMatchObject({ schemaVersion: 'GroupedScoreDetails.v1', interviewId: f.row.interviewId,
+      questions: [{ questionId: e.questionId, scoreTenths: 100, criteria: [
+        { criterion: 'correctness', scoreTenths: 50, evidence: [{ turnId: e.turnId, quote: 'unique key' }] },
+        { criterion: 'edge_cases', scoreTenths: 50, evidence: [{ turnId: e.turnId, quote: 'reject conflicting payloads' }] },
+      ] }] });
     expect(await f.read()).toMatchObject({ attemptsUsedTotal: 6, claim: null, generationNeeded: null });
     expect(f.transport).toHaveBeenCalledTimes(2); // one main, one evaluation
     const stranger = await setup();

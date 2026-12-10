@@ -68,6 +68,39 @@ describe.skipIf(!ci && !local)('durable aggregate on real disposable MongoDB rep
     await expect(runAuthTransaction(b, session => y.claimInTransaction(s, key, 2, session))).rejects.toThrow();
     expect(await runAuthTransaction(b, session => y.publishInTransaction(updated, op, { status: 'AVAILABLE', overallScore: 10 }, session, attemptId))).toBe(false);
   }, 20000);
+  it('persists validated details atomically with the exact sent claim and never backfills or overwrites a terminal aggregate', async () => {
+    const now = Date.now(), original = scope(now), updated = { ...original, stateVersion: 2 }, sent = { ...original, stateVersion: 3 };
+    const x = await DurableEvaluationStore.createReplicaFixture(a, () => now);
+    const y = await DurableEvaluationStore.createReplicaFixture(b, () => now);
+    const op = (await runAuthTransaction(a, tx => x.claimInTransaction(original, randomUUID(), 1, tx))).operationId;
+    const attempt = randomUUID();
+    const result = { status: 'AVAILABLE', overallScore: 10 };
+    const details = { schemaVersion: 'GroupedScoreDetails.v1', interviewId: original.interviewId, completedAt: now,
+      questions: [{ questionId: 'question', scoreTenths: 100, criteria: [
+        { criterion: 'correctness', description: 'Correct synthetic answer', maxPoints: 10, scoreTenths: 100,
+          evidence: [{ turnId: 'turn', quote: 'Synthetic answer' }] },
+      ] }] };
+    await runAuthTransaction(a, tx => x.bindAttemptInTransaction(original, updated, op, attempt, tx));
+    expect(await runAuthTransaction(a, tx => x.publishInTransaction(updated, op, result, tx, attempt, details))).toBe(false);
+    await runAuthTransaction(a, tx => x.bindSendVersionInTransaction(updated, sent, op, attempt, tx));
+    await expect(runAuthTransaction(a, tx => x.publishInTransaction(sent, op, { ...result, overallScore: 9 }, tx, attempt, details))).rejects.toThrow();
+    await expect(runAuthTransaction(a, tx => x.publishInTransaction(sent, op, result, tx, attempt, { ...details, interviewId: 'foreign' }))).rejects.toThrow();
+    await expect(runAuthTransaction(a, async tx => {
+      expect(await x.publishInTransaction(sent, op, result, tx, attempt, details)).toBe(true);
+      throw Error('rollback');
+    })).rejects.toThrow();
+    expect(await a.db!.collection('evaluations').findOne({ interviewId: original.interviewId })).not.toHaveProperty('scoreDetails');
+    expect(await y.resultForOwner(original.userId, original.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
+    expect(await runAuthTransaction(a, tx => x.publishInTransaction(sent, op, result, tx, attempt, details))).toBe(true);
+    expect(await runAuthTransaction(b, tx => y.publishInTransaction(sent, op, result, tx, attempt, details))).toBe(true);
+    const changed = structuredClone(details);
+    changed.questions[0]!.criteria[0]!.evidence[0]!.quote = 'Different synthetic quote';
+    expect(await runAuthTransaction(b, tx => y.publishInTransaction(sent, op, result, tx, attempt, changed))).toBe(false);
+    expect(await runAuthTransaction(b, tx => y.publishInTransaction(sent, op, result, tx, attempt))).toBe(false);
+    expect(await y.resultForOwner(original.userId, original.interviewId)).toEqual(result);
+    expect(await y.resultForOwner('stranger', original.interviewId)).toEqual({ status: 'PENDING', overallScore: null });
+    expect(await a.db!.collection('evaluations').findOne({ interviewId: original.interviewId })).toMatchObject({ scoreDetails: details });
+  }, 20000);
   it('rolls back caller-owned mutation and rejects stale or expired publication', async () => {
     let now = Date.now(); const s = scope(now); const x = await DurableEvaluationStore.createReplicaFixture(a, () => now);
     const key = randomUUID();

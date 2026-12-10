@@ -15,7 +15,7 @@ import { resolvePrivateAdmissionProof, type CompletedEvaluationClaimSnapshot, ty
 import type { AuthoritativeSourceResolver } from '../ai/provenance.js';
 import type { GenerationIntent } from '../ai/contracts.js';
 import { GROQ_MODEL_ID, type GroqProtocolConfig } from '../ai/providers/groqProtocol.js';
-import { prepareGroupedEvaluation, parseGroupedEvaluationInput, groupedEvidenceSufficient } from './grouped.js';
+import { prepareGroupedEvaluation, parseGroupedEvaluationInput, groupedEvidenceSufficient, type ValidatedGroupedEvaluation } from './grouped.js';
 import { DurableEvaluationStore, type CompletedEvaluationScope, type EvaluationClaimResult } from './store.js';
 
 type Snapshot = GetInterviewResponse['data'];
@@ -52,7 +52,7 @@ interface RuntimeAccess {
   /** Actual P2 and provider-specific consent write fence, supplied only by the gated private runtime. */
   authorize(claims: AccessTokenPayload, session: ClientSession): Promise<PrivateAuthoritySnapshot>;
   dispatch(permit: BudgetPermit, prepared: Prepared, body: string, cutoff: number,
-    fence: (session: ClientSession) => Promise<PrivateSendFenceReceipt>): Promise<FreeInterviewResultData>;
+    fence: (session: ClientSession) => Promise<PrivateSendFenceReceipt>): Promise<ValidatedGroupedEvaluation>;
 }
 const conflict = () => new InterviewBoundaryError(409, 'INTERVIEW_STATE_CONFLICT');
 const unavailable = () => new InterviewBoundaryError(503, 'AI_PROVIDER_UNAVAILABLE');
@@ -273,9 +273,10 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
         throw unavailable();
       }
       let result: FreeInterviewResultData;
+      let details: ValidatedGroupedEvaluation['details'];
       let sent: CompletedEvaluationClaimSnapshot | undefined;
       try {
-        result = await access.dispatch(admitted.permit, job.prepared, job.body, Math.min(job.cutoff, admitted.permit.leaseUntil), async tx => {
+        const evaluated = await access.dispatch(admitted.permit, job.prepared, job.body, Math.min(job.cutoff, admitted.permit.leaseUntil), async tx => {
           const authority = await access.authorize(ctx.claims, tx);
           const current = await load(ctx.claims, interviewId, tx);
           if (!current.claim || !sameClaim(job.claim, current.claim)) throw conflict();
@@ -288,7 +289,10 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           sent = fenced;
           return { authorization: authorizationBinding(fresh.binding), stateVersion: fenced.stateVersion };
         });
-      } catch { result = { status: 'UNAVAILABLE', overallScore: null }; }
+        result = evaluated.result;
+        details = evaluated.details;
+        if (result.status === 'AVAILABLE' && !details) throw conflict();
+      } catch { result = { status: 'UNAVAILABLE', overallScore: null }; details = undefined; }
       return runAiTransaction(access.connection, async tx => {
         const authority = await access.authorize(ctx.claims, tx);
         const state = await load(ctx.claims, interviewId, tx);
@@ -308,7 +312,8 @@ export function buildEvaluationBoundary(store: DurableEvaluationStore, ports: Pr
           if (!sameProof(job.proof, fresh.binding)) throw conflict();
         }
         // UNAVAILABLE may reconcile a failed/ambiguous send, but never a score.
-        if (!await store.publishInTransaction(scope, job.claim.operationId, result, tx, attemptId)) throw conflict();
+        if (!await store.publishInTransaction(scope, job.claim.operationId, result, tx, attemptId,
+          access.ledger.fixtureOnly && result.status === 'AVAILABLE' ? details : undefined)) throw conflict();
         await ports.closeEvaluation(state, job.claim.operationId, scope, 'RESULT', tx);
         return committed(state, scope, ctx, expectedVersion, tx);
       });
