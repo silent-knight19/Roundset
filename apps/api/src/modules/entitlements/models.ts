@@ -52,6 +52,7 @@ const ledgerSchema = new Schema<UsageReceipt>({
   requestDigest: { type: String, match: /^[a-f0-9]{64}$/ },
 }, { collection: 'usageLedger', strict: 'throw', autoCreate: false, autoIndex: false });
 ledgerSchema.index({ opId: 1 }, { unique: true });
+ledgerSchema.index({ userId: 1, periodKey: 1, createdAt: 1, opId: 1 });
 ledgerSchema.pre('save', function () {
   if (!this.isNew) throw new Error('Immutable usage receipt');
 });

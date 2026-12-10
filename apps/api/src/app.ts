@@ -23,6 +23,8 @@ import { createPhoneRouter, type PhoneRouteServices } from './routes/phone.js';
 
 import { createEntitlementRouter, type EntitlementRouteServices } from './routes/entitlements.js';
 import { createInterviewRouter } from './routes/interviews.js';
+import { createPhase3CandidateRouter, type Phase3RouteServices } from './routes/phase3Candidate.js';
+import { Phase3EntitlementCandidate } from './modules/entitlements/phase3Candidate.js';
 import type { PersistentInterviewFixture } from './modules/interview/controller.js';
 import { RestrictedLocalInterviewCapability } from './modules/interview/localCapability.js';
 
@@ -37,6 +39,7 @@ export interface CreateAppOptions {
   stepUp?: StepUpRouteServices;
   phone?: PhoneRouteServices;
   entitlements?: EntitlementRouteServices;
+  phase3Candidate?: Phase3RouteServices;
   interviewFixture?: { service: PersistentInterviewFixture; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   interviewLocal?: { capability: RestrictedLocalInterviewCapability; service: PersistentInterviewFixture;
     authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
@@ -49,6 +52,8 @@ export interface CreateAppOptions {
 export function createApp(options: CreateAppOptions = {}): Express {
   const config = options.env ?? loadEnv();
   const local = options.interviewLocal;
+  if (options.phase3Candidate && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' ||
+      !(options.phase3Candidate.service instanceof Phase3EntitlementCandidate))) throw new Error('Invalid Phase 3 test composition');
   if (local) {
     if (!(local.capability instanceof RestrictedLocalInterviewCapability) || !isRestrictedLocalInterviewConfig(config)) {
       throw new Error('Invalid restricted local interview composition');
@@ -126,6 +131,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
     allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
     services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) || !!local ? options.entitlements : undefined,
   }));
+
+  if (options.phase3Candidate) {
+    app.use('/api/v1', createPhase3CandidateRouter({ allowedOrigin: config.WEB_ORIGIN, admission: authAdmission, services: options.phase3Candidate }));
+  }
 
   // Interview fixture is never mounted outside test composition.
   if (config.NODE_ENV === 'test' && process.env.NODE_ENV === 'test' && options.interviewFixture) {
