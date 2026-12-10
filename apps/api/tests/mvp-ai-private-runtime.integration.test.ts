@@ -237,7 +237,52 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
 
-  it.each(['invalid-json', 'truncated', 'wrong-model', 'inconsistent-usage'] as const)('accounts for %s without publishing a question or repeating a send', async kind => {
+  it('mounts the code HTTP boundary only in explicit test composition and rejects unsafe access', async () => {
+    const f = await setup(), stranger = await setup();
+    await f.runtime.generateAndPublish(f.claims, f.command);
+    const row = await f.read();
+    const q = await runAuthTransaction(conn, async tx => (await store.questions(f.claims.sub, row.interviewId, tx))[0]!);
+    const input = { questionId: q.questionId, turnId: q.turnId, expectedSequence: row.publicSequence };
+    const service = await CodeSnapshotCandidate.createReplicaFixture(conn, required);
+    const integrity = new IntegrityService(conn); await integrity.initialize();
+    await runAuthTransaction(conn, tx => integrity.ensureEpoch(f.claims.sub, row.interviewId, tx));
+    const origin = 'https://roundset.example.test';
+    const env = loadEnv({ NODE_ENV: 'test', MOCK_DATABASE: true, WEB_ORIGIN: origin });
+    const codeFixture = { service, assertReady: async () => {}, authenticate: async (raw: string | undefined) => {
+      if (raw === 'Bearer fixture-owner') return f.claims;
+      if (raw === 'Bearer fixture-stranger') return stranger.claims;
+      throw new UnauthorizedError();
+    } };
+    const app = createApp({ env, codeFixture });
+    const endpoint = '/api/v1/interviews/' + row.interviewId + '/code';
+    const get = (token = 'fixture-owner') => request(app).get(endpoint).query(input).set('Authorization', 'Bearer ' + token);
+    const put = () => request(app).put(endpoint).set('Authorization', 'Bearer fixture-owner').set('Origin', origin);
+    expect((await request(createApp({ env })).get(endpoint).query(input)).status).toBe(404);
+    expect(() => createApp({ env: { ...env, NODE_ENV: 'production' }, codeFixture })).toThrow('Invalid code test composition');
+    expect((await get('invalid')).status).toBe(401);
+    expect((await get()).body.data).toBeNull();
+    const draft = { ...input, expectedRevision: 0, language: 'JAVA', source: 'class Synthetic {}' };
+    expect((await put().set('Origin', 'https://evil.example.test').send(draft)).status).toBe(403);
+    expect((await request(app).put(endpoint).set('Authorization', 'Bearer fixture-owner').send(draft)).status).toBe(403);
+    expect((await put().send({ ...draft, unexpected: true })).status).toBe(400);
+    expect((await put().send({ ...draft, source: 'x'.repeat(70_000) })).status).toBe(413);
+    const saved = await put().send(draft);
+    expect(saved.status).toBe(200);
+    expect(saved.headers['cache-control']).toBe('no-store');
+    expect(saved.body.data).toMatchObject({ revision: 1, source: draft.source, interviewId: row.interviewId });
+    expect(saved.body.data.userId).toBeUndefined();
+    expect((await get()).body.data).toEqual(saved.body.data);
+    expect((await put().send(draft)).body.data).toEqual(saved.body.data);
+    expect((await put().send({ ...draft, source: 'stale source' })).status).toBe(409);
+    const otherOwner = await get('fixture-stranger');
+    expect(otherOwner.status).toBe(404);
+    expect(JSON.stringify(otherOwner.body)).not.toContain(draft.source);
+    expect((await get().query({ unexpected: 'true' })).status).toBe(400);
+    expect((await get().set('Sec-Fetch-Site', 'cross-site')).status).toBe(403);
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+    it.each(['invalid-json', 'truncated', 'wrong-model', 'inconsistent-usage'] as const)('accounts for %s without publishing a question or repeating a send', async kind => {
     const f = await setup();
     f.transport.mockResolvedValueOnce(new Response(JSON.stringify({
       model: kind === 'wrong-model' ? 'unapproved' : GROQ_MODEL_ID,

@@ -21,7 +21,7 @@ function project(raw: unknown): CodeCandidateSnapshot {
   return CodeCandidateSnapshotSchema.parse(data);
 }
 
-/** Storage/recovery candidate, not mounted in any HTTP route or application.
+/** Storage/recovery candidate, reachable only through explicit disposable test composition.
  * Only an explicitly created disposable replica fixture can use these methods.
  * No source execution, inference, provider dispatch, or report/Free DTO changes.
  * P2 writes serialize same-owner controller operations and consent withdrawal. */
