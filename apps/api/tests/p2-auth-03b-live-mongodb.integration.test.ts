@@ -953,6 +953,39 @@ describe.skipIf(!enabled)('P2-AUTH-07a real MongoDB step-up and identity operati
     }
   }, 120000);
 
+  it('P2 replay keyset continuation reaches later holds despite 100 persistently failed oldest records', async () => {
+    const f = await fixture(['PASSWORD']);
+    const sessions = getSessionModel(conn), audit = getSecurityAuditEventModel(conn);
+    const ids = Array.from({ length: 102 }, () => crypto.randomUUID());
+    try {
+      const now = Date.now();
+      await sessions.insertMany(ids.map((sessionId, i) => ({
+        sessionId, userId: f.user._id, status: 'REVOKED' as const, generation: 2, epochAtIssue: 1,
+        revokedReason: 'SESSION_REPLAY_DETECTED', revokedAt: new Date(now),
+        idleExpiresAt: new Date(now + 120_000), absoluteExpiresAt: new Date(now + 180_000 + i * 1000),
+      })));
+      const service = new SessionService(f.local, keyring, conn);
+      const failing = new Set(ids.slice(0, 100));
+      const adapter = { reconcileReplayAuditForSession: async (sessionId: string, requestId: string) => {
+        if (failing.has(sessionId)) throw Error('Synthetic persistent failure');
+        await service.reconcileReplayAuditForSession(sessionId, requestId);
+      } };
+      const first = await reconcileReplayAuditBatch(conn, adapter);
+      expect(first).toMatchObject({ scanned: 100, failed: 100, more: true, pending: true });
+      expect(first.continuation).not.toBeNull();
+      const other = await mongoose.createConnection(testUri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
+      try {
+        const next = await reconcileReplayAuditBatch(other, adapter, first.continuation);
+        expect(next).toMatchObject({ scanned: 2, confirmed: 2, more: false, pending: true, continuation: null });
+      } finally { await other.close(); }
+      expect(await audit.countDocuments({ targetId: { $in: ids.slice(100) }, eventType: 'SESSION_REPLAY_DETECTED' })).toBe(2);
+      expect(await sessions.countDocuments({ sessionId: { $in: ids.slice(0, 100) }, replayAuditState: 'PENDING' })).toBe(100);
+      failing.clear();
+      const restarted = await reconcileReplayAuditBatch(conn, adapter);
+      expect(restarted).toMatchObject({ scanned: 100, confirmed: 100, pending: false, continuation: null });
+    } finally { await sessions.deleteMany({ sessionId: { $in: ids } }); f.runtime.dispose(); }
+  }, 120000);
+
   it('keeps an expired replay marker beyond logical expiry and releases only after exact audit', async () => {
     const f = await fixture(['PASSWORD']);
     const sessions = getSessionModel(conn);

@@ -7,6 +7,7 @@ import { bootstrapAdmin, purgePendingAccount, assertIsolatedOperatorDatabase } f
 import { SessionKeyring, SessionService } from '../modules/auth/session/index.js';
 import { reconcileReplayAuditBatch } from '../modules/auth/privacy/replay-audit-operator.js';
 import { migrateSessionRetentionBatch } from '../modules/auth/privacy/session-retention-migration.js';
+import { replayCursorPath, loadReplayCursor, saveReplayCursor } from './replay-cursor-file.js';
 
 /** Explicit standalone CLI, never imported/mounted by the application.
  * Only loopback rs0/roundset_test; operator must stop every writer first.
@@ -44,9 +45,11 @@ async function main(): Promise<void> {
       // Recovery requires no token issuance, provider operation or keyring initialization.
       const service = new SessionService(config, new SessionKeyring(config), connection);
       try {
-        const report = await reconcileReplayAuditBatch(connection, service);
+        const path = replayCursorPath(config.MONGODB_URI);
+        const { continuation, ...report } = await reconcileReplayAuditBatch(connection, service, await loadReplayCursor(path));
+        await saveReplayCursor(path, continuation);
         process.stdout.write(JSON.stringify(report) + '\n');
-        if (report.failed || report.more) throw new Error('Replay audit batch incomplete');
+        if (report.failed || report.more || report.pending) throw new Error('Replay audit batch incomplete');
       } finally { service.dispose(); }
     } else if (action === 'bootstrap-admin') await bootstrapAdmin(connection, userId, 'INITIAL_ADMIN_BOOTSTRAP');
     // Real Firebase destructive calls are deliberately disabled by R1.
