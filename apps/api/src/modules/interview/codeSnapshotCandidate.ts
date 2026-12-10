@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Types, type ClientSession, type Connection } from 'mongoose';
 import { z } from 'zod';
 import { CODE_CANDIDATE_LIMITS as L, CodeCandidateSnapshotSchema, ReadCodeCandidateSchema,
-  SaveCodeCandidateSchema, CodeSubmissionCandidateSchema, type CodeSubmissionCandidate,
+  SaveCodeCandidateSchema, CodeSubmissionCandidateSchema,
   type CodeCandidateSnapshot, type ReadCodeCandidate } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../../core/errors.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authorizationFence.js';
