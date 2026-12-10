@@ -121,6 +121,103 @@ describe('candidate voice consumer with real controller and injected media/trans
     expect(onRecovery).toHaveBeenCalledTimes(1);
   });
 
+  it('runs six distinct committed turns with repeated interruptions and exact answer identities', async () => {
+    const { client, fetcher } = fixture();
+    let current: CandidateInterviewSnapshot = active;
+    const count = 6;
+    const answers: string[] = [];
+    const finalized: string[] = [];
+    const advanced: string[] = [];
+    const questionFor = (n: number): CandidateInterviewSnapshot['currentQuestion'] => ({
+      questionId: 'q' + n, turnId: 't' + n, type: n === 1 ? 'CONCEPTUAL' : 'DEEPEN',
+      text: 'Synthetic interview question ' + n + '.',
+    });
+    current = { ...active, currentQuestion: questionFor(1) };
+    const initial = current;
+    fetcher.mockImplementation(async (url, init) => {
+      const path = String(url);
+      if (init?.method === 'GET') return response(current);
+      if (path.endsWith('/finalize')) {
+        const q = current.currentQuestion;
+        if (!q || path !== '/api/v1/interviews/synthetic/turns/' + q.turnId + '/finalize') throw Error('Unexpected finalize identity');
+        const input = JSON.parse(String(init?.body));
+        expect(input.questionId).toBe(q.questionId);
+        expect(input.expectedSequence).toBe(current.publicSequence);
+        expect(finalized).not.toContain(q.turnId);
+        finalized.push(q.turnId); answers.push(input.answerText);
+        current = { ...current, currentQuestion: null, version: current.version + 1, publicSequence: current.publicSequence + 1,
+          serverNow: new Date(Date.parse(now) + finalized.length * 140_000).toISOString(),
+          status: finalized.length === count ? 'COMPLETED' : 'ACTIVE' };
+        return response(receipt(current, 'ANSWER_FINALIZED'));
+      }
+      if (path.endsWith('/advance')) {
+        const last = finalized.at(-1)!;
+        expect(path).toBe('/api/v1/interviews/synthetic/turns/' + last + '/advance');
+        expect(advanced).not.toContain(last); advanced.push(last);
+        current = { ...current, version: current.version + 1, publicSequence: current.publicSequence + 1,
+          currentQuestion: questionFor(finalized.length + 1) };
+        return response(receipt(current, 'NEXT_QUESTION_COMMITTED'));
+      }
+      throw Error('Unexpected transport');
+    });
+    const onSnapshot = vi.fn();
+    render(<VoiceInterviewConsumer client={client} initial={initial} runtime={candidateVoiceRuntime} activationAllowed processingAllowed={() => true} onSnapshot={onSnapshot} onRecovery={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    for (let i = 1; i <= count; i++) {
+      await screen.findByText(questionFor(i)!.text);
+      await waitFor(() => expect(tts.playAudioBlob).toHaveBeenCalledTimes(i));
+      const stale = audioCallbacks;
+      act(() => audioCallbacks?.onPlaying?.());
+      if (i % 2) act(() => vadCallbacks?.onSpeechStart?.());
+      else fireEvent.click(screen.getByRole('button', { name: 'Interrupt Ellis' }));
+      act(() => stale?.onEnded?.());
+      const editor = screen.getByLabelText('Answer transcript');
+      act(() => recognitionCallbacks?.onTranscript?.({ final: 'Synthetic original ' + i, interim: '', display: 'Synthetic original ' + i }));
+      fireEvent.change(editor, { target: { value: 'Corrected answer ' + i } });
+      const send = screen.getByRole('button', { name: 'Done answering' });
+      fireEvent.click(send); fireEvent.click(send);
+    }
+    await screen.findByText(/Server-confirmed outcome: Completed/);
+    expect(finalized).toEqual(['t1', 't2', 't3', 't4', 't5', 't6']);
+    expect(advanced).toEqual(['t1', 't2', 't3', 't4', 't5']);
+    expect(answers).toEqual(Array.from({ length: count }, (_, i) => 'Corrected answer ' + (i + 1)));
+    expect(onSnapshot).toHaveBeenLastCalledWith(current);
+    expect(releaseVad).toHaveBeenCalled();
+  });
+
+  it('preserves parent uncertainty when processing access forcibly unmounts a pending voice submission', async () => {
+    const { client, fetcher } = fixture();
+    const { currentQuestion: _q, ...fields } = active;
+    const item = { ...fields, config: { role: 'backend_engineer', track: 'node_ts', topic: 'api_design', difficulty: 'MEDIUM', mode: 'VOICE', durationMinutes: 15 }, createdAt: now, overallScore: null };
+    let finalizeCount = 0;
+    let settle!: (value: Response) => void;
+    fetcher.mockImplementation(async (url, init) => {
+      const path = String(url);
+      if (path.includes('?')) return response({ items: [item], nextCursor: null });
+      if (path.endsWith('/finalize')) { finalizeCount++; return new Promise<Response>(resolve => { settle = resolve; }); }
+      if (init?.method === 'GET') return response(active);
+      throw Error('Unexpected transport');
+    });
+    const load = async () => candidateVoiceRuntime;
+    const view = (processingApproved: boolean) => <MemoryRouter><InterviewSession client={client} id="synthetic" processingApproved={processingApproved} loadVoiceRuntime={load} /></MemoryRouter>;
+    const rendered = render(view(true));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open voice workspace' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable voice' }));
+    await waitFor(() => expect(tts.playAudioBlob).toHaveBeenCalledTimes(1));
+    act(() => audioCallbacks?.onEnded?.());
+    fireEvent.change(screen.getByLabelText('Answer transcript'), { target: { value: 'Synthetic uncertain answer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done answering' }));
+    await waitFor(() => expect(finalizeCount).toBe(1));
+    rendered.rerender(view(false));
+    await screen.findByLabelText('Your answer');
+    rendered.rerender(view(true));
+    expect(screen.getByLabelText('Your answer').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText(/An operation or question is unconfirmed/)).toBeTruthy();
+    await act(async () => settle(response(receipt(closed, 'ANSWER_FINALIZED'))));
+    expect(screen.getByLabelText('Your answer').hasAttribute('disabled')).toBe(true);
+    expect(finalizeCount).toBe(1);
+  });
+
   it('does not warm a model or open media when activation or processing is denied', () => {
     const { client, fetcher } = fixture();
     render(<VoiceInterviewConsumer client={client} initial={active} runtime={candidateVoiceRuntime} activationAllowed={false} processingAllowed={() => true} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
