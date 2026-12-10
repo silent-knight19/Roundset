@@ -12,7 +12,7 @@ import { usageModels, type UsageKind, type UsagePeriod, type UsageReceipt } from
 function unavailable(): never { throw new ServiceUnavailableError('Entitlement unavailable'); }
 function conflict(): never { throw new HttpError(409, 'INTERVIEW_STATE_CONFLICT', 'Reservation state conflict'); }
 function validPeriod(p: UsagePeriod): void {
-  if (p.limit !== 1 || p.adjustment !== 0 || ![0, 1].includes(p.reserved) ||
+  if ((p.plan !== undefined && p.plan !== 'FREE') || p.limit !== 1 || p.adjustment !== 0 || ![0, 1].includes(p.reserved) ||
       ![0, 1].includes(p.consumed) || p.reserved + p.consumed > 1 ||
       !Array.isArray(p.reservations) || p.reservations.length !== p.reserved ||
       p.reservations.some(id => !InterviewResourceIdSchema.safeParse(id).success)) unavailable();

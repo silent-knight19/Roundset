@@ -4,6 +4,8 @@ import { promisify } from 'node:util';
 import mongoose, { type Connection } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EntitlementService } from '../src/modules/entitlements/service.js';
+import { Phase3EntitlementCandidate } from '../src/modules/entitlements/phase3Candidate.js';
+import { IntegrityService } from '../src/modules/integrity/service.js';
 import { usageModels } from '../src/modules/entitlements/models.js';
 import { runAuthTransaction } from '../src/modules/auth/transaction.js';
 import { ensureIdentityIndexes, getUserModel, getSessionModel, getSecurityAuditEventModel } from '../src/modules/identity/models/index.js';
@@ -190,6 +192,80 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-02 real replica-set entitlement', () => 
     await reserve(f.claims, id);
     expect(await usageModels(conn).ledger.countDocuments({ userId: f.user._id })).toBe(1);
   });
+
+  it('P3 candidate grants all paid tiers, enforces exact credits and common premium policy', async () => {
+    const svc = new Phase3EntitlementCandidate(conn); await svc.initialize();
+    const admin = await fixture(); await getUserModel(conn).updateOne({ _id: admin.user._id }, { $set: { role: 'ADMIN' } });
+    const candidate = await fixture(), now = new Date();
+    await expect(runAuthTransaction(conn, tx => svc.requirePremium(candidate.claims, tx))).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    const grant = (actor: AccessTokenPayload, target: string, plan: 'PAID_250' | 'PAID_500' | 'PAID_1000', id: string) =>
+      svc.grant(actor, target, id, 'Synthetic sandbox grant', { plan, startsAt: now, endsAt: new Date(now.getTime() + 86400000) });
+    await expect(grant(candidate.claims, admin.claims.sub, 'PAID_250', randomUUID())).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    for (const [plan, credits] of [['PAID_250', 10], ['PAID_500', 25], ['PAID_1000', 50]] as const) {
+      const f = await fixture(), grantId = randomUUID();
+      const receipt = await grant(admin.claims, f.claims.sub, plan, grantId);
+      expect((await grant(admin.claims, f.claims.sub, plan, grantId)).opId).toBe(receipt.opId);
+      expect(await svc.lookup(f.claims)).toMatchObject({ plan, limit: credits, available: credits, premium: true });
+      await runAuthTransaction(conn, tx => svc.requirePremium(f.claims, tx));
+      await expect(grant(admin.claims, f.claims.sub, plan, randomUUID())).rejects.toMatchObject({ statusCode: 409 });
+      if (plan !== 'PAID_250') continue;
+      for (let i = 0; i < credits; i++) {
+        const id = randomUUID();
+        const r = await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, id, 30, required));
+        const committed = await runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, r.periodKey, required));
+        expect((await runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, r.periodKey, required))).opId).toBe(committed.opId);
+      }
+      expect(await svc.lookup(f.claims)).toMatchObject({ available: 0, consumed: 10 });
+      await expect(runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, randomUUID(), 30, required))).rejects.toMatchObject({ code: 'QUOTA_EXHAUSTED' });
+      expect(await runAuthTransaction(conn, tx => svc.reconcile(f.claims, tx, receipt.periodKey))).toMatchObject({ ok: true });
+    }
+  }, 40000);
+
+  it('P3 candidate VIP expiry, admin adjustment, and cooldown deny before charging', async () => {
+    const svc = new Phase3EntitlementCandidate(conn); await svc.initialize();
+    const admin = await fixture(), f = await fixture(), free = await fixture();
+    await getUserModel(conn).updateOne({ _id: admin.user._id }, { $set: { role: 'ADMIN' } });
+    await svc.grant(admin.claims, f.claims.sub, randomUUID(), 'Synthetic VIP grant', {
+      plan: 'VIP', startsAt: new Date(Date.now() - 1000), endsAt: null });
+    expect(await svc.lookup(f.claims)).toMatchObject({ plan: 'VIP', limit: null, available: null, premium: true });
+    const id = randomUUID(), r = await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, id, 60, required));
+    await svc.revoke(admin.claims, f.claims.sub, randomUUID(), 'Synthetic VIP revoke');
+    await expect(runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, r.periodKey, required))).rejects.toMatchObject({ code: 'RESERVATION_EXPIRED' });
+    await runAuthTransaction(conn, tx => svc.release(f.claims, tx, id, r.periodKey));
+    await expect(runAuthTransaction(conn, tx => svc.requirePremium(f.claims, tx))).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    const adjustment = randomUUID();
+    const a = await svc.adjust(admin.claims, free.claims.sub, adjustment, 'Synthetic credit grant', 2);
+    expect((await svc.adjust(admin.claims, free.claims.sub, adjustment, 'Synthetic credit grant', 2)).opId).toBe(a.opId);
+    await expect(svc.adjust(admin.claims, free.claims.sub, adjustment, 'Synthetic credit grant', 3)).rejects.toMatchObject({ statusCode: 409 });
+    expect(await svc.lookup(free.claims)).toMatchObject({ limit: 3, available: 3, premium: false });
+    await expect(runAuthTransaction(conn, tx => svc.reserve(free.claims, tx, randomUUID(), 30, required))).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    const integrity = new IntegrityService(conn); await integrity.initialize();
+    const now = new Date();
+    await runAuthTransaction(conn, tx => integrity.persistCooldown(free.user._id, randomUUID(), new Date(now.getTime() + 60000), now, tx));
+    await expect(runAuthTransaction(conn, tx => svc.reserve(free.claims, tx, randomUUID(), 15, required))).rejects.toMatchObject({ code: 'INTEGRITY_COOLDOWN_ACTIVE' });
+    expect(await svc.lookup(free.claims)).toMatchObject({ available: 3 });
+  }, 30000);
+
+  it('P3 candidate refund requires durable system-abort evidence, never integrity termination', async () => {
+    const svc = new Phase3EntitlementCandidate(conn); await svc.initialize();
+    const f = await fixture(), id = randomUUID();
+    const r = await runAuthTransaction(conn, tx => svc.reserve(f.claims, tx, id, 15, required));
+    await runAuthTransaction(conn, tx => svc.consume(f.claims, tx, id, r.periodKey, required));
+    const refund = () => runAuthTransaction(conn, tx => svc.refundVerified(f.claims, tx, id, r.periodKey));
+    await expect(refund()).rejects.toMatchObject({ statusCode: 409 });
+    const now = new Date(), row = { userId: f.user._id, interviewId: id, reservationId: id, periodKey: r.periodKey,
+      slotActive: false, status: 'ABORTED_SYSTEM', startedAt: now, publicSequence: 4 };
+    await conn.db!.collection('interviews').insertOne(row);
+    await conn.db!.collection('interviewEvents').insertOne({ userId: f.user._id, interviewId: id, publicSequence: 4, type: 'TERMINATED_INTEGRITY', at: now });
+    await expect(refund()).rejects.toMatchObject({ statusCode: 409 });
+    // Synthetic disposable DB evidence only; no real system-abort controller path claimed.
+    await conn.db!.collection('interviewEvents').deleteOne({ userId: f.user._id, interviewId: id });
+    await conn.db!.collection('interviewEvents').insertOne({ userId: f.user._id, interviewId: id, publicSequence: 4, type: 'ABORTED_SYSTEM', at: now });
+    const result = await refund();
+    expect((await refund()).opId).toBe(result.opId);
+    expect(await svc.lookup(f.claims)).toMatchObject({ available: 1, consumed: 0 });
+    expect(await runAuthTransaction(conn, tx => svc.reconcile(f.claims, tx, r.periodKey))).toMatchObject({ ok: true });
+  }, 30000);
 
   it('rejects revoked or stale consent before reservation', async () => {
     const f = await fixture();
