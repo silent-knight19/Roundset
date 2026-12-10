@@ -53,7 +53,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const config = options.env ?? loadEnv();
   const local = options.interviewLocal;
   if (options.phase3Candidate && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' ||
-      !(options.phase3Candidate.service instanceof Phase3EntitlementCandidate))) throw new Error('Invalid Phase 3 test composition');
+      !(options.phase3Candidate.service instanceof Phase3EntitlementCandidate) || options.entitlements || options.interviewFixture || local)) throw new Error('Invalid Phase 3 test composition');
   if (local) {
     if (!(local.capability instanceof RestrictedLocalInterviewCapability) || !isRestrictedLocalInterviewConfig(config)) {
       throw new Error('Invalid restricted local interview composition');

@@ -154,7 +154,7 @@ export class Phase3EntitlementCandidate {
         userId, interviewId: reservationId, reservationId, periodKey: key, status: 'ABORTED_SYSTEM', slotActive: false,
         startedAt: { $type: 'date' },
       }, { session: tx, projection: { startedAt: 1, publicSequence: 1 } });
-      if (!interview || !date(interview.startedAt) || interview.startedAt < committed!.createdAt || !Number.isSafeInteger(interview.publicSequence) ||
+      if (!interview || !date(interview.startedAt) || interview.startedAt.getTime() !== committed!.createdAt.getTime() || !Number.isSafeInteger(interview.publicSequence) ||
           !(await this.conn.db!.collection('interviewEvents').findOne({ userId, interviewId: reservationId,
             publicSequence: interview.publicSequence, type: 'ABORTED_SYSTEM', at: { $gte: interview.startedAt, $lte: now } }, { session: tx })) ||
           await this.conn.db!.collection('interviewEvents').findOne({ userId, interviewId: reservationId, type: 'TERMINATED_INTEGRITY' }, { session: tx })) conflict();
@@ -270,7 +270,17 @@ export class Phase3EntitlementCandidate {
       if (!['RESERVE', 'COMMIT', 'RELEASE', 'REFUND'].includes(x.kind) || x.delta !== (x.kind === 'RESERVE' ? 1 : x.kind === 'COMMIT' ? 0 : -1)) return false;
       return x.reservationId ? UUID.test(x.reservationId) && x.opId === creditId(claims.sub, x.reservationId, x.kind) : row.plan === undefined && x.kind !== 'REFUND';
     });
-    const ok = validReceipts && count('RESERVE') - count('COMMIT') - count('RELEASE') === row.reserved &&
+    const chains = new Map<string, Set<UsageKind>>();
+    for (const entry of ledger) {
+      if (!entry.reservationId || !['RESERVE', 'COMMIT', 'RELEASE', 'REFUND'].includes(entry.kind)) continue;
+      const kinds = chains.get(entry.reservationId) ?? new Set<UsageKind>();
+      kinds.add(entry.kind); chains.set(entry.reservationId, kinds);
+    }
+    const chainValid = row.plan === undefined || [...chains].every(([id, kinds]) =>
+      kinds.has('RESERVE') && !(kinds.has('COMMIT') && kinds.has('RELEASE')) &&
+      (!kinds.has('REFUND') || kinds.has('COMMIT')) &&
+      row.reservations.includes(id) === (!kinds.has('COMMIT') && !kinds.has('RELEASE')));
+    const ok = validReceipts && chainValid && count('RESERVE') - count('COMMIT') - count('RELEASE') === row.reserved &&
       count('COMMIT') - count('REFUND') === row.consumed && adjustment === row.adjustment &&
       row.reservations.every(id => ledger.some(x => x.kind === 'RESERVE' && x.opId === creditId(claims.sub, id, 'RESERVE')) &&
         !ledger.some(x => ['COMMIT', 'RELEASE'].includes(x.kind) && x.opId === creditId(claims.sub, id, x.kind)));
