@@ -272,15 +272,18 @@ export class PrivateGroqQuestionRuntime {
         }
         const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes);
         const terminalTokens = knownGroqTerminalTokens(raw);
-        if (terminalTokens !== undefined && terminalTokens > receipt.reservedTokens) {
+        // Exact terminal accounting is independent of proposal validity.
+        // Keep the original conservative token reservation; settlement only
+        // releases the completed concurrency slot and records actual usage.
+        if (terminalTokens !== undefined) {
           await this.#ledger.settleKnown(permit, terminalTokens);
-          throw unavailable();
+          if (terminalTokens > receipt.reservedTokens) throw unavailable();
         }
+        if (signal.aborted || Date.now() >= cutoff) throw aborted();
         return parseGroqProtocolResult(raw, proposal => prepared.validateProposal(proposal, Date.now()));
       };
       const result = await Promise.race([work(), interrupted]);
       if (result.usage.estimated || result.usage.totalTokens === undefined) throw unavailable();
-      await this.#ledger.settleKnown(permit, result.usage.totalTokens);
       if (result.usage.totalTokens > receipt.reservedTokens || signal.aborted || Date.now() >= cutoff) throw unavailable();
       return result.value;
     } catch (error) {

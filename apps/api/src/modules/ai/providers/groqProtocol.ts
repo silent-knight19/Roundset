@@ -82,7 +82,10 @@ export function parseGroqProtocolResult<T>(raw: unknown, validate: (raw: unknown
 
 export async function readGroqResponseBounded(response: Response, max: number): Promise<unknown> {
   const declared = response.headers.get('content-length');
-  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) throw invalid();
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) {
+    void response.body?.cancel().catch(() => undefined);
+    throw invalid();
+  }
   if (!response.body) throw invalid();
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -165,8 +168,11 @@ export async function runGroqProtocolFixture<T>(rawConfig: unknown, intent: Gene
       const response = await deps.transport({ url: GROQ_ENDPOINT, body, signal });
       if (signal.aborted || deps.now() >= cutoff) throw abortError();
       const retryable = request.attemptNo < INTERVIEW_MVP_POLICY.maxProviderAttempts && deps.now() < deadline;
-      if (response.status === 429) throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq fixture rate limited', retryable);
-      if (!response.ok) throw new SanitizedAiError('AI_PROVIDER_UNAVAILABLE', 'Groq fixture unavailable', retryable && response.status >= 500);
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        if (response.status === 429) throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq fixture rate limited', retryable);
+        throw new SanitizedAiError('AI_PROVIDER_UNAVAILABLE', 'Groq fixture unavailable', retryable && response.status >= 500);
+      }
       const result = parseGroqProtocolResult(await readGroqResponseBounded(response, c.maxResponseBytes), validate);
       if (signal.aborted || deps.now() >= cutoff) throw abortError();
       return { ...result, provider: 'GROQ' as const, modelId: GROQ_MODEL_ID,

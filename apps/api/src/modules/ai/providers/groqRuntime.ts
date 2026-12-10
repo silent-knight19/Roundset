@@ -249,10 +249,11 @@ export class SyntheticGroqRuntime {
           observation.inputTokens = terminalUsage.inputTokens; observation.outputTokens = terminalUsage.outputTokens;
           observation.tokens = terminalUsage.totalTokens;
         }
-        if (terminalUsage && terminalUsage.totalTokens > receipt.reservedTokens) {
+        if (terminalUsage) {
           await this.#ledger.settleKnown(permit, terminalUsage.totalTokens);
-          throw unavailable();
+          if (terminalUsage.totalTokens > receipt.reservedTokens) throw unavailable();
         }
+        if (signal.aborted || this.#now() >= cutoff) throw abortError();
         const result = parseGroqProtocolResult<SyntheticResult>(raw, value => {
           if (kind === 'QUESTION') return validateRestrictedQuestion(fixedConfig, 0, value, [], cutoff, this.#now()).proposal;
           if (kind === 'NEXT_QUESTION') return validateRestrictedQuestion(fixedConfig, 1, value, [fixedQuestion()], cutoff, this.#now()).proposal;
@@ -271,7 +272,6 @@ export class SyntheticGroqRuntime {
         await this.#ledger.markUnknown(permit);
         throw unavailable(); // no fabricated usage, no further benchmark dispatch
       }
-      await this.#ledger.settleKnown(permit, result.usage.totalTokens);
       if (result.usage.totalTokens > receipt.reservedTokens || signal.aborted || this.#now() >= cutoff) throw unavailable();
       return result;
     } catch (error) {

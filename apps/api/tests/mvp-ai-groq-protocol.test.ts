@@ -70,6 +70,16 @@ describe('Groq protocol, synthetic fixture transport only', () => {
     deps.transport.mockResolvedValueOnce(new Response('x'.repeat(100)));
     await expect(runGroqProtocolFixture({ ...cfg, maxResponseBytes: 10 }, intent, 'fixture-user', permit, deps, validate)).rejects.toMatchObject({ code: 'AI_SCHEMA_INVALID' });
   });
+  it('cancels a rejected or declared oversized response body before reading it', async () => {
+    const { intent, permit, deps } = setup();
+    const cancel = vi.fn();
+    const body = () => new ReadableStream<Uint8Array>({ cancel });
+    deps.transport.mockResolvedValueOnce(new Response(body(), { status: 429 }));
+    await expect(runGroqProtocolFixture(cfg, intent, 'fixture-user', permit, deps, validate)).rejects.toMatchObject({ code: 'AI_RATE_LIMITED' });
+    deps.transport.mockResolvedValueOnce(new Response(body(), { headers: { 'content-length': '999999' } }));
+    await expect(runGroqProtocolFixture(cfg, intent, 'fixture-user', permit, deps, validate)).rejects.toMatchObject({ code: 'AI_SCHEMA_INVALID' });
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
   it('rejects truncation, bad token totals, malformed output; absent usage is unknown', () => {
     expect(() => parseGroqProtocolResult({ ...providerBody, choices: [{ ...providerBody.choices[0], finish_reason: 'length' }] }, validate)).toThrow();
     expect(() => parseGroqProtocolResult({ ...providerBody, usage: { ...providerBody.usage, total_tokens: 99 } }, validate)).toThrow();

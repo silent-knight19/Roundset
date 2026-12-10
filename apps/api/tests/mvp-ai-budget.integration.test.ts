@@ -284,7 +284,7 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
       expect(transport).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
   }, 20000);
-  it.each(['malformed', 'truncated', 'unsupported', 'timeout'] as const)('stops benchmark on %s and retains uncertain charge', async kind => {
+  it.each(['malformed', 'invalid-json', 'truncated', 'unsupported', 'timeout'] as const)('stops benchmark on %s and preserves conservative charges', async kind => {
     const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);
     const x = await RuntimeProviderBudgetLedger.createReplicaFixture(a, c, () => now);
     const cfg = { protocol: { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 1000,
@@ -294,14 +294,18 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
       if (kind === 'timeout') return new Promise<Response>(() => undefined);
       if (kind === 'malformed') return new Response('bad JSON');
       return new Response(JSON.stringify({ model: kind === 'unsupported' ? 'other' : GROQ_MODEL_ID,
-        choices: [{ finish_reason: 'length', message: { content: '{}' } }],
+        choices: [{ finish_reason: kind === 'invalid-json' ? 'stop' : 'length', message: { content: 'invalid JSON' } }],
         usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
     });
     const result = await SyntheticGroqRuntime.createReplicaFixture(x, cfg, transport, () => now).run();
     expect(result.map(v => v.outcome)).toEqual([kind === 'timeout' ? 'AI_TIMEOUT' :
       kind === 'truncated' ? 'AI_OUTPUT_TRUNCATED' : 'AI_SCHEMA_INVALID']);
     expect(transport).toHaveBeenCalledTimes(1);
-    expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: 'UNKNOWN' })).toBe(1);
+    const known = kind === 'truncated' || kind === 'invalid-json';
+    expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: c.budget.accountId, state: known ? 'SETTLED' : 'UNKNOWN' })).toBe(1);
+    expect(await a.db!.collection('providerUsage').countDocuments({ accountId: c.budget.accountId })).toBe(known ? 1 : 0);
+    const account = await a.db!.collection('providerBudgets').findOne({ 'config.accountId': c.budget.accountId });
+    expect(account?.entries[0]?.active).toBe(!known);
   }, 20000);
 
   it('flags unsupported positive scoring against a human-review synthetic reference band', async () => {
