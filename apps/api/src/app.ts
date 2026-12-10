@@ -27,6 +27,8 @@ import { createReportCandidateRouter } from './routes/reportCandidate.js';
 import { ReportCandidateService } from './modules/evaluation/reportCandidate.js';
 import { CodeSnapshotCandidate } from './modules/interview/codeSnapshotCandidate.js';
 import { createCodeCandidateRouter } from './routes/codeCandidate.js';
+import { PersonalizationTextCandidate } from './modules/personalization/textCandidate.js';
+import { createPersonalizationTextCandidateRouter } from './routes/personalizationTextCandidate.js';
 import { createPhase3CandidateRouter, type Phase3RouteServices } from './routes/phase3Candidate.js';
 import { Phase3EntitlementCandidate } from './modules/entitlements/phase3Candidate.js';
 import type { PersistentInterviewFixture } from './modules/interview/controller.js';
@@ -47,6 +49,7 @@ export interface CreateAppOptions {
   entitlements?: EntitlementRouteServices;
   phase3Candidate?: Phase3RouteServices;
   aiCapacityFixture?: AiCapacityFixtureServices;
+  personalizationFixture?: { service: PersonalizationTextCandidate; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   codeFixture?: { service: CodeSnapshotCandidate; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   reportFixture?: { service: ReportCandidateService; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   interviewFixture?: { service: PersistentInterviewFixture; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
@@ -61,6 +64,8 @@ export interface CreateAppOptions {
 export function createApp(options: CreateAppOptions = {}): Express {
   const config = options.env ?? loadEnv();
   const local = options.interviewLocal;
+  if (options.personalizationFixture && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' || local ||
+      !(options.personalizationFixture.service instanceof PersonalizationTextCandidate))) throw new Error('Invalid personalization test composition');
   if (options.codeFixture && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' || local ||
       !(options.codeFixture.service instanceof CodeSnapshotCandidate))) throw new Error('Invalid code test composition');
   if (options.reportFixture && (config.NODE_ENV !== 'test' || process.env.NODE_ENV !== 'test' || local ||
@@ -153,6 +158,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   if (options.aiCapacityFixture) app.use('/api/v1', createAiCapacityFixtureRouter(config.WEB_ORIGIN, options.aiCapacityFixture));
 
+  if (options.personalizationFixture) app.use('/api/v1', createPersonalizationTextCandidateRouter({ ...options.personalizationFixture,
+    allowedOrigin: config.WEB_ORIGIN, admission: authAdmission }));
   if (options.codeFixture) app.use('/api/v1', createCodeCandidateRouter({ ...options.codeFixture,
     allowedOrigin: config.WEB_ORIGIN, admission: authAdmission }));
   if (options.reportFixture) app.use('/api/v1', createReportCandidateRouter({ ...options.reportFixture,
