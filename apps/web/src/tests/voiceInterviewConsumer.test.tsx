@@ -252,6 +252,24 @@ describe('candidate voice consumer with real controller and injected media/trans
     expect(screen.getByText(/Session changed. Voice access is unavailable/)).toBeTruthy();
   });
 
+  it('releases media and suppresses late playback when the document becomes hidden', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(response(active));
+    let resolve!: (value: tts.TTSOutput) => void;
+    vi.spyOn(tts, 'synthesizeKokoro').mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    render(<VoiceInterviewConsumer client={client} initial={active} runtime={candidateVoiceRuntime} activationAllowed processingAllowed={() => true} onSnapshot={vi.fn()} onRecovery={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable voice' }));
+    await waitFor(() => expect(tts.synthesizeKokoro).toHaveBeenCalledTimes(1));
+    visibility.mockReturnValue('hidden');
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    await act(async () => resolve({ blob: new Blob(['late']), device: 'wasm', modelLoadMs: 1 }));
+    expect(releaseVad).toHaveBeenCalled();
+    expect(tts.playAudioBlob).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('Answer transcript')).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves the same interview in typed fallback when recognition permission is denied', async () => {
     const { client, fetcher } = fixture();
     fetcher.mockResolvedValueOnce(response(active));

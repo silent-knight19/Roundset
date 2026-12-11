@@ -15,10 +15,6 @@ env.allowLocalModels = true;
 env.localModelPath = '/';
 env.useFSCache = false;
 env.useBrowserCache = false;
-const cold = performance.now();
-const tts = await KokoroTTS.from_pretrained(model, { device: 'cpu', dtype: 'q8' });
-const initializedMs = Math.round(performance.now() - cold);
-const timings = [];
 const expected = [
   { case: 'QUESTION', text: 'How would you make a retried API mutation idempotent?' },
   { case: 'FOLLOW_UP', text: 'What happens when the same key is reused with a different payload?' },
@@ -34,6 +30,10 @@ if (handoffPath) {
     throw Error('Invalid synthetic handoff');
   texts = expected.map(q => q.text);
 }
+const cold = performance.now();
+const tts = await KokoroTTS.from_pretrained(model, { device: 'cpu', dtype: 'q8' });
+const initializedMs = Math.round(performance.now() - cold);
+const timings = [];
 for (const text of texts) {
   const started = performance.now();
   const audio = await tts.generate(text, { voice: 'af_heart' });
