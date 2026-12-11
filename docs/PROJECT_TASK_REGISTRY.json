@@ -451,7 +451,7 @@
       "phase": 9,
       "title": "Comparable analytics and weak-area recommendations",
       "stage": "implemented",
-      "criterion": "Persisted score trends, comparable cohorts, no double count, evidence-based weak-area recommendations, premium guard and privacy deletion",
+      "criterion": "Bounded recent-history score trends from persisted reports, comparable cohorts, no double count, evidence-based weak-area recommendations and premium guard; wider mastery and learning plans belong to RS-P09-02, privacy deletion to RS-P11-02",
       "evidence": [
         "docs/TEST_EVIDENCE/P9-BATCH-01.md"
       ],
@@ -462,7 +462,7 @@
       "phase": 9,
       "title": "AI coaching, mastery and individualized study plans",
       "stage": "partial",
-      "criterion": "Genuine AI answer retry and before/after comparison, grounded mastery trends and learning plans; no fabricated readiness certainty",
+      "criterion": "Genuine AI answer retry and before/after comparison, longitudinal skill mastery trends and individualized learning plans; no fabricated readiness certainty",
       "evidence": [
         "docs/TEST_EVIDENCE/P9-BATCH-01.md"
       ],

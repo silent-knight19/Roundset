@@ -29,7 +29,7 @@ Registry rows are stable release units, **not effort estimates or individual PRs
 
 Metrics are cumulative: implemented includes integrated/accepted; integrated includes accepted; accepted counts only accepted. Partial earns zero. A regression can demote an existing row. Blocker text must remain nonempty for every open row. The baseline is deliberately conservative and does not certify all historical code; each row links existing evidence. Future promotions require an evidence record including exact commit, actual tests and integration/acceptance where applicable. Registry validation verifies structure and evidence-file existence, not truth of the evidence; human independent review remains mandatory.
 
-Run from repo root: `node scripts/project-status.mjs --print`, `node scripts/project-status.mjs --write`, `node scripts/project-status.mjs --check`. Quote current checked-out SHA with reported metrics. CI rejects stale generated output and malformed registry. New tasks, splits, bug fixes and evidence tickets map onto existing IDs; they do not add denominator units. Scope revision requires explicit owner approval, numbered revision, rationale, old-to-new ID map and regenerated report; no automatic count manipulation. All implementation PRs identify affected IDs and either update statuses/evidence or explain why unchanged. The status registry is not a substitute for prerequisites in AGENTS.md.
+Run from repo root: `node scripts/project-status.mjs --print`, `node scripts/project-status.mjs --write`, `node scripts/project-status.mjs --check`. Quote current checked-out SHA with reported metrics. CI rejects stale generated output, malformed registry, and any v1 release-unit ID addition, removal or renumbering. An approved scope revision must update the validator's versioned inventory too. New tasks, splits, bug fixes and evidence tickets map onto existing IDs; they do not add denominator units. Scope revision requires explicit owner approval, numbered revision, rationale, old-to-new ID map and regenerated report; no automatic count manipulation. All implementation PRs identify affected IDs and either update statuses/evidence or explain why unchanged. The status registry is not a substitute for prerequisites in AGENTS.md.
 
 ## Completion sequence (one authorized batch at a time)
 
@@ -38,6 +38,25 @@ Run from repo root: `node scripts/project-status.mjs --print`, `node scripts/pro
 3. P10 sandbox administration, VIP, billing and P3 authorized paid-period/duration activation. Run integrated lifecycle and replay/race checks.
 4. P8/P9 coding and personalization, premium coaching/analytics and multi-round; finish approved contracts and real user paths, not standalone preview candidates.
 5. P11 privacy/security, browser/soak, deployment, documentation and demonstration; independent acceptance against existing gates. Reuse validation artifacts across phases rather than rerunning unrelated audits or multiplying tickets. A blocked dependency may be documented while working on genuinely independent, authorized work; no dependent production activation before prerequisites.
+
+## Consolidated decisions needed to activate existing code
+
+Use the existing Phase 4 final register and detailed baseline §15 for exact semantics. A decision is required once, recorded in the appropriate approved ADR/contract and reused; it is not a new feature or a reason to start another architecture review.
+
+| Gate | Required closure / recommended direction where already documented |
+|---|---|
+| O-01/O-08, G-P2/P3/DB | Accepted shared transaction APIs, session/consent/claim write fences, uncertain-commit, real Atlas and edge tests. Reuse existing services. |
+| O-02 | Approve exact recovery, finalization grace, minimum scoring coverage and refund proof; only verified bounded platform outage, never browser absence. Architecture's 120s maximum verified pause is a proposal, not permission to change current 0ms restricted policy. |
+| O-03/O-07 | Actual free Groq model, protocol, durable shared provider-account budget, request/token windows, throughput and measured quality. Synthetic benchmark first; no paid fallback. |
+| O-04/O-05 | Approve provider data controls, browser STT disclosure, all-of data classes, current owner/interview/version provenance, retention/export/purge and bounded post-permit withdrawal window; no false atomic HTTP-send guarantee. |
+| O-06 | Approve canonical versioned route/DTO migration and required evaluation/coding/multi-topic/paid-duration amendments; no simultaneous incompatible authority. |
+| O-09 | Recommended existing architect default: one nonterminal interview per user, with overdue reconciliation and actionable owned existing ID. Owner sign-off required. |
+| O-10 | Existing business-effective startDecisionAt/month convention; recommended 5-minute preflight and 3-minute READY proposals, 90-second START lease subject to expiry; retain 30-second cutoff guard until measured. Owner approves final numeric policy and wording. |
+| O-11 | Accept lazy bounded reconcile on next authenticated mutation with audited correction, not a background-worker guarantee on sleeping free hosting. |
+| O-12 | Recommended existing quiesce/drain rollout; fail closed during policy revision, no admission under stale policy. |
+| G-VOICE / P11 | Review pinned asset bytes/licenses and browser-local cache/egress; actual hardware tests and 15/30/60 min endurance under approved contracts. |
+
+These decisions must be recorded as approved by the proper authority before activating affected paths; the table deliberately does not manufacture sign-off. The existing rehearsal command is the starting point, not a new prototype.
 
 ## Change control and present blockers
 

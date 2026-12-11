@@ -7,7 +7,7 @@ function validate(data, fileExists) {
   const fail = message => { throw new Error(message); };
   const stages = ['backlog', 'partial', 'implemented', 'integrated', 'accepted'];
   const nonempty = x => typeof x === 'string' && x.trim() === x && x.length > 0 && !/[\r\n|]/.test(x);
-  if (data.schemaVersion !== 1 || !nonempty(data.scopeVersion) || !/^[a-f0-9]{40}$/.test(data.reconciledAgainst) || !Array.isArray(data.phases) || data.phases.length !== 12 || !Array.isArray(data.tasks) || !Array.isArray(data.conditional) || !data.conditional.length || !data.conditional.every(nonempty)) fail('Invalid registry header');
+  if (data.schemaVersion !== 1 || data.scopeVersion !== '1.0' || !/^[a-f0-9]{40}$/.test(data.reconciledAgainst) || !Array.isArray(data.phases) || data.phases.length !== 12 || !Array.isArray(data.tasks) || !Array.isArray(data.conditional) || !data.conditional.length || !data.conditional.every(nonempty)) fail('Invalid registry header');
   const ids = new Set();
   data.phases.forEach((p, i) => { if (p.id !== i || !nonempty(p.name)) fail('Invalid phase'); });
   for (const t of data.tasks) {
@@ -16,7 +16,15 @@ function validate(data, fileExists) {
     if (!nonempty(t.title) || !nonempty(t.criterion) || !stages.includes(t.stage) || !Array.isArray(t.evidence) || t.evidence.length === 0 || new Set(t.evidence).size !== t.evidence.length || !t.evidence.every(p => typeof p === 'string' && /^docs\/TEST_EVIDENCE\/[A-Za-z0-9_.-]+\.md$/.test(p) && fileExists(p))) fail('Invalid task or evidence: ' + t.id);
     if (t.stage === 'accepted' ? t.blocker !== null : !nonempty(t.blocker)) fail('Invalid blocker: ' + t.id);
   }
-  for (const p of data.phases) if (!data.tasks.some(t => t.phase === p.id)) fail('Empty phase: ' + p.id);
+  // Frozen v1 inventory: even a syntactically valid removed or added unit is invalid.
+  const phaseCounts = [4, 4, 4, 3, 6, 3, 3, 3, 4, 3, 3, 5];
+  for (const p of data.phases) {
+    const expected = phaseCounts[p.id];
+    if (data.tasks.filter(t => t.phase === p.id).length !== expected) fail('Frozen scope count: ' + p.id);
+    for (let n = 1; n <= expected; n++) {
+      if (!ids.has('RS-P' + String(p.id).padStart(2, '0') + '-' + String(n).padStart(2, '0'))) fail('Frozen scope ID: ' + p.id);
+    }
+  }
   return data;
 }
 
