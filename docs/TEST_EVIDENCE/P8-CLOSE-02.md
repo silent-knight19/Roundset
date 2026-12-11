@@ -22,3 +22,17 @@ Baseline 1fd0e99a1bb93a0f2523721e5f73b9428539360a, PR #107 merged, all nine exac
 ## Disposition
 
 Phase 8 candidate implementation **REVIEWED WITH RELEASE BLOCKERS**, not ACCEPTED. Fixes proposed in this PR, not verified closed until tests and independent review. No new architecture, storage, live provider, public routes, quota/entitlement or privacy policy changes. Explicit next prerequisites: real browser/evidence harness; patched Monaco; owner-approved code/document provenance and privacy lifecycle; approved multi-topic/coding contracts and isolated end-to-end execution; deployment-wide GitHub budget. Phase 9 work that depends on accepted production Phase 8 must not be silently authorized.
+
+## Owner-authorized validation batch (P8-VAL-01 / P8-VAL-02)
+
+Added a separate temporary Vite build (no app mount, no production asset changes) and Chrome native-worker rehearsal, serving exact generated assets on loopback with a restrictive CSP including connect-src 'none', no sandbox disable, fresh temporary browser profile, synthetic PDF/DOCX only. Fourteen cases cover valid native text extraction, page/size limits, blank/corrupt documents, MIME/signature mismatch, external relationship, macro, encryption, expansion, DTD and cancellation. Page network events plus CSP violations are counted; worker-level CDP traffic is not fully intercepted, and browser background networking is not an OS-level network sandbox. The normal unit suite now also checks real Vite worker asset bundling without launching Chrome. Production verifier rejects the rehearsal marker. Browser script fails closed on missing/failed evidence; no raw text, document bytes or profile logs emitted. Local DNS prevents cloning/installing dependencies here. No actual native-browser pass claimed.
+
+Run on the owner machine from repository root (after CI and branch checkout):
+```sh
+npm ci
+npm run --workspace=@roundset/contracts build
+ROUNDSET_CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" node apps/web/scripts/p8-browser-resume-rehearsal.mjs
+RUN_PUBLIC_GITHUB_REHEARSAL=true npx --no-install vitest run apps/api/tests/p8-public-github-live-rehearsal.test.ts
+```
+
+The GitHub rehearsal explicitly opts into fixed public octocat/Spoon-Knife (README.md confirmed through repository content lookup); no user data/token, raw source output or normal CI live egress. It tests the native network transport, exact blob binding and repeat summary; it is not evidence of deployment-wide budget admission. Both rehearsals remain unexecuted here. Privacy/lifecycle, approved multi-topic and coding contracts, Monaco and actual AI evaluation are separate gated batches. No additional dependencies or paid resources.
