@@ -1,5 +1,6 @@
 import type { Model } from 'mongoose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadEnv } from '../src/config/env.js';
 import { createBrevoEmailSender } from '../src/modules/auth/email/brevo-email.sender.js';
 import type { EmailSendRequest } from '../src/modules/auth/email/types.js';
 import type { IEmailSendBudget } from '../src/modules/identity/models/email-send-budget.model.js';
@@ -145,5 +146,50 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
     finish({ generalUsed: 1 });
     await vi.advanceTimersByTimeAsync(0);
     expect(f.transport).not.toHaveBeenCalled();
+  });
+});
+
+describe('Brevo environment configuration validation', () => {
+  it('rejects EMAIL_PROVIDER_LIVE_READY=true without non-placeholder Brevo credentials', () => {
+    expect(() => loadEnv({
+      NODE_ENV: 'development',
+      MOCK_DATABASE: 'false',
+      EMAIL_PROVIDER: 'brevo',
+      EMAIL_PROVIDER_LIVE_READY: 'true',
+      BREVO_API_KEY: 'placeholder-brevo-key',
+      BREVO_SENDER_EMAIL: 'no-reply@example.test',
+      AUTH_CHALLENGE_HMAC_KEY: 'a'.repeat(64),
+    })).toThrow(/EMAIL_PROVIDER_LIVE_READY/);
+  });
+
+  it('rejects EMAIL_PROVIDER=mock in production', () => {
+    expect(() => loadEnv({
+      NODE_ENV: 'production',
+      MOCK_DATABASE: 'false',
+      MONGODB_URI: 'mongodb+srv://user:pass@cluster.example.mongodb.net/roundset',
+      INGRESS_MODE: 'SINGLE_ORIGIN',
+      POLICY_ID: 'roundset-account-privacy',
+      POLICY_CONSENT_VERSION: '2026-12-11-v1',
+      JWT_PRIVATE_KEY_PEM: 'synthetic-pem-private',
+      JWT_PUBLIC_KEY_PEM: 'synthetic-pem-public',
+      REFRESH_HMAC_KEY: '1'.repeat(64),
+      REFRESH_DIGEST_KEY: '2'.repeat(64),
+      CSRF_HMAC_KEY: '3'.repeat(64),
+      EMAIL_PROVIDER: 'mock',
+    })).toThrow(/EMAIL_PROVIDER=mock is forbidden in production/);
+  });
+
+  it('accepts valid live Brevo configuration', () => {
+    const env = loadEnv({
+      NODE_ENV: 'development',
+      MOCK_DATABASE: 'false',
+      EMAIL_PROVIDER: 'brevo',
+      EMAIL_PROVIDER_LIVE_READY: 'true',
+      BREVO_API_KEY: 'xkeysib-synthetic-valid-key-format-0001',
+      BREVO_SENDER_EMAIL: 'verified-sender@roundset.test',
+      AUTH_CHALLENGE_HMAC_KEY: 'a'.repeat(64),
+    });
+    expect(env.EMAIL_PROVIDER).toBe('brevo');
+    expect(env.EMAIL_PROVIDER_LIVE_READY).toBe(true);
   });
 });

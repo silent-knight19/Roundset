@@ -15,6 +15,8 @@ import {
   ReauthRequestSchema, ReauthResponseSchema, LinkGoogleRequestSchema,
   LinkPasswordStartRequestSchema, GenericMessageResponseSchema,
   LinkPasswordRequestSchema, LinkIdentityResponseSchema, UnlinkIdentityRequestSchema,
+  PhoneStartRequestSchema, PhoneVerifyRequestSchema, PhoneVerifyResponseSchema,
+  type PhoneStartRequest, type PhoneVerifyRequest, type PhoneVerifyResponseData,
   type GoogleExchangeRequest, type LoginRequest, type GetMeResponse, type ReauthRequest, type LinkGoogleRequest,
   type LinkPasswordStartRequest, type LinkPasswordRequest, type UnlinkIdentityRequest,
   type AuthProvider, type AuthErrorCode, type ReauthResponseData, type LinkIdentityResponseData,
@@ -719,6 +721,14 @@ export function requestAccountDeletion(bearer: string, input: DeleteAccountReque
 /** Existing auth.v1 password-change contract; successful 204 revokes all sessions. */
 export function changeAccountPassword(bearer: string, input: PasswordChangeRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<void>> {
   return identityMutation('/password/change', input, PasswordChangeRequestSchema, 204, null, options, { bearer });
+}
+
+export function startPhoneVerification(bearer: string, input: PhoneStartRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<GenericMessageResponseData>> {
+  return identityMutation('/phone/start', input, PhoneStartRequestSchema, 202, GenericMessageResponseSchema, options, { bearer });
+}
+
+export function verifyPhoneCode(bearer: string, input: PhoneVerifyRequest, options?: AuthRequestOptions): Promise<IdentityMutationResult<PhoneVerifyResponseData>> {
+  return identityMutation('/phone/verify', input, PhoneVerifyRequestSchema, 200, PhoneVerifyResponseSchema, options, { bearer });
 }
 
 const EmptyAccountRequest: SafeParser<Record<string, never>> = {

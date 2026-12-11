@@ -12,6 +12,7 @@ import { MockReadinessProvider, type ReadinessProvider } from './core/readiness.
 import { SessionKeyring, SessionService } from './modules/auth/session/index.js';
 import { createPasswordAuthRuntime } from './modules/auth/password/runtime.js';
 import { MockEmailSender } from './modules/auth/email/mock-email.sender.js';
+import { createBrevoEmailSender } from './modules/auth/email/brevo-email.sender.js';
 import { createGoogleAuthRuntime } from './modules/auth/google/runtime.js';
 import { RestrictedLocalInterviewCapability } from './modules/interview/localCapability.js';
 import { PersistentInterviewFixture } from './modules/interview/controller.js';
@@ -19,7 +20,7 @@ import { StepUpService } from './modules/auth/step-up/step-up.service.js';
 import { createPasswordService } from './modules/auth/password/password.service.js';
 import { AuthRateLimitService } from './modules/auth/rate-limit/rate-limit.service.js';
 import { OtpChallengeService } from './modules/auth/otp/otp.service.js';
-import { getAuthRateLimitModel, getVerificationChallengeModel } from './modules/identity/models/index.js';
+import { getAuthRateLimitModel, getEmailSendBudgetModel, getVerificationChallengeModel } from './modules/identity/models/index.js';
 import { ServiceUnavailableError } from './core/errors.js';
 
 export const ALLOWLISTED_ERROR_CODES = new Set([
@@ -109,10 +110,31 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const keyring = new SessionKeyring(config);
   await keyring.initialize();
   const sessionService = new SessionService(config, keyring);
+  const liveBrevoEnabled =
+    !config.AUTH_DEV_MOCK_EMAIL &&
+    config.EMAIL_PROVIDER === 'brevo' &&
+    config.EMAIL_PROVIDER_LIVE_READY &&
+    !config.MOCK_DATABASE &&
+    Boolean(config.AUTH_CHALLENGE_HMAC_KEY) &&
+    Boolean(config.BREVO_API_KEY) &&
+    Boolean(config.BREVO_SENDER_EMAIL);
   const passwordAuth = config.AUTH_DEV_MOCK_EMAIL && config.NODE_ENV !== 'production' &&
     config.INGRESS_MODE === 'LOCAL' && !config.MOCK_DATABASE && config.AUTH_CHALLENGE_HMAC_KEY
     ? createPasswordAuthRuntime({ config, keyring, connection: mongoose.connection,
-        emailSender: new MockEmailSender({ nodeEnv: config.NODE_ENV }) }) : undefined;
+        emailSender: new MockEmailSender({ nodeEnv: config.NODE_ENV }) })
+    : liveBrevoEnabled
+    ? createPasswordAuthRuntime({
+        config,
+        keyring,
+        connection: mongoose.connection,
+        emailSender: createBrevoEmailSender({
+          apiKey: config.BREVO_API_KEY!,
+          senderEmail: config.BREVO_SENDER_EMAIL!,
+          budgetModel: getEmailSendBudgetModel(mongoose.connection),
+          accountReady: () => config.EMAIL_PROVIDER_LIVE_READY,
+        }),
+      })
+    : undefined;
   if (passwordAuth) {
     try { await passwordAuth.initialize(); }
     catch (error) { passwordAuth.dispose(); throw error; }

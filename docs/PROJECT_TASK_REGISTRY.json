@@ -152,9 +152,10 @@
       "criterion": "Persist identities and indexes; verify Argon2id, refresh rotation/replay, logout, revocation, CSRF, rate limits and no role escalation",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
-        "docs/TEST_EVIDENCE/P2-SEC-CLOSE-07.md"
+        "docs/TEST_EVIDENCE/P2-SEC-CLOSE-07.md",
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
       ],
-      "blocker": "Offline subset accepted; production fencing, migration and runtime acceptance outstanding"
+      "blocker": "Offline and disposable MongoDB 8.0 rs0 suites verified; Atlas M0 roundset_batch1_test init failed (IP/DB permissions) and P2-DESIGN-02 F-04 production migration/acceptance outstanding"
     },
     {
       "id": "RS-P02-02",
@@ -164,9 +165,10 @@
       "criterion": "Both login methods reach correct app identity with secure signup, verified email, reset/change password, account linking/unlinking and multi-device sessions; genuine providers",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07b-R1.md",
-        "docs/TEST_EVIDENCE/P2-AUTH-04b-OFFLINE.md"
+        "docs/TEST_EVIDENCE/P2-AUTH-04b-OFFLINE.md",
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
       ],
-      "blocker": "Live Firebase/Brevo, sender and Argon2 memory evidence"
+      "blocker": "Brevo runtime wired and Argon2id memory measured (64.47 MiB RSS delta); live Brevo key/delivery, live Firebase Google Chrome OAuth and Chrome remote-debugging E2E remain unverified"
     },
     {
       "id": "RS-P02-03",
@@ -175,9 +177,10 @@
       "stage": "implemented",
       "criterion": "Isolated verified-contact mock, bounded OTP and ownership; genuine SMS only separately authorized",
       "evidence": [
-        "docs/TEST_EVIDENCE/P2-AUTH-06.md"
+        "docs/TEST_EVIDENCE/P2-AUTH-06.md",
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
       ],
-      "blocker": "Independent mock acceptance; real SMS conditional"
+      "blocker": "Backend mock adapter and AccountSettingsPage phone UI implemented and tested; independent acceptance outstanding; real SMS remains disabled"
     },
     {
       "id": "RS-P02-04",
@@ -187,9 +190,10 @@
       "criterion": "Real profile/step-up, approved consent, session-scoped export and deletion request; no paywall; account-wide lifecycle verified in P11",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
-        "docs/TEST_EVIDENCE/P2-FE-04-R1.md"
+        "docs/TEST_EVIDENCE/P2-FE-04-R1.md",
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
       ],
-      "blocker": "Approved policy text, integration and privacy lifecycle"
+      "blocker": "Approved immutable consent text, Firebase deletion settlement and P11 cross-domain privacy lifecycle outstanding"
     },
     {
       "id": "RS-P03-01",
