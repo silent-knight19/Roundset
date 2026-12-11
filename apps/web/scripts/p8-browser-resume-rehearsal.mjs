@@ -1,5 +1,6 @@
 /* global console, process, WebSocket, setTimeout, clearTimeout */
 import { build } from 'vite';
+import { createCdpCommandChannel } from './p8-cdp-command-channel.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
@@ -13,7 +14,7 @@ const dist = join(temp, 'dist');
 const buildOnly = process.argv.includes('--build-only');
 const chrome = process.env.ROUNDSET_CHROME_BIN;
 const csp = "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-let child, server, socket;
+let child, server, socket, channel;
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const assets = new Map();
 let assetBytes = 0;
@@ -85,24 +86,14 @@ try {
       socket.addEventListener('open', () => { clearTimeout(timeout); ok(); }, { once: true });
       socket.addEventListener('error', () => { clearTimeout(timeout); fail(Error('Chrome connection failed')); }, { once: true });
     });
-    const pending = new Map();
-    let next = 0, externalRequests = 0;
-    socket.addEventListener('message', event => {
-      const message = JSON.parse(String(event.data));
-      if (message.id) {
-        const callback = pending.get(message.id);
-        if (callback) { pending.delete(message.id); callback(message); }
-      } else if (message.method === 'Network.requestWillBeSent') {
-        const url = message.params?.request?.url;
-        if (typeof url === 'string' && !url.startsWith(origin + '/') && url !== 'about:blank') externalRequests++;
-      }
+    let externalRequests = 0;
+    channel = createCdpCommandChannel(payload => socket.send(payload), url => {
+      if (!url.startsWith(origin + '/') && url !== 'about:blank') externalRequests++;
     });
-    const send = (method, params = {}, sessionId) => new Promise((ok, fail) => {
-      const id = ++next;
-      const timeout = setTimeout(() => { pending.delete(id); fail(Error('Chrome command timed out')); }, 10000);
-      pending.set(id, message => { clearTimeout(timeout); if (message.error) fail(Error('Chrome command failed')); else ok(message.result); });
-      socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-    });
+    socket.addEventListener('message', event => channel.receive(event.data));
+    socket.addEventListener('close', () => channel.close(), { once: true });
+    socket.addEventListener('error', () => channel.close(), { once: true });
+    const { send } = channel;
     const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
     await send('Network.enable', {}, sessionId);
@@ -121,6 +112,7 @@ try {
     if (evidence.passed !== true || evidence.violations !== 0 || evidence.cases?.length !== 14 || externalRequests !== 0) throw Error('Browser rehearsal failed');
   }
 } finally {
+  channel?.close();
   socket?.close();
   if (child && child.exitCode === null && child.signalCode === null) {
     child.kill('SIGTERM');
