@@ -1,0 +1,208 @@
+{
+  "schema": "RoundsetVoiceAssets.v1",
+  "modelRevision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+  "servingPrefix": "/voice-assets/v1/",
+  "assets": [
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/README.md",
+      "bytes": 10627,
+      "sha256": "b8fd888b4782f4d4ae85e2f1587cafd727037f4f138f72429ef1bd5908c0e9d8",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/README.md",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/config.json",
+      "bytes": 44,
+      "sha256": "df34b4f930b23447cd4dc410fabfb42eb3f24e803e6c3f97d618fb359380a36f",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/config.json",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/onnx/model.onnx",
+      "bytes": 325532232,
+      "sha256": "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model.onnx",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/onnx/model_quantized.onnx",
+      "bytes": 92361116,
+      "sha256": "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model_quantized.onnx",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/tokenizer.json",
+      "bytes": 3497,
+      "sha256": "77a02c8e164413299b4b4c403b14f8e0e1c1b727db4d46a09d6327b861060a34",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/tokenizer.json",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/tokenizer_config.json",
+      "bytes": 113,
+      "sha256": "be1cb066d6ef6b074b3f15e6a6dd21ac88ff3cdaedf325f0aaed686c70f75d20",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/tokenizer_config.json",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/voices/af_bella.bin",
+      "bytes": 522240,
+      "sha256": "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_bella.bin",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/voices/af_heart.bin",
+      "bytes": 522240,
+      "sha256": "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/voices/am_michael.bin",
+      "bytes": 522240,
+      "sha256": "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1",
+      "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_michael.bin",
+      "revision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+      "declaredLicense": "Apache-2.0",
+      "runtimeConsumer": "kokoro-js@1.2.1 / transformers@3.8.1"
+    },
+    {
+      "path": "ort/kokoro/ort-wasm-simd-threaded.jsep.mjs",
+      "bytes": 44484,
+      "sha256": "08fb86ec433c78bfb032c5d84a68b8e8e5a8d81268fa39e24314179a5767a5b9",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0-dev.20250409-89f8206ba4.tgz",
+      "revision": "1.22.0-dev.20250409-89f8206ba4",
+      "packageIntegrity": "sha512-0uS76OPgH0hWCPrFKlL8kYVV7ckM7t/36HfbgoFw6Nd0CZVVbQC4PkrR8mBX8LtNUFZO25IQBqV2Hx2ho3FlbQ==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "transformers@3.8.1",
+      "sourceFile": "dist/ort-wasm-simd-threaded.jsep.mjs",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/kokoro/ort-wasm-simd-threaded.jsep.wasm",
+      "bytes": 21596019,
+      "sha256": "c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0-dev.20250409-89f8206ba4.tgz",
+      "revision": "1.22.0-dev.20250409-89f8206ba4",
+      "packageIntegrity": "sha512-0uS76OPgH0hWCPrFKlL8kYVV7ckM7t/36HfbgoFw6Nd0CZVVbQC4PkrR8mBX8LtNUFZO25IQBqV2Hx2ho3FlbQ==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "transformers@3.8.1",
+      "sourceFile": "dist/ort-wasm-simd-threaded.jsep.wasm",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/kokoro/ort-wasm-simd-threaded.mjs",
+      "bytes": 20856,
+      "sha256": "43c25054b6b9ac000f786c65545ff83a45f871e0e310e8c2f4d48a363bb66db4",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0-dev.20250409-89f8206ba4.tgz",
+      "revision": "1.22.0-dev.20250409-89f8206ba4",
+      "packageIntegrity": "sha512-0uS76OPgH0hWCPrFKlL8kYVV7ckM7t/36HfbgoFw6Nd0CZVVbQC4PkrR8mBX8LtNUFZO25IQBqV2Hx2ho3FlbQ==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "transformers@3.8.1",
+      "sourceFile": "dist/ort-wasm-simd-threaded.mjs",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/kokoro/ort-wasm-simd-threaded.wasm",
+      "bytes": 11133407,
+      "sha256": "f061472c6e77d6d50d079aacdc0ff9b63fee287ddd2cbf46cf62438d3891de2b",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0-dev.20250409-89f8206ba4.tgz",
+      "revision": "1.22.0-dev.20250409-89f8206ba4",
+      "packageIntegrity": "sha512-0uS76OPgH0hWCPrFKlL8kYVV7ckM7t/36HfbgoFw6Nd0CZVVbQC4PkrR8mBX8LtNUFZO25IQBqV2Hx2ho3FlbQ==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "transformers@3.8.1",
+      "sourceFile": "dist/ort-wasm-simd-threaded.wasm",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/vad/ort-wasm-simd-threaded.jsep.mjs",
+      "bytes": 44677,
+      "sha256": "1cbcba8f2c769c1eecbab66a1b1e55ef11704515bf4306373e3db3c37cf6dcd8",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0.tgz",
+      "revision": "1.22.0",
+      "packageIntegrity": "sha512-Ud/+EBo6mhuaQWt/OjaOk0iNWjXqJoeeMFr6xQEERZdIZH2OWpGzuujz7lfuOBjUa6TEE/sc4nb7Da5dNL34fg==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "@ricky0123/vad-web@0.0.31",
+      "sourceFile": "dist/ort-wasm-simd-threaded.jsep.mjs",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/vad/ort-wasm-simd-threaded.jsep.wasm",
+      "bytes": 21872216,
+      "sha256": "b45970d0632383a057c27ca5b660b216f8e00c17cf8db9f6207b5e4abc839368",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0.tgz",
+      "revision": "1.22.0",
+      "packageIntegrity": "sha512-Ud/+EBo6mhuaQWt/OjaOk0iNWjXqJoeeMFr6xQEERZdIZH2OWpGzuujz7lfuOBjUa6TEE/sc4nb7Da5dNL34fg==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "@ricky0123/vad-web@0.0.31",
+      "sourceFile": "dist/ort-wasm-simd-threaded.jsep.wasm",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/vad/ort-wasm-simd-threaded.mjs",
+      "bytes": 20856,
+      "sha256": "30dd851d9c00622940500f71ddd2ff8820c5cb65270816080175b958705385a8",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0.tgz",
+      "revision": "1.22.0",
+      "packageIntegrity": "sha512-Ud/+EBo6mhuaQWt/OjaOk0iNWjXqJoeeMFr6xQEERZdIZH2OWpGzuujz7lfuOBjUa6TEE/sc4nb7Da5dNL34fg==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "@ricky0123/vad-web@0.0.31",
+      "sourceFile": "dist/ort-wasm-simd-threaded.mjs",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "ort/vad/ort-wasm-simd-threaded.wasm",
+      "bytes": 11210254,
+      "sha256": "71aef04959c5c1b6de461b6538e2058e306610034a85aad2742d0c7fd4533fe4",
+      "source": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.22.0.tgz",
+      "revision": "1.22.0",
+      "packageIntegrity": "sha512-Ud/+EBo6mhuaQWt/OjaOk0iNWjXqJoeeMFr6xQEERZdIZH2OWpGzuujz7lfuOBjUa6TEE/sc4nb7Da5dNL34fg==",
+      "declaredPackageLicense": "MIT",
+      "runtimeConsumer": "@ricky0123/vad-web@0.0.31",
+      "sourceFile": "dist/ort-wasm-simd-threaded.wasm",
+      "declaredAssetLicense": "MIT"
+    },
+    {
+      "path": "vad/silero_vad_v6.onnx",
+      "bytes": 2327524,
+      "sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
+      "source": "https://registry.npmjs.org/@ricky0123/vad-web/-/vad-web-0.0.31.tgz",
+      "revision": "0.0.31",
+      "packageIntegrity": "sha512-ePVq8TvB21sdHSxVMZOEIf9JVa7MAYpaIaNXeGgsPOiMCN8xbPCdF2LS5aYj7VRR3ZxzutedgV9ZplV65IA1Fg==",
+      "declaredPackageLicense": "ISC",
+      "runtimeConsumer": "@ricky0123/vad-web@0.0.31",
+      "sourceFile": "dist/silero_vad_v6.onnx",
+      "declaredAssetLicense": "MIT (upstream Silero; review packaged notice)"
+    },
+    {
+      "path": "vad/vad.worklet.bundle.min.js",
+      "bytes": 2480,
+      "sha256": "8a48fdc7429948a2fde3d29a84bb1a64c1f67b4ba578ccaa7548b7f989f06a74",
+      "source": "https://registry.npmjs.org/@ricky0123/vad-web/-/vad-web-0.0.31.tgz",
+      "revision": "0.0.31",
+      "packageIntegrity": "sha512-ePVq8TvB21sdHSxVMZOEIf9JVa7MAYpaIaNXeGgsPOiMCN8xbPCdF2LS5aYj7VRR3ZxzutedgV9ZplV65IA1Fg==",
+      "declaredPackageLicense": "ISC",
+      "runtimeConsumer": "@ricky0123/vad-web@0.0.31",
+      "sourceFile": "dist/vad.worklet.bundle.min.js",
+      "declaredAssetLicense": "ISC"
+    }
+  ]
+}

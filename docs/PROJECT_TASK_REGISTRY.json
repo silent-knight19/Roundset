@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "scopeVersion": "1.0",
-  "reconciledAgainst": "293219f37c713507013be7441d288a6c79d2457f",
+  "reconciledAgainst": "a58ae65bc05665f3e2ba1c37b8c373ef506f57f8",
   "phases": [
     {
       "id": 0,
@@ -232,9 +232,10 @@
       "criterion": "Approved Groq model, schema, abort/deadline, no retries beyond policy, durable account-wide admission and settlement",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/P4-AI-CLOSE-01.md"
+        "docs/TEST_EVIDENCE/P4-AI-CLOSE-01.md",
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
       ],
-      "blocker": "G-PROVIDER live account evidence"
+      "blocker": "Actual authorized Groq free-account model, privacy and capacity evidence; existing nine-call rehearsal ready"
     },
     {
       "id": "RS-P04-02",
@@ -308,9 +309,10 @@
       "criterion": "Kokoro local WebGPU/WASM, Silero and browser recognition adapters, pinned verified assets and lifecycle; no cloud TTS",
       "evidence": [
         "docs/TEST_EVIDENCE/P5-VOICE-04.md",
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
       ],
-      "blocker": "Native browser asset/cache/egress and license acceptance"
+      "blocker": "Historical pinned CPU asset inventory verified; current browser asset/cache/egress and license approval outstanding"
     },
     {
       "id": "RS-P05-02",
@@ -331,9 +333,10 @@
       "stage": "partial",
       "criterion": "Actual AI + STT/VAD/TTS through normal app, headset/speaker, restart, permission loss, reconnect, no stale audio or duplicate turns, latency/memory evidence",
       "evidence": [
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
       ],
-      "blocker": "G-VOICE/PRIVACY/POLICY; resolve roadmap 5+ vs current two-follow-up cap before acceptance"
+      "blocker": "Single owner-side provider/privacy/device evidence handoff; actual authenticated runtime and follow-up contract integration outstanding"
     },
     {
       "id": "RS-P06-01",
@@ -527,9 +530,10 @@
       "criterion": "Exact-head tests, CodeQL/alerts disposition, full-history secrets, threat model, authz/CSRF/CSP, provider abuse, unresolved critical/high zero and independent acceptance",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
       ],
-      "blocker": "Full alert inventory, reviews and release gates"
+      "blocker": "Main CI voice bundle timeout remediation pending exact-head CI; alert inventory, reviews and release gates outstanding"
     },
     {
       "id": "RS-P11-02",

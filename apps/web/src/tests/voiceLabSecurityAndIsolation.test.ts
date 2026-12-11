@@ -143,14 +143,17 @@ describe('Voice Lab Security, Privacy & Production Isolation (R4)', () => {
   describe('Fail-Closed Production Bundle Exclusion (Requirement 15 & R4)', () => {
     it('asserts that emitted production bundles exist and contain no laboratory routes or assets', () => {
       const distDir = path.resolve(__dirname, '../../dist/assets');
-      if (!fs.existsSync(distDir)) {
-        // Execute build synchronously to guarantee fail-closed verification
-        execSync('npm run build', {
-          cwd: path.resolve(__dirname, '../../..'),
-          stdio: 'pipe',
-          env: { ...process.env, NODE_ENV: 'production' },
-        });
-      }
+      // Build the current checkout, never trust assets left by another
+      // revision or test. The child has a separate hard timeout; the outer
+      // test budget includes build startup and the complete output scan.
+      execSync('npm run build', {
+        cwd: path.resolve(__dirname, '../../..'),
+        stdio: 'pipe',
+        env: { ...process.env, NODE_ENV: 'production' },
+        timeout: 120_000,
+        killSignal: 'SIGKILL',
+        maxBuffer: 4 * 1024 * 1024,
+      });
 
       expect(fs.existsSync(distDir)).toBe(true);
 
@@ -174,6 +177,6 @@ describe('Voice Lab Security, Privacy & Production Isolation (R4)', () => {
         expect(content).not.toContain('cdn.jsdelivr.net/npm/onnxruntime-web');
         expect(content).not.toContain('Welcome to your practice interview.');
       }
-    }, 30000);
+    }, 150_000);
   });
 });
