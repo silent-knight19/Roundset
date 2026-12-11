@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
 import { validate, render } from './project-status.mjs';
 const raw = JSON.parse(readFileSync(new URL('../docs/PROJECT_TASK_REGISTRY.json', import.meta.url), 'utf8'));
 const validateFixture = data => validate(data, () => true);
