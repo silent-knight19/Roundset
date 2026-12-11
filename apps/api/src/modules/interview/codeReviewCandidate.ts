@@ -10,7 +10,7 @@ const rules: Readonly<Record<CodeReviewCue, RegExp>> = Object.freeze({
   SORT_TOKEN: /\b(?:sort|sorted|stable_sort)\s*\(/,
   ALLOCATION_TOKEN: /\b(?:new|malloc|calloc|realloc)\b/,
   INDEX_TOKEN: /\[/,
-  DIVISION_TOKEN: /\/(?![/*])|%/,
+  DIVISION_TOKEN: /(?<![/*])\/(?![/*])|%/,
   NULL_TOKEN: /\b(?:null|nullptr|None|undefined)\b/,
   EXCEPTION_TOKEN: /\b(?:throw|raise|catch|except)\b/,
 });
