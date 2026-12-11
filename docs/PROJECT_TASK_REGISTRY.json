@@ -81,7 +81,7 @@
       "id": "RS-P00-03",
       "phase": 0,
       "title": "Live inference feasibility and capacity",
-      "stage": "integrated",
+      "stage": "partial",
       "criterion": "Actual free account protocol, quotas, quality, full-session token measurements and zero-spend limits evidenced",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -93,7 +93,7 @@
       "id": "RS-P00-04",
       "phase": 0,
       "title": "Free infrastructure and device feasibility",
-      "stage": "integrated",
+      "stage": "partial",
       "criterion": "Verify actual free hosting/DB/auth/email, device resources, endurance and integrity accuracy; reuse P2/P5/P6/P11 evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-SPIKE-01.md",
@@ -166,7 +166,7 @@
       "id": "RS-P02-02",
       "phase": 2,
       "title": "Firebase Google and custom email/password account journey",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Both login methods reach correct app identity with secure signup, verified email, reset/change password, account linking/unlinking and multi-device sessions; genuine providers",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07b-R1.md",
@@ -193,7 +193,7 @@
       "id": "RS-P02-04",
       "phase": 2,
       "title": "Account profile, consent and data rights",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Real profile/step-up, approved consent, session-scoped export and deletion request; no paywall; account-wide lifecycle verified in P11",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
@@ -243,7 +243,7 @@
       "id": "RS-P04-01",
       "phase": 4,
       "title": "Groq protocol and bounded provider accounting",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Approved Groq model, schema, abort/deadline, no retries beyond policy, durable account-wide admission and settlement",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -257,7 +257,7 @@
       "id": "RS-P04-02",
       "phase": 4,
       "title": "Conditional same-model failover",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Implement and test approved conditional same-model adapter or document owner-approved disposition; no ineligible/paid egress; default off per D-02",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -284,7 +284,7 @@
       "id": "RS-P04-04",
       "phase": 4,
       "title": "Private generation, provenance and provider consent",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Approved per-provider data classes and durable consent/claim/permit fence; trusted source binding, cancellation, safe policy rollout and no stale publication",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
@@ -298,7 +298,7 @@
       "id": "RS-P04-05",
       "phase": 4,
       "title": "Real adaptive interview planning and dialogue",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Actual practice/assessment, technical/behavioral/mixed, role/topic configuration, adaptive difficulty, question/rubric plan, follow-ups and bounded context; live structured quality",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -311,7 +311,7 @@
       "id": "RS-P04-06",
       "phase": 4,
       "title": "Authorized application AI composition",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Normal authenticated app uses accepted persistent controller, real Groq and budget, canonical route/DTO and policy; real text journey plus outage and replay evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
@@ -326,7 +326,7 @@
       "id": "RS-P05-01",
       "phase": 5,
       "title": "Local voice adapters and asset provisioning",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Kokoro local WebGPU/WASM, Silero and browser recognition adapters, pinned verified assets and lifecycle; no cloud TTS",
       "evidence": [
         "docs/TEST_EVIDENCE/P5-VOICE-04.md",
@@ -340,7 +340,7 @@
       "id": "RS-P05-02",
       "phase": 5,
       "title": "Voice turn lifecycle and recovery",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Natural automatic end-of-turn and interruption, stable transcript, explicit correction and typed fallback, stale operation cancellation, device cleanup",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -353,7 +353,7 @@
       "id": "RS-P05-03",
       "phase": 5,
       "title": "Real authenticated 15-minute interview",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Actual AI + STT/VAD/TTS through normal app, headset/speaker, restart, permission loss, reconnect, no stale audio or duplicate turns, latency/memory evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -391,7 +391,7 @@
       "id": "RS-P06-03",
       "phase": 6,
       "title": "Integrity acceptance and fairness",
-      "stage": "integrated",
+      "stage": "partial",
       "criterion": "Real threshold, false positive, accessibility, device loss, network gaps and admin audited review; no proof-of-cheating claims",
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
@@ -566,7 +566,7 @@
       "id": "RS-P11-01",
       "phase": 11,
       "title": "Security and independent release review",
-      "stage": "integrated",
+      "stage": "partial",
       "criterion": "Exact-head tests, CodeQL/alerts disposition, full-history secrets, threat model, authz/CSRF/CSP, provider abuse, unresolved critical/high zero and independent acceptance",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
@@ -594,7 +594,7 @@
       "id": "RS-P11-03",
       "phase": 11,
       "title": "End-to-end, endurance, device and accessibility",
-      "stage": "integrated",
+      "stage": "partial",
       "criterion": "Real 15/30/60 min authorized journeys, fault recovery, latency/memory, browser/device and accessibility, responsive loading/error UX, bundle performance",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
@@ -607,7 +607,7 @@
       "id": "RS-P11-04",
       "phase": 11,
       "title": "Zero-cost deployment and operational readiness",
-      "stage": "integrated",
+      "stage": "implemented",
       "criterion": "Private HTTPS demo, verified free-tier same-origin ingress/cookies, actual Atlas and providers, cold start, budget shutdown, telemetry and runbooks",
       "evidence": [
         "docs/TEST_EVIDENCE/phase-00.md",
@@ -620,7 +620,7 @@
       "id": "RS-P11-05",
       "phase": 11,
       "title": "Recruiter demonstration and final release",
-      "stage": "integrated",
+      "stage": "partial",
       "criterion": "Demonstrate login, natural voice, recovery, Free paywall, premium report, personalized/coding, admin, VIP, sandbox billing; truthful README and evidence; all required units accepted",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",

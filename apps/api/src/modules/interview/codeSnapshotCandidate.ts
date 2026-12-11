@@ -91,7 +91,7 @@ export class CodeSnapshotCandidate {
   }
   static async createProduction(conn: Connection, consent: RequiredConsent, entitlements: EntitlementService) {
     if (conn.readyState !== 1 || !conn.db || !consent?.policyId?.trim() || !consent.version?.trim()) throw unavailable();
-    const interviews = new InterviewStore(conn);
+    const interviews = new InterviewStore(conn, undefined, true);
     await interviews.initialize();
     const integrity = new IntegrityService(conn);
     await integrity.initialize();

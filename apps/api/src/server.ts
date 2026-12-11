@@ -21,7 +21,7 @@ import { StepUpService } from './modules/auth/step-up/step-up.service.js';
 import { createPasswordService } from './modules/auth/password/password.service.js';
 import { AuthRateLimitService } from './modules/auth/rate-limit/rate-limit.service.js';
 import { OtpChallengeService } from './modules/auth/otp/otp.service.js';
-import { getAuthRateLimitModel, getEmailSendBudgetModel, getVerificationChallengeModel } from './modules/identity/models/index.js';
+import { ensureIdentityIndexes, getAuthRateLimitModel, getEmailSendBudgetModel, getVerificationChallengeModel } from './modules/identity/models/index.js';
 import { ServiceUnavailableError } from './core/errors.js';
 import { InProcessFloodShedder } from './modules/auth/rate-limit/flood-shedder.js';
 import { DurableEvaluationStore } from './modules/evaluation/store.js';
@@ -281,6 +281,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       .then(async (connected) => {
         if (!connected || !passwordAuth || !stepUp || !entitlements) return;
         try {
+          await ensureIdentityIndexes(mongoose.connection);
+          await passwordAuth.initialize();
           const consent = { policyId: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION };
           const authenticate = stepUp.authenticate.bind(stepUp);
           const assertReady = passwordAuth.assertReady;

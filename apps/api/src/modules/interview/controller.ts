@@ -110,7 +110,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     evaluations: DurableEvaluationStore,
   ) {
     if (db.readyState !== 1) unavailable();
-    const store = new InterviewStore(db);
+    const store = new InterviewStore(db, undefined, true);
     const integrity = new IntegrityService(db);
     await Promise.all([store.initialize(), integrity.initialize()]);
     return new PersistentInterviewFixture(db, store, quota, evaluations, integrity, { ...consent }, provider, undefined, true);
