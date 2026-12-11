@@ -80,17 +80,20 @@ export function AppLayout() {
               <NavLink to="/dashboard" className={navLinkClasses}>
                 Dashboard
               </NavLink>
+              <NavLink to="/analytics" className={navLinkClasses}>
+                Analytics
+              </NavLink>
+              <NavLink to="/coaching" className={navLinkClasses}>
+                Coach
+              </NavLink>
               <NavLink to="/pricing" className={navLinkClasses}>
                 Pricing
               </NavLink>
-              {/* Non-interactive disabled Admin placeholder */}
-              <span
-                aria-disabled="true"
-                title="Admin portal inactive in Phase 1 (requires RBAC)"
-                className="px-3 py-1.5 text-xs font-medium text-slate-400 bg-slate-50 border border-slate-200 border-dashed rounded-md cursor-not-allowed select-none ml-2"
-              >
-                Admin (Disabled)
-              </span>
+              {status === 'authenticated' && (
+                <NavLink to="/admin" className={navLinkClasses}>
+                  Admin
+                </NavLink>
+              )}
 
               <div className="flex items-center gap-1.5 ml-3 pl-3 border-l border-slate-200">
                 {status === 'loading' ? (

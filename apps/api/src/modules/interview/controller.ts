@@ -56,7 +56,8 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     private readonly quota: EntitlementService, private readonly evaluations: DurableEvaluationStore,
     private readonly integrity: IntegrityService,
     private readonly consent: RequiredConsent, private readonly provider: InterviewFixtureProvider | null,
-    private readonly local?: RestrictedLocalInterviewCapability) {}
+    private readonly local?: RestrictedLocalInterviewCapability,
+    private readonly productionMode = false) {}
   private runtime: PrivateGroqQuestionRuntime | null = null;
   private runtimeEvaluation: EvaluationBoundary | null = null;
   private fixtureAuthority: PrivateQuestionPorts['fenceProviderAuthority'] | null = null;
@@ -101,6 +102,19 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     const evaluations = await DurableEvaluationStore.create(db);
     return new PersistentInterviewFixture(db, store, quota, evaluations, integrity, { ...consent }, null, local);
   }
+  static async createProduction(
+    db: Connection,
+    consent: RequiredConsent,
+    quota: EntitlementService,
+    provider: InterviewFixtureProvider,
+    evaluations: DurableEvaluationStore,
+  ) {
+    if (db.readyState !== 1) unavailable();
+    const store = new InterviewStore(db);
+    const integrity = new IntegrityService(db);
+    await Promise.all([store.initialize(), integrity.initialize()]);
+    return new PersistentInterviewFixture(db, store, quota, evaluations, integrity, { ...consent }, provider, undefined, true);
+  }
   private requireNewProcessing() {
     if (this.local && !this.runtime) throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
   }
@@ -144,7 +158,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
 
   private tx<T>(work: (tx: ClientSession) => Promise<T>): Promise<T> {
     if (this.local) this.local.assert();
-    else if (process.env.NODE_ENV !== 'test') unavailable();
+    else if (!this.productionMode && process.env.NODE_ENV !== 'test') unavailable();
     return runAuthTransaction(this.db, work);
   }
   private async fence(ctx: Ctx, tx: ClientSession, needsConsent = true) {
@@ -287,11 +301,12 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
       if (cooldownUntil) {
         throw new InterviewBoundaryError(403, 'INTEGRITY_COOLDOWN_ACTIVE', { cooldownUntil: cooldownUntil.toISOString() });
       }
-      const credit = await this.quota.reserve(ctx.claims, tx, id, this.consent);
+      const credit = await this.quota.reserve(ctx.claims, tx, id, this.consent, input.durationMinutes);
       const now = credit.createdAt, period = freePeriod(now);
-      if (period.key !== credit.periodKey) conflict();
+      if (!this.productionMode && period.key !== credit.periodKey) conflict();
+      const periodEndAt = credit.periodKey === period.key ? period.endAt : credit.periodKey.startsWith('vip:') ? new Date(now.getTime() + 365 * 86400000) : new Date(now.getTime() + 31 * 86400000);
       const row: InterviewRecord = { userId: new Types.ObjectId(owner(ctx)), interviewId: id, config: input,
-        planSnapshot: null, reservationId: id, periodKey: period.key, periodEndAt: period.endAt,
+        planSnapshot: null, reservationId: id, periodKey: credit.periodKey ?? period.key, periodEndAt,
         slotActive: true, status: 'PREFLIGHT', createdAt: now, reservationExpiresAt: preflightExpiry(now, period.endAt),
         readyExpiresAt: null, startedAt: null, effectiveDeadlineAt: null, hardExpiryAt: null,
         stateVersion: 0, publicSequence: 0, generationEpoch: 0, mainQuestions: 0, followUps: 0,

@@ -16,8 +16,9 @@ export function createReportCandidateRouter(options: {
   service: ReportCandidateService; allowedOrigin: string; admission: InProcessFloodShedder;
   authenticate(raw: string | undefined): Promise<AccessTokenPayload>;
   assertReady(): Promise<void>;
+  allowRuntime?: boolean;
 }) {
-  if (process.env.NODE_ENV !== 'test' || !(options.service instanceof ReportCandidateService))
+  if ((!options.allowRuntime && process.env.NODE_ENV !== 'test') || !(options.service instanceof ReportCandidateService))
     throw new ServiceUnavailableError('Report unavailable');
   const router = Router();
   const flood = createFloodShedderMiddleware(options.admission);
@@ -39,7 +40,7 @@ export function createReportCandidateRouter(options: {
     next();
   }, flood, kind === 'analytics' ? analyticsLimiter : limiter, async (req, res, next) => {
     try {
-      if (process.env.NODE_ENV !== 'test' || active >= 2) throw new ServiceUnavailableError('Report unavailable');
+      if ((!options.allowRuntime && process.env.NODE_ENV !== 'test') || active >= 2) throw new ServiceUnavailableError('Report unavailable');
       const params = InterviewIdParamsSchema.safeParse(req.params);
       if ((kind !== 'analytics' && !params.success) || !InterviewEmptyQuerySchema.safeParse(req.query).success)
         throw new InvalidInputError();

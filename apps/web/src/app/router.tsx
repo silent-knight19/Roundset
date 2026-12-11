@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { createBrowserRouter, type RouteObject } from 'react-router-dom';
 import { AppLayout } from '../components/AppLayout';
 import { ProtectedRoute } from '../components/auth/ProtectedRoute';
@@ -15,6 +16,16 @@ import { RegisterPage } from '../pages/RegisterPage';
 import { VerifyEmailPage } from '../pages/VerifyEmailPage';
 import { ForgotPasswordPage } from '../pages/ForgotPasswordPage';
 import { ResetPasswordPage } from '../pages/ResetPasswordPage';
+
+const AnalyticsPage = lazy(() => import('../pages/AnalyticsPage').then((m) => ({ default: m.AnalyticsPage })));
+const CoachingPage = lazy(() => import('../pages/CoachingPage').then((m) => ({ default: m.CoachingPage })));
+const AdminPage = lazy(() => import('../pages/AdminPage').then((m) => ({ default: m.AdminPage })));
+
+const PageLoader = () => (
+  <div className="max-w-5xl mx-auto p-6 text-sm text-slate-500" role="status">
+    Loading workspace…
+  </div>
+);
 
 /**
  * Isolated dev-only route for the Voice Conversation Laboratory (P5-VOI-01a).
@@ -79,6 +90,36 @@ export const routes: RouteObject[] = [
       {
         path: 'pricing',
         element: <PricingPage />,
+      },
+      {
+        path: 'analytics',
+        element: (
+          <ProtectedRoute routeLabel="Analytics">
+            <Suspense fallback={<PageLoader />}>
+              <AnalyticsPage />
+            </Suspense>
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: 'coaching',
+        element: (
+          <ProtectedRoute routeLabel="AI Coach">
+            <Suspense fallback={<PageLoader />}>
+              <CoachingPage />
+            </Suspense>
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: 'admin',
+        element: (
+          <ProtectedRoute routeLabel="Administrator Console">
+            <Suspense fallback={<PageLoader />}>
+              <AdminPage />
+            </Suspense>
+          </ProtectedRoute>
+        ),
       },
       {
         path: 'login',

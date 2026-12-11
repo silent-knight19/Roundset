@@ -1,5 +1,6 @@
 import type { Server } from 'node:http';
 import fs from 'node:fs';
+import { Router } from 'express';
 import mongoose from 'mongoose';
 import { fileURLToPath } from 'node:url';
 import type { Logger } from 'pino';
@@ -22,6 +23,22 @@ import { AuthRateLimitService } from './modules/auth/rate-limit/rate-limit.servi
 import { OtpChallengeService } from './modules/auth/otp/otp.service.js';
 import { getAuthRateLimitModel, getEmailSendBudgetModel, getVerificationChallengeModel } from './modules/identity/models/index.js';
 import { ServiceUnavailableError } from './core/errors.js';
+import { InProcessFloodShedder } from './modules/auth/rate-limit/flood-shedder.js';
+import { DurableEvaluationStore } from './modules/evaluation/store.js';
+import { ReportCandidateService } from './modules/evaluation/reportCandidate.js';
+import { CodeSnapshotCandidate } from './modules/interview/codeSnapshotCandidate.js';
+import { PersonalizationTextCandidate } from './modules/personalization/textCandidate.js';
+import { createLiveInterviewProvider } from './modules/interview/liveProvider.js';
+import { SandboxBillingService } from './modules/billing/service.js';
+import { AdminService } from './modules/admin/service.js';
+import { CoachingAndMultiRoundService } from './modules/coaching/service.js';
+import { createInterviewRouter } from './routes/interviews.js';
+import { createReportCandidateRouter } from './routes/reportCandidate.js';
+import { createCodeCandidateRouter } from './routes/codeCandidate.js';
+import { createPersonalizationTextCandidateRouter } from './routes/personalizationTextCandidate.js';
+import { createBillingRouter } from './routes/billing.js';
+import { createAdminRouter } from './routes/admin.js';
+import { createCoachingRouter } from './routes/coaching.js';
 
 export const ALLOWLISTED_ERROR_CODES = new Set([
   'EADDRINUSE',
@@ -118,11 +135,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     Boolean(config.AUTH_CHALLENGE_HMAC_KEY) &&
     Boolean(config.RESEND_API_KEY) &&
     Boolean(config.RESEND_FROM_EMAIL);
-  const passwordAuth = config.AUTH_DEV_MOCK_EMAIL && config.NODE_ENV !== 'production' &&
-    config.INGRESS_MODE === 'LOCAL' && !config.MOCK_DATABASE && config.AUTH_CHALLENGE_HMAC_KEY
-    ? createPasswordAuthRuntime({ config, keyring, connection: mongoose.connection,
-        emailSender: new MockEmailSender({ nodeEnv: config.NODE_ENV }) })
-    : liveResendEnabled
+  const passwordAuth = liveResendEnabled
     ? createPasswordAuthRuntime({
         config,
         keyring,
@@ -134,6 +147,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           accountReady: () => config.EMAIL_PROVIDER_LIVE_READY,
         }),
       })
+    : config.NODE_ENV !== 'production' && !config.MOCK_DATABASE && config.AUTH_CHALLENGE_HMAC_KEY
+    ? createPasswordAuthRuntime({ config, keyring, connection: mongoose.connection,
+        emailSender: new MockEmailSender({ nodeEnv: config.NODE_ENV }) })
     : undefined;
   if (passwordAuth) {
     try { await passwordAuth.initialize(); }
@@ -181,6 +197,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     lookup: localQuota.lookup.bind(localQuota), profile: localStepUp,
   } : undefined;
   const entitlements = passwordAuth ? new EntitlementService(mongoose.connection) : undefined;
+  const runtimeRouter = Router();
+  const runtimeFlood = new InProcessFloodShedder();
 
   // 4. Create Express application
   const app = createApp({
@@ -193,11 +211,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     stepUp: local ? { service: local.profile, assertReady: local.assertReady } :
       passwordAuth && stepUp ? { service: stepUp, assertReady: passwordAuth.assertReady } : undefined,
     interviewLocal: local,
-    entitlements: local ? { assertReady: local.assertReady, authenticate: local.authenticate, lookup: local.lookup } :
+    runtimeRouter,
+    entitlements: local ? { assertReady: local.assertReady, authenticate: local.authenticate, lookup: local.lookup, lookupV2: localQuota?.lookupV2.bind(localQuota) } :
       passwordAuth && stepUp && entitlements ? {
       assertReady: passwordAuth.assertReady,
       authenticate: stepUp.authenticate.bind(stepUp),
       lookup: entitlements.lookup.bind(entitlements),
+      lookupV2: entitlements.lookupV2.bind(entitlements),
     } : undefined,
     phone: passwordAuth ? { service: passwordAuth.createPhone(), assertReady: passwordAuth.assertReady } : undefined,
   });
@@ -256,9 +276,122 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // 5. Initiate bounded MongoDB connection attempt without blocking HTTP startup
   // (Only executed if HTTP listener succeeded; skipped on listen error)
   if (!localMode && mongoManager && config.MONGODB_URI) {
-    mongoManager.connect(config.MONGODB_URI).catch(() => {
-      // Handled internally in mongoManager without throwing
-    });
+    mongoManager
+      .connect(config.MONGODB_URI)
+      .then(async (connected) => {
+        if (!connected || !passwordAuth || !stepUp || !entitlements) return;
+        try {
+          const consent = { policyId: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION };
+          const authenticate = stepUp.authenticate.bind(stepUp);
+          const assertReady = passwordAuth.assertReady;
+
+          await entitlements.initialize();
+          const evaluations = await DurableEvaluationStore.create(mongoose.connection);
+          const interviews = await PersistentInterviewFixture.createProduction(
+            mongoose.connection,
+            consent,
+            entitlements,
+            createLiveInterviewProvider(config.GROQ_API_KEY),
+            evaluations,
+          );
+          const reports = await ReportCandidateService.createProduction(
+            mongoose.connection,
+            entitlements,
+            interviews['store'],
+            evaluations,
+          );
+          const code = await CodeSnapshotCandidate.createProduction(mongoose.connection, consent, entitlements);
+          const personalization = await PersonalizationTextCandidate.createProduction(
+            mongoose.connection,
+            consent,
+            entitlements,
+          );
+          const webhookSecret = config.SANDBOX_WEBHOOK_SECRET ?? config.AUTH_CHALLENGE_HMAC_KEY ?? 'sandbox-dev-webhook-secret';
+          const billing = new SandboxBillingService(mongoose.connection, entitlements, webhookSecret);
+          await billing.initialize();
+          const admin = new AdminService(
+            mongoose.connection,
+            entitlements,
+            config.AUTH_CHALLENGE_HMAC_KEY ?? webhookSecret,
+            config.ADMIN_BOOTSTRAP_EMAIL,
+          );
+          await admin.initialize();
+          const coaching = new CoachingAndMultiRoundService(
+            mongoose.connection,
+            entitlements,
+            config.GROQ_API_KEY,
+          );
+          await coaching.initialize();
+
+          runtimeRouter.use(
+            createInterviewRouter({
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              assertReady,
+              authenticate,
+              interviews,
+              evaluation: interviews,
+            }),
+          );
+          runtimeRouter.use(
+            createReportCandidateRouter({
+              service: reports,
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              assertReady,
+              authenticate,
+              allowRuntime: true,
+            }),
+          );
+          runtimeRouter.use(
+            createCodeCandidateRouter({
+              service: code,
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              assertReady,
+              authenticate,
+              allowRuntime: true,
+            }),
+          );
+          runtimeRouter.use(
+            createPersonalizationTextCandidateRouter({
+              service: personalization,
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              assertReady,
+              authenticate,
+              allowRuntime: true,
+            }),
+          );
+          runtimeRouter.use(
+            createBillingRouter({
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              services: { service: billing, assertReady, authenticate },
+            }),
+          );
+          runtimeRouter.use(
+            createAdminRouter({
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              services: { service: admin, assertReady, authenticate },
+            }),
+          );
+          runtimeRouter.use(
+            createCoachingRouter({
+              allowedOrigin: config.WEB_ORIGIN,
+              admission: runtimeFlood,
+              services: { service: coaching, assertReady, authenticate },
+            }),
+          );
+          logger.info({ category: 'SERVER_LIFECYCLE' }, 'All Roundset domain routers initialized');
+        } catch (err) {
+          logger.error({ category: 'SERVER_STARTUP_ERROR', err }, 'Failed to initialize domain routers');
+        }
+      })
+      .catch(() => {
+        // Handled internally in mongoManager without throwing
+      });
   }
 
   // Bounded and idempotent stop method

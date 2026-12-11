@@ -1,9 +1,11 @@
 import { RouterProvider } from 'react-router-dom';
 import { ProcessingAuthorityProvider } from './app/ProcessingAuthorityContext';
-import type { ProcessingAuthority } from './lib/interview/processingAuthority';
+import { createDefaultProcessingAuthority, type ProcessingAuthority } from './lib/interview/processingAuthority';
 import { AuthProvider } from './app/AuthContext';
 import { router as defaultRouter } from './app/router';
 import type { SessionCoordinator } from './lib/auth/sessionCoordinator';
+
+const defaultAuthority = createDefaultProcessingAuthority();
 
 export interface AppProps {
   router?: typeof defaultRouter;
@@ -16,7 +18,7 @@ export function App({
   router = defaultRouter,
   authCoordinator,
   skipAuthBootstrap = false,
-  processingAuthority,
+  processingAuthority = defaultAuthority,
 }: AppProps) {
   return (
     <AuthProvider
