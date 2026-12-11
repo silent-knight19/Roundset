@@ -99,6 +99,7 @@ const join = (a: string, b: string) => [a, b].filter(Boolean).join(' ');
 const MAX_DRAFT = 4000;
 const MAX_EMPTY_RESTARTS = 4;
 const START_TIMEOUT_MS = 8000;
+const STOP_TIMEOUT_MS = 2000;
 
 /** One adapter owns one editable answer. Each native recognition cycle
  * supplies a cumulative result list, not a delta. Freeze that list once
@@ -109,6 +110,7 @@ export class VoiceRecognitionAdapter {
   private isWanted = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private startTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopTimer: ReturnType<typeof setTimeout> | null = null;
   private callbacks: VoiceRecognitionCallbacks = {};
   private options?: { lang?: string };
   private generation = 0;
@@ -169,6 +171,7 @@ export class VoiceRecognitionAdapter {
     rec.onend = () => {
       if (!authorized()) return;
       this.clearStartTimer();
+      this.clearStopTimer();
       this.isBusy = false;
       // Preserve unconfirmed interim words as editable draft, not final
       // evidence. Never guess overlap by comparing words across cycles:
@@ -230,11 +233,15 @@ export class VoiceRecognitionAdapter {
     this.clearRestartTimer();
     this.clearStartTimer();
     if (flush && this.isBusy && this.recognition) {
-      // A subsequent start waits for this native cycle's onend. Never
-      // call start on a recognizer whose stop is still settling.
-      try { this.recognition.stop(); } catch { this.fail('stop-failed'); }
+      if (this.stopTimer !== null) return;
+      const rec = this.recognition, generation = this.generation;
+      this.stopTimer = setTimeout(() => {
+        if (this.recognition === rec && this.generation === generation) this.fail('stop-timeout');
+      }, STOP_TIMEOUT_MS);
+      try { rec.stop(); } catch { this.fail('stop-failed'); }
       return;
     }
+    this.clearStopTimer();
     if (!flush) {
       this.detach(true);
       this.prefix = EMPTY;
@@ -264,6 +271,7 @@ export class VoiceRecognitionAdapter {
   }
 
   private detach(abort: boolean): void {
+    this.clearStopTimer();
     ++this.generation;
     const rec = this.recognition;
     this.recognition = null;
@@ -282,6 +290,11 @@ export class VoiceRecognitionAdapter {
     if (this.restartTimer !== null) clearTimeout(this.restartTimer);
     this.restartTimer = null;
   }
+  private clearStopTimer(): void {
+    if (this.stopTimer !== null) clearTimeout(this.stopTimer);
+    this.stopTimer = null;
+  }
+
   private clearStartTimer(): void {
     if (this.startTimer !== null) clearTimeout(this.startTimer);
     this.startTimer = null;

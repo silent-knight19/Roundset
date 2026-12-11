@@ -57,6 +57,24 @@ export interface SyntheticBenchmarkResult extends BenchmarkObservation {
   score?: number; referenceBand?: readonly [number, number]; qualityMatch?: boolean;
 }
 
+/** The restricted protocol accepts only exact canonical proposals. A successful
+ * four-case run can hand those same public synthetic questions to local speech
+ * synthesis, without any answer, prompt, credential or arbitrary text. */
+export function syntheticVoiceHandoff(results: readonly SyntheticBenchmarkResult[]) {
+  const expected = ['QUESTION', 'FOLLOW_UP', 'NEXT_QUESTION', 'EVALUATION'] as const;
+  if (results.length !== expected.length || results.some((r, i) => r.case !== expected[i] ||
+      r.outcome !== 'SUCCESS' || r.dispatchStarted !== true || r.outputValidated !== true ||
+      r.httpStatus !== 200 || r.tokens === null || r.inputTokens === null || r.outputTokens === null ||
+      r.inputTokens + r.outputTokens !== r.tokens || r.latencyMs === null) ||
+      results[3]?.qualityMatch !== true) throw denied();
+  return { schemaVersion: 'SyntheticGroqVoiceHandoff.v1' as const, modelId: GROQ_MODEL_ID,
+    questions: [
+      { case: 'QUESTION' as const, text: fixedQuestion().text },
+      { case: 'FOLLOW_UP' as const, text: fixedFollowUp().text },
+      { case: 'NEXT_QUESTION' as const, text: restrictedQuestion(fixedConfig, 1).text },
+    ] };
+}
+
 /** Only compiled-in synthetic fixtures are resolvable. No caller-provided prompt,
  * user document, resolver or arbitrary HTTP payload reaches this live path. */
 class BenchmarkResolver implements AuthoritativeSourceResolver {
@@ -89,7 +107,8 @@ export class SyntheticGroqRuntime {
   }
   static create(ledger: RuntimeProviderBudgetLedger, raw: unknown) {
     if (process.env.NODE_ENV === 'test' || ledger.fixtureOnly ||
-        process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true') throw denied();
+        process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
+        process.env.ROUNDSET_GROQ_PRIVATE_ENABLED === 'true') throw denied();
     ledger.assertSyntheticDispatchEnabled();
     const config = configSchema.safeParse(raw);
     const credential = process.env.GROQ_API_KEY;
@@ -104,7 +123,8 @@ export class SyntheticGroqRuntime {
   #check() {
     this.#ledger.assertSyntheticDispatchEnabled();
     if (this.#transport ? process.env.NODE_ENV !== 'test' || !this.#ledger.fixtureOnly :
-      process.env.NODE_ENV === 'test' || this.#ledger.fixtureOnly || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' || !this.#credential) throw denied();
+      process.env.NODE_ENV === 'test' || this.#ledger.fixtureOnly || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
+      process.env.ROUNDSET_GROQ_PRIVATE_ENABLED === 'true' || !this.#credential) throw denied();
   }
   /** Four calls in one synthetic interview, no retries and one evaluation.
    * Any wire/admission failure stops the run. Optional quality suite uses
@@ -230,7 +250,10 @@ export class SyntheticGroqRuntime {
           ? await this.#transport({ url: GROQ_ENDPOINT, body, signal })
           : await fetch(GROQ_ENDPOINT, { method: 'POST', redirect: 'error', signal,
             headers: { 'content-type': 'application/json', authorization: 'Bearer ' + this.#credential }, body });
-        if (signal.aborted || this.#now() >= cutoff) throw abortError();
+        if (signal.aborted || this.#now() >= cutoff) {
+          void response.body?.cancel().catch(() => undefined);
+          throw abortError();
+        }
         observation.httpStatus = response.status;
         const count = (name: string) => {
           const value = response.headers.get(name);
@@ -243,7 +266,7 @@ export class SyntheticGroqRuntime {
           throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq rate limited'); }
         if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw unavailable(); }
         observation.outputValidated = false;
-        const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes);
+        const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes, signal, () => this.#now() >= cutoff);
         const terminalUsage = knownGroqTerminalUsage(raw);
         if (terminalUsage) {
           observation.inputTokens = terminalUsage.inputTokens; observation.outputTokens = terminalUsage.outputTokens;

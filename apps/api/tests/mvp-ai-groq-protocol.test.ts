@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DeterministicFakeSourceResolver, resolveAndAuthorizeSourceManifest } from '../src/modules/ai/provenance.js';
 import type { GenerationIntent } from '../src/modules/ai/contracts.js';
-import { GROQ_MODEL_ID, parseGroqProtocolResult, runGroqProtocolFixture } from '../src/modules/ai/providers/groqProtocol.js';
+import { GROQ_MODEL_ID, parseGroqProtocolResult, readGroqResponseBounded, runGroqProtocolFixture } from '../src/modules/ai/providers/groqProtocol.js';
 
 const clock = 100_000;
 const cfg = { provider: 'GROQ', modelId: GROQ_MODEL_ID, timeoutMs: 100,
@@ -79,6 +79,31 @@ describe('Groq protocol, synthetic fixture transport only', () => {
     deps.transport.mockResolvedValueOnce(new Response(body(), { headers: { 'content-length': '999999' } }));
     await expect(runGroqProtocolFixture(cfg, intent, 'fixture-user', permit, deps, validate)).rejects.toMatchObject({ code: 'AI_SCHEMA_INVALID' });
     expect(cancel).toHaveBeenCalledTimes(2);
+  });
+  it('releases a stalled streaming body on abort and refuses partial data', async () => {
+    const abort = new AbortController(), cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(new TextEncoder().encode('{"partial":')); }, cancel,
+    });
+    const result = readGroqResponseBounded(new Response(body), 8192, abort.signal);
+    const rejected = expect(result).rejects.toMatchObject({ code: 'AI_SCHEMA_INVALID' });
+    abort.abort();
+    await rejected;
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(body.locked).toBe(false);
+  });
+  it('cancels a response arriving after cancellation without validating it', async () => {
+    const { intent, permit, deps } = setup();
+    const cancel = vi.fn();
+    let deliver!: (response: Response) => void;
+    deps.transport.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+    const abort = new AbortController();
+    const pending = runGroqProtocolFixture({ ...cfg, timeoutMs: 1000 }, intent, 'fixture-user', permit, deps, validate, abort.signal);
+    await vi.waitFor(() => expect(deps.transport).toHaveBeenCalledTimes(1));
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'AI_ABORTED' });
+    deliver(new Response(new ReadableStream<Uint8Array>({ cancel })));
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
   });
   it('rejects truncation, bad token totals, malformed output; absent usage is unknown', () => {
     expect(() => parseGroqProtocolResult({ ...providerBody, choices: [{ ...providerBody.choices[0], finish_reason: 'length' }] }, validate)).toThrow();

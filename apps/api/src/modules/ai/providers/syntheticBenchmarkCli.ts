@@ -1,7 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import mongoose from 'mongoose';
 import { RuntimeProviderBudgetLedger } from '../budget/ledger.js';
-import { SyntheticGroqRuntime, type SyntheticBenchmarkResult } from './groqRuntime.js';
+import { SyntheticGroqRuntime, syntheticVoiceHandoff, type SyntheticBenchmarkResult } from './groqRuntime.js';
 import { SanitizedAiError } from '../contracts.js';
 
 /** Operator-only harness. Never called by app startup or ordinary CI.
@@ -22,8 +22,13 @@ async function main() {
     const cancel = () => controller.abort();
     process.once('SIGINT', cancel); process.once('SIGTERM', cancel);
     try {
-      const results = process.argv.includes('--quality') ? await runtime.runQualitySuite(controller.signal) :
-        await runtime.run(controller.signal);
+      const quality = process.argv.includes('--quality');
+      const voice = process.argv.includes('--voice-handoff');
+      if (quality && voice) throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Incompatible benchmark modes');
+      const results = quality ? await runtime.runQualitySuite(controller.signal) : await runtime.run(controller.signal);
+      const passed = !controller.signal.aborted && results.length === (quality ? 5 : 4) &&
+        results.every(v => v.outcome === 'SUCCESS');
+      const handoff = voice && passed ? syntheticVoiceHandoff(results) : null;
       const dispatched = results.filter((v: SyntheticBenchmarkResult) => v.dispatchStarted);
       const known = dispatched.filter(v => v.tokens !== null);
       // Four/five observations cannot establish a useful tail-latency estimate.
@@ -35,9 +40,8 @@ async function main() {
         knownInputTokens: known.reduce((n,v) => n+(v.inputTokens ?? 0),0),
         knownOutputTokens: known.reduce((n,v) => n+(v.outputTokens ?? 0),0),
         knownTokens: known.reduce((n,v) => n+(v.tokens ?? 0),0), failures: results.filter(v=>v.outcome !== 'SUCCESS').length,
-        requestedCases: process.argv.includes('--quality') ? 5 : 4 }, null, 2) + '\n');
-      if (controller.signal.aborted || results.length !== (process.argv.includes('--quality') ? 5 : 4) ||
-          results.some(v => v.outcome !== 'SUCCESS')) process.exitCode = 1;
+        requestedCases: quality ? 5 : 4, ...(voice ? { voiceHandoff: handoff } : {}) }, null, 2) + '\n');
+      if (!passed) process.exitCode = 1;
     } finally { process.removeListener('SIGINT', cancel); process.removeListener('SIGTERM', cancel); }
   } finally { await conn.close(); }
 }

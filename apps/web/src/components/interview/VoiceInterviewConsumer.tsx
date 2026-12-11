@@ -82,8 +82,18 @@ export function VoiceInterviewConsumer({ client, initial, runtime, processingAll
       }
     }, 250);
     const pagehide = () => { dispose(); setState(null); setStopped(true); setWarming(false); };
+    const visibility = () => {
+      if (document.visibilityState === 'hidden' && started.current &&
+          (controller.current || warmingRef.current)) pagehide();
+    };
     window.addEventListener('pagehide', pagehide);
-    return () => { window.clearInterval(timer); window.removeEventListener('pagehide', pagehide); dispose(); };
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', pagehide);
+      document.removeEventListener('visibilitychange', visibility);
+      dispose();
+    };
   }, [client, initial.interviewId]);
   useEffect(() => { questionHeading.current?.focus(); }, [snapshot.currentQuestion?.questionId]);
 

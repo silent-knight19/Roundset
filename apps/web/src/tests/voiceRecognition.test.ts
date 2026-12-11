@@ -221,6 +221,17 @@ describe('VoiceRecognitionAdapter and Speech Recognition Utilities', () => {
       expect(transcript).toHaveBeenCalledTimes(1);
       expect(error).toHaveBeenCalledWith('transcript-limit', false);
     });
+    it('bounds a native stop that never emits onend without overlapping a restart', () => {
+      const error = vi.fn(), adapter = new VoiceRecognitionAdapter({ onError: error });
+      adapter.initialize(); adapter.start(); mockInstance.onstart?.();
+      adapter.stop(true); adapter.stop(true); adapter.start();
+      expect(mockInstance.stop).toHaveBeenCalledTimes(1);
+      expect(mockInstance.start).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(2000);
+      expect(error).toHaveBeenCalledWith('stop-timeout', false);
+      expect(mockInstance.abort).toHaveBeenCalledTimes(1);
+      expect(adapter.getStatus().hasInstance).toBe(false);
+    });
     it('cleanup completely tears down recognition instance and listeners', () => {
       const adapter = new VoiceRecognitionAdapter();
       adapter.initialize();

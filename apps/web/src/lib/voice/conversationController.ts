@@ -462,7 +462,8 @@ export class ConversationController {
       this.setStage('requesting');
       this.setStatus('Waiting for interviewer question…');
       if (signal.aborted || !this.isCurrent(request.sessionId)) {
-        // Consume the cancellation rejection even if the source was never invoked.
+        // Do not wait for the request timer after ownership has been lost.
+        operation.abort();
         await cancelled;
         return;
       }
@@ -692,7 +693,7 @@ export class ConversationController {
 
   private handleRecognitionError(error: string, isPermissionDenied: boolean): void {
     if (!this.isCurrent(this.sessionId) || this.inputMode !== 'voice') return;
-    if (isPermissionDenied || ['audio-capture', 'network', 'service-not-allowed', 'language-not-supported', 'bad-grammar', 'unavailable', 'start-timeout', 'start-failed', 'stop-failed', 'restart-limit', 'transcript-limit'].includes(error)) {
+    if (isPermissionDenied || ['audio-capture', 'network', 'service-not-allowed', 'language-not-supported', 'bad-grammar', 'unavailable', 'start-timeout', 'start-failed', 'stop-failed', 'stop-timeout', 'restart-limit', 'transcript-limit'].includes(error)) {
       const vad = this.vadAdapter;
       this.vadAdapter = null;
       this.inputMode = 'typed_only';
