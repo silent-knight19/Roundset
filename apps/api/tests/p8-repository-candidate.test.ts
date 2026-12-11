@@ -63,6 +63,20 @@ describe('bounded public repository protocol fixture', () => {
       expect(fetcher).toHaveBeenCalledTimes(3);
     }
   });
+  it('disposes a response delivered after the fixture timeout', async () => {
+    vi.useFakeTimers();
+    let resolve!: (value: Response) => void;
+    const fetcher = vi.fn(() => new Promise<Response>(r => { resolve = r; }));
+    const result = scanRepositoryFixture(input, fetcher, detect);
+    const rejected = expect(result).rejects.toMatchObject({ statusCode: 503 });
+    await vi.advanceTimersByTimeAsync(8000);
+    await rejected;
+    const cancel = vi.fn();
+    resolve(new Response(new ReadableStream<Uint8Array>({ cancel }), { headers: { 'Content-Type': 'application/json' } }));
+    await Promise.resolve();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
   it('fails closed at the overall deadline without retrying a hanging transport', async () => {
     vi.useFakeTimers();
     const fetcher = vi.fn(() => new Promise<Response>(() => {}));

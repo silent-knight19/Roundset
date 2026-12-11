@@ -2,10 +2,10 @@ import { identifyResumeFile, validateExtractedResumeText, RESUME_FILE_CANDIDATE_
 
 const invalid = () => new Error('Resume extraction unavailable');
 
-async function readDocx(data: ArrayBuffer, signal: AbortSignal): Promise<string> {
-  if (signal.aborted) throw invalid();
+async function readDocx(data: ArrayBuffer, signal: AbortSignal, expired: () => boolean): Promise<string> {
+  if (expired()) throw invalid();
   const { extractDocxTextCandidate } = await import('./resumeDocxXmlCandidate');
-  if (signal.aborted) throw invalid();
+  if (expired()) throw invalid();
   const worker = new Worker(new URL('./resumeDocx.worker.ts', import.meta.url), { type: 'module', name: 'roundset-resume-docx' });
   try {
     return await new Promise<string>((resolve, reject) => {
@@ -16,7 +16,7 @@ async function readDocx(data: ArrayBuffer, signal: AbortSignal): Promise<string>
         finish();
         try {
           const value: unknown = event.data;
-          if (signal.aborted || !value || typeof value !== 'object' ||
+          if (expired() || !value || typeof value !== 'object' ||
               Object.keys(value).length !== 2 || !('kind' in value) || value.kind !== 'ok' ||
               !('parts' in value)) throw invalid();
           resolve(extractDocxTextCandidate(value.parts));
@@ -50,7 +50,7 @@ export async function extractResumeCandidate(file: File, outer: AbortSignal): Pr
     const data = await file.arrayBuffer();
     if (expired() || data.byteLength !== file.size) throw invalid();
     const kind = identifyResumeFile(file, new Uint8Array(data, 0, Math.min(5, data.byteLength)));
-    if (kind === 'DOCX') return readDocx(data, controller.signal);
+    if (kind === 'DOCX') return readDocx(data, controller.signal, expired);
     const { extractPdfTextCandidate } = await import('./resumePdfCandidate');
     if (expired()) throw invalid();
     return extractPdfTextCandidate(new Uint8Array(data), controller.signal);

@@ -55,6 +55,7 @@ describe('bounded document-only DOCX extraction', () => {
   it('rejects nested paragraphs, excessive depth and references outside the supported package', () => {
     expect(() => extractDocxTextCandidate(parts(documentXml('<w:p><w:r><w:t>nested</w:t></w:r></w:p>')))).toThrow();
     expect(() => extractDocxTextCandidate(parts(documentXml('<w:x>'.repeat(65) + 'x' + '</w:x>'.repeat(65))))).toThrow();
+    expect(() => extractDocxTextCandidate(parts(documentXml('<w:x/>'.repeat(16001))))).toThrow();
     const mainRel = (target: string) => '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="' + target + '"/></Relationships>';
     const style = { path: 'word/styles.xml', xml: '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>' };

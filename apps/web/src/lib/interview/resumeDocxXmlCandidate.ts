@@ -40,7 +40,8 @@ export function extractDocxTextCandidate(raw: unknown): string {
     const doc = parseXml(part.xml);
     // Iterate once without recursive descendant queries. Nested w:p elements
     // are outside the supported OOXML subset and would repeat extraction.
-    const stack = [{ node: doc.documentElement, depth: 1, inParagraph: false }];
+    const stack: { node: Element; depth: number; inParagraph: boolean }[] =
+      [{ node: doc.documentElement, depth: 1, inParagraph: false }];
     while (stack.length) {
       const { node, depth, inParagraph } = stack.pop()!;
       const paragraph = node.namespaceURI === W && node.localName === 'p';
