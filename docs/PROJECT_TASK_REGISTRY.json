@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "scopeVersion": "1.0",
-  "reconciledAgainst": "260764e0ddfbcddac8f4ded7cf9962ffec0f8928",
+  "reconciledAgainst": "3527fbaed40a0638d2a54e2f8fc28b183c3d703f",
   "phases": [
     {
       "id": 0,
@@ -255,9 +255,10 @@
       "criterion": "Server-authoritative reservation, preflight, start/credit commit, deadline, finalize/advance, expiry, checkpoint, replay and bounded recovery",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-04.md",
-        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md"
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
+        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md"
       ],
-      "blocker": "G-P2/P3/DB/POLICY, real application journey"
+      "blocker": "Owner O-09/O-10/O-11 principles approved; fixed-clock Q1 guard hardened; versioned pause/refund resolver and accepted G-P2/P3/DB integration outstanding"
     },
     {
       "id": "RS-P04-04",
@@ -267,9 +268,10 @@
       "criterion": "Approved per-provider data classes and durable consent/claim/permit fence; trusted source binding, cancellation, safe policy rollout and no stale publication",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md"
       ],
-      "blocker": "G-PRIVACY and owner decisions O-04/05/12"
+      "blocker": "O-05/O-12 principles approved; actual provider privacy, exact consent text/classes/retention and durable authority/drain integration outstanding"
     },
     {
       "id": "RS-P04-05",
@@ -291,9 +293,10 @@
       "criterion": "Normal authenticated app uses accepted persistent controller, real Groq and budget, canonical route/DTO and policy; real text journey plus outage and replay evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md"
       ],
-      "blocker": "O-01 through O-12 applicable gates; private runtime unmounted"
+      "blocker": "Seven product decisions recorded; exact recovery/migration, O-01/O-03/O-04/O-07/O-08, accepted prerequisites and actual runtime evidence outstanding"
     },
     {
       "id": "RS-P05-01",

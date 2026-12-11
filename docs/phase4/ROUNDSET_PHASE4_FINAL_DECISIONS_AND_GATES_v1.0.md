@@ -43,6 +43,10 @@
 
 **Do not confuse architecture freeze with deployment approval.** The owner still decides policy acceptance and merges. The architect can approve mock-only isolated coding without private inference or external account access.
 
+## 3.1 Owner policy authorization addendum — 2026-12-11
+
+Owner explicitly approved O-02 (120-second verified pause ceiling only; remaining exact recovery parameters still require specification), O-05 (consent/withdrawal semantics only; no actual data release), O-06 (reviewed versioned migration), O-09, O-10 (specified TTLs/guard/business event), O-11 and O-12 (quiesce/drain), subject to all documented evidence/security/privacy gates. See [BATCH1-OWNER-POLICY-01](../TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md) for exact disposition and bounded implementation. Earlier table references to unapproved principles are superseded only to this extent. O-01/O-03/O-04/O-07/O-08 and exact policy/migration/evidence prerequisites remain open. No production enablement or private egress authorized.
+
 ## 4. Stop conditions and change control
 
 - Reopen **only a specific failing invariant** when an integration test, source code, provider change, or owner requirement demonstrates it. Do not request another open-ended external architecture review.

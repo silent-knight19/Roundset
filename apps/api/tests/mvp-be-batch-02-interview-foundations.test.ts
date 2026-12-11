@@ -29,6 +29,17 @@ describe('unmounted interview lifecycle policy', () => {
     expect(() => publicationClock({ ...ready, periodEndAt: at(10_000) }, at(10_000), at(90_000))).toThrow();
     expect(() => publicationClock(ready, at(90_000), at(90_000))).toThrow();
   });
+  it('enforces approved headroom at the committed Q1 decision independently of the claim', () => {
+    // Each source deadline can independently be the earliest boundary.
+    for (const field of ['readyExpiresAt', 'reservationExpiresAt', 'periodEndAt'] as const) {
+      const constrained = { ...ready, [field]: at(50_000) };
+      const lease = at(45_000);
+      expect(publicationClock(constrained, at(20_000), lease).startedAt).toEqual(at(20_000));
+      expect(() => publicationClock(constrained, at(20_001), lease)).toThrow('Reservation expired');
+      expect(() => publicationClock(constrained, at(49_999), at(60_000))).toThrow('Reservation expired');
+    }
+    expect(() => publicationClock(ready, at(20_000), at(20_000))).toThrow('Reservation expired');
+  });
   it('pre-start expiry and abort release; post-start abort is denied', () => {
     expect(resolveTerminal(ready, at(180_000))).toEqual({ status: 'ABORTED_PREFLIGHT', releaseReservation: true, clearSlot: true });
     expect(abortPreStart('READY').releaseReservation).toBe(true);
