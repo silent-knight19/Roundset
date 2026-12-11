@@ -176,8 +176,10 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
 
   // Report-specific transport: bounded streaming, independent of legacy
   // Free result DTO, no token in URLs and no persistent browser cache.
-  async function reportRequest(id: string, pdf: boolean, signal?: AbortSignal): Promise<Uint8Array> {
-    const path = '/api/v1/interviews/' + resource(id) + '/report' + (pdf ? '.pdf' : '');
+  async function reportRequest(id: string | null, pdf: boolean, signal?: AbortSignal): Promise<Uint8Array> {
+    if (id === null && pdf) throw new InterviewClientError('invalid_input');
+    const path = id === null ? '/api/v1/analytics/practice' :
+      '/api/v1/interviews/' + resource(id) + '/report' + (pdf ? '.pdf' : '');
     assertCurrent();
     if (signal?.aborted) throw new InterviewClientError('cancelled');
     const controller = new AbortController();
@@ -202,7 +204,8 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
           redirect: 'error', headers: { Authorization: 'Bearer ' + token, Accept: pdf ? 'application/pdf' : 'application/json' },
           signal: controller.signal });
         live();
-        const limit = response.status === 200 && pdf ? c.REPORT_CANDIDATE_MAX_PDF_BYTES : c.REPORT_CANDIDATE_MAX_JSON_BYTES;
+        const limit = id === null ? c.PRACTICE_ANALYTICS_LIMITS.responseBytes :
+          response.status === 200 && pdf ? c.REPORT_CANDIDATE_MAX_PDF_BYTES : c.REPORT_CANDIDATE_MAX_JSON_BYTES;
         const length = response.headers.get('content-length');
         if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) throw new InterviewClientError('unavailable');
         const media = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
@@ -269,6 +272,15 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       const parsed = c.GetPremiumReportCandidateResponseSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
       if (parsed.data.interviewId !== id || signal?.aborted) throw new InterviewClientError('unavailable');
       return parsed.data;
+    } catch { throw new InterviewClientError('unavailable'); }
+  }
+  async function practiceAnalytics(signal?: AbortSignal) {
+    const bytes = await reportRequest(null, false, signal);
+    assertCurrent();
+    if (signal?.aborted) throw new InterviewClientError('cancelled');
+    try {
+      return c.GetPracticeAnalyticsCandidateResponseSchema.parse(
+        JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))).data;
     } catch { throw new InterviewClientError('unavailable'); }
   }
   async function reportPdf(id: string, signal?: AbortSignal) {
@@ -373,7 +385,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
   type Evaluate = c.EvaluateInterviewResponse['data'] | c.EvaluateInterviewPendingResponse['data'];
   return {
     isCurrent: current,
-    report, reportPdf, readCode, saveCode,
+    report, reportPdf, practiceAnalytics, readCode, saveCode,
     resumePreview: (extractedText: string, signal?: AbortSignal) =>
       personalization('resume', { extractedText }, c.ResumeTextCandidateRequestSchema, c.ResumeTextCandidateResponseSchema, signal),
     jdPreview: async (raw: c.JdCandidateRequest, signal?: AbortSignal) => {

@@ -2,9 +2,10 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useInterviewClient } from '../lib/interview/useInterviewClient';
 import type { InterviewClient } from '../lib/interview/interviewClient';
+import { PracticeAnalyticsPanel } from '../components/interview/PracticeAnalyticsPanel';
 import { Notice, panel, primary, secondary, readable, recoverable, useCandidateLoad } from '../components/interview/CandidateUi';
 
-export function CandidateDashboard({ client }: { client: InterviewClient }) {
+export function CandidateDashboard({ client, analyticsCandidate = false }: { client: InterviewClient; analyticsCandidate?: boolean }) {
   const [revision, setRevision] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
   const historyHeading = useRef<HTMLHeadingElement>(null);
@@ -53,6 +54,7 @@ export function CandidateDashboard({ client }: { client: InterviewClient }) {
         <button className={secondary} disabled={history.kind !== 'ready' || !history.data.nextCursor || cursors.length >= 10 || cursors.includes(history.data.nextCursor)} onClick={() => { if (history.kind === 'ready' && history.data.nextCursor && !cursors.includes(history.data.nextCursor) && cursors.length < 10) { pageChanged.current = true; setCursors(values => [...values, history.data.nextCursor!]); } }}>Next</button>
       </div>
     </section>
+    {analyticsCandidate && <PracticeAnalyticsPanel client={client} />}
     <Link to="/account/settings" className="text-sm font-medium text-blue-700 underline">Account settings</Link>
     <Link to="/account/identities" className="text-sm font-medium text-blue-700 underline">Manage sign-in methods</Link>
   </div>;
