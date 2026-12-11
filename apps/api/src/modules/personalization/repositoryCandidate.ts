@@ -28,11 +28,18 @@ export async function scanRepositoryFixture(raw: unknown, transport: RepositoryF
   let calls = 0;
   async function request(path: string, missingAllowed = false): Promise<unknown> {
     if (controller.signal.aborted || ++calls > L.maxCalls) throw unavailable();
-    const response = await Promise.race([transport(root + path, {
+    const pending = transport(root + path, {
       method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store',
       headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
       signal: controller.signal,
-    }), deadline]);
+    }).then(response => {
+      if (controller.signal.aborted) {
+        void response.body?.cancel().catch(() => undefined);
+        throw unavailable();
+      }
+      return response;
+    });
+    const response = await Promise.race([pending, deadline]);
     if (response.redirected || (response.url && response.url !== root + path)) {
       void response.body?.cancel().catch(() => undefined);
       throw unavailable();

@@ -89,6 +89,12 @@ export class RepositoryLiveCandidate {
       expires: performance.now() + B.cacheMs, timer });
   }
   clear(): void { for (const key of this.cache.keys()) this.evict(key); }
+  private evictRepository(owner: string, repository: string): void {
+    for (const [key, cached] of this.cache) {
+      if (cached.value.owner.toLowerCase() === owner.toLowerCase() &&
+          cached.value.repository.toLowerCase() === repository.toLowerCase()) this.evict(key);
+    }
+  }
 
   async scan(raw: unknown): Promise<RepositoryCandidateData> {
     isolated();
@@ -132,11 +138,20 @@ export class RepositoryLiveCandidate {
       if (controller.signal.aborted || ++calls > B.callsPerScan) throw unavailable();
       this.budget.charge();
       const url = root + suffix;
-      const response = await Promise.race([this.transport(url, {
+      const pending = this.transport(url, {
         method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store',
         headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
         signal: controller.signal,
-      }), deadline]);
+      }).then(response => {
+        // An injected or malfunctioning transport may ignore abort. Dispose
+        // of its late response even after the deadline race has completed.
+        if (controller.signal.aborted) {
+          void response.body?.cancel().catch(() => undefined);
+          throw unavailable();
+        }
+        return response;
+      });
+      const response = await Promise.race([pending, deadline]);
       if (response.status === 403 || response.status === 429 ||
           response.headers.get('x-ratelimit-remaining') === '0') this.budget.block();
       if (response.redirected || (response.url && response.url !== url)) {
@@ -157,7 +172,8 @@ export class RepositoryLiveCandidate {
       const key = JSON.stringify([id, owner.toLowerCase(), repository.toLowerCase(), commit, treeSha]);
       const cached = this.cache.get(key);
       if (cached && cached.expires > performance.now()) {
-        if (await publicIdentity() !== id) { this.evict(key); throw unavailable(); }
+        if (await publicIdentity() !== id || this.cache.get(key) !== cached ||
+            cached.expires <= performance.now()) throw unavailable();
         return RepositoryCandidateSchema.parse({ ...cached.value, owner, repository });
       }
       if (cached) this.evict(key);
@@ -201,7 +217,12 @@ export class RepositoryLiveCandidate {
         method: 'BOUNDED_PUBLIC_TEXT_MENTIONS', reviewRequired: true, execution: 'NOT_EXECUTED' });
       this.remember(key, result);
       return result;
-    } catch { throw unavailable(); }
+    } catch {
+      // A failed identity/visibility check (including a 404 or a now-private
+      // repository) must not leave a previously observed summary reusable.
+      this.evictRepository(owner, repository);
+      throw unavailable();
+    }
     finally { clearTimeout(timer); controller.abort(); release(); }
   }
 }

@@ -1,4 +1,4 @@
-import { Uint8ArrayReader, ZipReader, type Entry } from '@zip.js/zip.js';
+import { Uint8ArrayReader, ZipReader, type Entry } from '@zip.js/zip.js/index-native.js';
 import { RESUME_FILE_CANDIDATE_LIMITS as L } from './resumeFileBoundary';
 
 import { docxDirectories, isDocxXmlPart } from './resumeDocxPolicy';

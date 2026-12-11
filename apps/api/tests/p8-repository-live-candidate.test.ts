@@ -49,6 +49,26 @@ describe('bounded public Git tree protocol and cache', () => {
     t.mockResolvedValueOnce(reply({ ...identity, private: true, visibility: 'private' }));
     await expect(s.scan(input)).rejects.toMatchObject({ statusCode: 503 });
     expect(t).toHaveBeenCalledTimes(9);
+    // A public → unavailable → public transition must rebuild, not reuse the
+    // old cached summary even when the commit SHA is unchanged.
+    expect((await s.scan(input)).detectedSkills).toEqual(['REDIS']);
+    expect(t.mock.calls.slice(9).map(([url]) => url)).toEqual([root, root + '/commits?per_page=1',
+      root + '/git/trees/' + tree + '?recursive=1', root + '/git/blobs/' + digest, root]);
+  });
+  it('cancels late response bodies when an injected transport ignores abort', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    let resolve!: (response: Response) => void;
+    const t = transport().mockImplementationOnce(() => new Promise<Response>(r => { resolve = r; }));
+    const pending = scanner(t).scan(input);
+    const denied = expect(pending).rejects.toMatchObject({ statusCode: 503 });
+    await vi.advanceTimersByTimeAsync(8000);
+    await denied;
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    resolve(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+    await Promise.resolve();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(t).toHaveBeenCalledTimes(1);
   });
   it('rejects symlinks, submodules, executable files, duplicate/truncated trees and unsafe parents before requesting blobs', async () => {
     for (const listing of [

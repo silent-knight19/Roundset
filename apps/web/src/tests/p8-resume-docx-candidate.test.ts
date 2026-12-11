@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js';
+import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js/index-native.js';
 import { readDocxXmlCandidate, type DocxXmlPart } from '../lib/interview/resumeDocxCandidate';
 import { extractDocxTextCandidate } from '../lib/interview/resumeDocxXmlCandidate';
 
@@ -51,6 +51,19 @@ describe('bounded document-only DOCX extraction', () => {
     expect(() => extractDocxTextCandidate(parts().map(p => p.path === '_rels/.rels' ? { ...p, xml: external } : p))).toThrow();
     const macro = content.replace('wordprocessingml.document.main+xml', 'ms-word.document.macroEnabled.main+xml');
     expect(() => extractDocxTextCandidate(parts().map(p => p.path === '[Content_Types].xml' ? { ...p, xml: macro } : p))).toThrow();
+  });
+  it('rejects nested paragraphs, excessive depth and references outside the supported package', () => {
+    expect(() => extractDocxTextCandidate(parts(documentXml('<w:p><w:r><w:t>nested</w:t></w:r></w:p>')))).toThrow();
+    expect(() => extractDocxTextCandidate(parts(documentXml('<w:x>'.repeat(65) + 'x' + '</w:x>'.repeat(65))))).toThrow();
+    expect(() => extractDocxTextCandidate(parts(documentXml('<w:x/>'.repeat(16001))))).toThrow();
+    const mainRel = (target: string) => '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="' + target + '"/></Relationships>';
+    const style = { path: 'word/styles.xml', xml: '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>' };
+    for (const target of ['../word/styles.xml', 'missing.xml', './styles.xml', ' styles.xml', 'word//styles.xml', '_rels/document.xml.rels']) {
+      expect(() => extractDocxTextCandidate([...parts(), style, { path: 'word/_rels/document.xml.rels', xml: mainRel(target) }])).toThrow();
+    }
+    expect(extractDocxTextCandidate([...parts(), style, { path: 'word/_rels/document.xml.rels', xml: mainRel('styles.xml') }]))
+      .toBe('Synthetic JavaScript & Redis');
   });
   it('validates the worker response and rejects unexpected or duplicate parts', () => {
     expect(() => extractDocxTextCandidate([...parts(), parts()[0]])).toThrow();
