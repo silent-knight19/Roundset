@@ -2,7 +2,7 @@
 
 Generated from [PROJECT_TASK_REGISTRY.json](PROJECT_TASK_REGISTRY.json). Do not edit manually.
 
-Scope version: 1.0 · Evidence reconciliation baseline: `260764e0ddfbcddac8f4ded7cf9962ffec0f8928`.
+Scope version: 1.0 · Evidence reconciliation baseline: `3527fbaed40a0638d2a54e2f8fc28b183c3d703f`.
 
 Use the checked-out commit SHA when quoting this report. Percentages count fixed release units equally; they do not estimate time, effort or commercial readiness. Partial candidates earn no implementation credit. See [PROJECT_RELEASE_SCOPE.md](PROJECT_RELEASE_SCOPE.md).
 
@@ -45,10 +45,10 @@ Use the checked-out commit SHA when quoting this report. Percentages count fixed
 | RS-P03-03 | Paid/VIP entitlement and duration integration | partial | Contract amendment and actual runtime; billing dependency; [P3-ENT-03-04-BOUNDARY.md](TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md) |
 | RS-P04-01 | Groq protocol and bounded provider accounting | implemented | G-PROVIDER live account evidence; [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md), [P4-AI-CLOSE-01.md](TEST_EVIDENCE/P4-AI-CLOSE-01.md) |
 | RS-P04-02 | Conditional same-model failover | partial | G-PROVIDER/PRIVACY; do not activate Cloudflare without approval; [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md) |
-| RS-P04-03 | Persistent interview lifecycle | implemented | G-P2/P3/DB/POLICY, real application journey; [MVP-BE-BATCH-04.md](TEST_EVIDENCE/MVP-BE-BATCH-04.md), [MVP-BE-BATCH-05.md](TEST_EVIDENCE/MVP-BE-BATCH-05.md) |
-| RS-P04-04 | Private generation, provenance and provider consent | partial | G-PRIVACY and owner decisions O-04/05/12; [MVP-BE-BATCH-05.md](TEST_EVIDENCE/MVP-BE-BATCH-05.md), [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md) |
+| RS-P04-03 | Persistent interview lifecycle | implemented | Owner O-09/O-10/O-11 principles approved; fixed-clock Q1 guard hardened; versioned pause/refund resolver and accepted G-P2/P3/DB integration outstanding; [MVP-BE-BATCH-04.md](TEST_EVIDENCE/MVP-BE-BATCH-04.md), [MVP-BE-BATCH-05.md](TEST_EVIDENCE/MVP-BE-BATCH-05.md), [BATCH1-OWNER-POLICY-01.md](TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md) |
+| RS-P04-04 | Private generation, provenance and provider consent | partial | O-05/O-12 principles approved; actual provider privacy, exact consent text/classes/retention and durable authority/drain integration outstanding; [MVP-BE-BATCH-05.md](TEST_EVIDENCE/MVP-BE-BATCH-05.md), [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md), [BATCH1-OWNER-POLICY-01.md](TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md) |
 | RS-P04-05 | Real adaptive interview planning and dialogue | partial | G-PROVIDER/POLICY and approved runtime/contract integration; [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md), [MVP-AI-BATCH-05.md](TEST_EVIDENCE/MVP-AI-BATCH-05.md) |
-| RS-P04-06 | Authorized application AI composition | partial | O-01 through O-12 applicable gates; private runtime unmounted; [MVP-BE-BATCH-05.md](TEST_EVIDENCE/MVP-BE-BATCH-05.md), [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md) |
+| RS-P04-06 | Authorized application AI composition | partial | Seven product decisions recorded; exact recovery/migration, O-01/O-03/O-04/O-07/O-08, accepted prerequisites and actual runtime evidence outstanding; [MVP-BE-BATCH-05.md](TEST_EVIDENCE/MVP-BE-BATCH-05.md), [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md), [BATCH1-OWNER-POLICY-01.md](TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md) |
 | RS-P05-01 | Local voice adapters and asset provisioning | implemented | Native browser asset/cache/egress and license acceptance; [P5-VOICE-04.md](TEST_EVIDENCE/P5-VOICE-04.md), [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md) |
 | RS-P05-02 | Voice turn lifecycle and recovery | partial | Automatic submission lab-only; actual recognition/echo and authorized UI; [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md), [P5-VOICE-03.md](TEST_EVIDENCE/P5-VOICE-03.md) |
 | RS-P05-03 | Real authenticated 15-minute interview | partial | G-VOICE/PRIVACY/POLICY; resolve roadmap 5+ vs current two-follow-up cap before acceptance; [P45-INTEGRATION-BATCH.md](TEST_EVIDENCE/P45-INTEGRATION-BATCH.md) |

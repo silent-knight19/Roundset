@@ -43,8 +43,13 @@ export function publicationClock(state: InterviewClockState, decisionAt: Date, l
   if (state.status !== 'READY' || !state.readyExpiresAt || state.startedAt !== null ||
       state.effectiveDeadlineAt !== null || state.hardExpiryAt !== null) conflict();
   const now = ms(decisionAt);
-  if (now >= Math.min(ms(state.readyExpiresAt), ms(state.reservationExpiresAt),
-      ms(state.periodEndAt), ms(leaseUntil))) {
+  // The claim already reserves headroom, but publication must also enforce
+  // the original READY/reservation/month boundaries independently. A valid
+  // lease alone cannot establish that the business-effective start is lawful.
+  const originalCutoff = Math.min(ms(state.readyExpiresAt), ms(state.reservationExpiresAt),
+    ms(state.periodEndAt));
+  if (now >= ms(leaseUntil) || now >= originalCutoff ||
+      originalCutoff - now < P.startCutoffGuardMs) {
     throw new HttpError(409, 'RESERVATION_EXPIRED', 'Reservation expired');
   }
   const deadline = new Date(now + P.durationMs);
