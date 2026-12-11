@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js';
+import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js/index-native.js';
 import { readDocxXmlCandidate, type DocxXmlPart } from '../lib/interview/resumeDocxCandidate';
 import { extractDocxTextCandidate } from '../lib/interview/resumeDocxXmlCandidate';
 

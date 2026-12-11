@@ -1,4 +1,4 @@
-import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js';
+import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js/index-native.js';
 import { extractResumeCandidate } from '../lib/interview/resumeExtractionCandidate';
 
 const marker = 'ROUNDSET_P8_SYNTHETIC_REHEARSAL_ONLY';
