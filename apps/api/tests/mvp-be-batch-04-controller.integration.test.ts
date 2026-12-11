@@ -17,6 +17,8 @@ import { signAccessToken, verifyAccessToken } from '../src/modules/auth/session/
 import { RestrictedLocalInterviewCapability } from '../src/modules/interview/localCapability.js';
 import { Types } from 'mongoose';
 import { CodeSnapshotCandidate } from '../src/modules/interview/codeSnapshotCandidate.js';
+import { PersonalizationSourceLifecycleCandidate } from '../src/modules/personalization/sourceLifecycleCandidate.js';
+import { exportPhase8OwnedCandidate, purgePendingPhase8Candidate } from '../src/modules/personalization/phase8PrivacyCandidate.js';
 import { grantModel } from '../src/modules/entitlements/grants.js';
 import { assertNoUnhandledAccountData } from '../src/modules/auth/privacy/purge-domain-guard.js';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
@@ -273,8 +275,29 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code)).rejects.toThrow();
     await conn.db!.collection('codeSnapshotsCandidate').updateOne({ interviewId: id, revision: 2 }, { $set: { source: latest.source } });
     expect(await code.exportOwnedTurnCandidate(f.claims, exportScope)).toEqual(finalizedExport);
+    const sources = await PersonalizationSourceLifecycleCandidate.createReplicaFixture(conn, required);
+    const own = await sources.create(f.claims, { kind: 'RESUME', input: { extractedText: 'Redis private-synthetic-marker' } });
+    const foreignSource = await sources.create(foreign.claims, { kind: 'RESUME', input: { extractedText: 'JavaScript' } });
+    const exported = await exportPhase8OwnedCandidate(conn, required, code, sources, f.claims);
+    expect(exported).toMatchObject({ scope: 'PHASE8_DOMAINS_ONLY', codeTurns: [finalizedExport], summaries: [own] });
+    expect(JSON.stringify(exported)).not.toContain('private-synthetic-marker');
+    const foreignExport = await exportPhase8OwnedCandidate(conn, required, code, sources, foreign.claims);
+    expect(foreignExport).toMatchObject({ codeTurns: [], summaries: [foreignSource] });
+    await expect(purgePendingPhase8Candidate(conn, f.claims.sub, 'DISPOSABLE_PHASE8_PURGE_REHEARSAL')).rejects.toThrow();
     await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
     await expect(code.exportOwnedTurnCandidate(f.claims, exportScope)).rejects.toThrow();
+    await expect(exportPhase8OwnedCandidate(conn, required, code, sources, f.claims)).rejects.toThrow();
+    await expect(purgePendingPhase8Candidate(conn, f.claims.sub, 'DISPOSABLE_PHASE8_PURGE_REHEARSAL')).rejects.toThrow();
+    await getSessionModel(conn).updateMany({ userId: f.user._id }, { $set: { status: 'REVOKED', revokedAt: new Date(), revokedReason: 'ACCOUNT_DELETION' } });
+    const purged = await purgePendingPhase8Candidate(conn, f.claims.sub, 'DISPOSABLE_PHASE8_PURGE_REHEARSAL');
+    expect(purged).toEqual({ scope: 'PHASE8_DOMAINS_ONLY', accountPurged: false,
+      removed: { codeSubmissionsCandidate: 1, codeSnapshotsCandidate: 2, personalizationSourcesCandidate: 1 } });
+    expect((await purgePendingPhase8Candidate(conn, f.claims.sub, 'DISPOSABLE_PHASE8_PURGE_REHEARSAL')).removed)
+      .toEqual({ codeSubmissionsCandidate: 0, codeSnapshotsCandidate: 0, personalizationSourcesCandidate: 0 });
+    expect(await sources.exportOwned(foreign.claims)).toEqual([foreignSource]);
+    await assertNoUnhandledAccountData(conn, f.user._id, new Set(['codeSnapshotsCandidate', 'codeSubmissionsCandidate', 'personalizationSourcesCandidate']));
+    await expect(assertNoUnhandledAccountData(conn, f.user._id, new Set(['interviews']))).rejects.toThrow();
+    expect((await getUserModel(conn).findById(f.user._id).orFail()).accountStatus).toBe('PENDING_DELETION');
   }, 30000);
 
   it('concurrent create and start exactly once; post-start abort does not refund', async () => {

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Types, type ClientSession, type Connection } from 'mongoose';
 import { z } from 'zod';
 import { ResumeTextCandidateSchema, JdCandidateSchema, RepositoryCandidateSchema,
-  ResumeTextCandidateRequestSchema, JdCandidateRequestSchema, RepositoryCandidateRequestSchema } from '@roundset/contracts';
+  ResumeTextCandidateRequestSchema, JdCandidateRequestSchema, RepositoryCandidateRequestSchema,
+  PersonalizedPlanRequestSchema, InterviewDifficultySchema, InterviewInputModeSchema } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../../core/errors.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authorizationFence.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
@@ -10,6 +11,8 @@ import { runAuthTransaction } from '../auth/transaction.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
 import { PersonalizationTextCandidate, extractResumeMentions, suggestPracticeTopics } from './textCandidate.js';
 import type { RepositoryFixtureTransport } from './repositoryCandidate.js';
+import { allocatePersonalizedPlan } from './planCandidate.js';
+import { restrictedQuestion } from '../ai/rubrics/restricted.js';
 
 const COLLECTION = 'personalizationSourcesCandidate';
 const MAX_SOURCES = 12; // Disposable fixture resource bound, not a product quota.
@@ -70,6 +73,50 @@ export class PersonalizationSourceLifecycleCandidate {
     return new PersonalizationSourceLifecycleCandidate(conn, Object.freeze({ ...consent }), premium, previews);
   }
   private rows() { return this.check().collection<Stored>(COLLECTION); }
+  assertComposition(conn: Connection, consent: RequiredConsent) {
+    this.check();
+    if (conn !== this.conn || consent.policyId !== this.consent.policyId || consent.version !== this.consent.version)
+      throw unavailable();
+  }
+  /** Server-only question assembly rehearsal. Does not start an interview,
+   * consume credits, expose questions via preview, or authorize private AI
+   * sources. Selected historical summaries are not proof of skills or repo
+   * ownership. User-confirmed topic weights remain the explicit authority. */
+  async compileOwnedQuestionSet(claims: AccessTokenPayload, raw: unknown) {
+    this.check();
+    const request = z.object({ plan: PersonalizedPlanRequestSchema,
+      references: z.array(reference).min(1).max(3),
+      difficulty: InterviewDifficultySchema, mode: InterviewInputModeSchema }).strict().safeParse(raw);
+    if (!request.success || new Set(request.data.references.map(r => r.sourceId)).size !== request.data.references.length)
+      throw invalid();
+    const { plan, references, difficulty, mode } = request.data;
+    return runAuthTransaction(this.conn, async tx => {
+      const owner = await this.authorized(claims, tx, true);
+      const kinds = new Set<string>();
+      const resolved: z.infer<typeof reference>[] = [];
+      for (const ref of references) {
+        const doc = await this.rows().findOne({ userId: owner, ...ref }, { session: tx, maxTimeMS: 5000 });
+        if (!doc) throw missing();
+        const source = this.project(doc, owner);
+        if (kinds.has(source.summary.schemaVersion)) throw invalid();
+        kinds.add(source.summary.schemaVersion);
+        if (source.summary.schemaVersion === 'JdCandidate.v1' &&
+            (source.summary.role !== plan.role || source.summary.track !== plan.track)) throw invalid();
+        resolved.push({ sourceId: source.sourceId, revision: source.revision });
+      }
+      const preview = allocatePersonalizedPlan(plan);
+      const nextOrdinal = new Map<string, number>();
+      const questions = preview.slots.map(slot => {
+        const ordinal = nextOrdinal.get(slot.topic) ?? 0;
+        nextOrdinal.set(slot.topic, ordinal + 1);
+        const question = restrictedQuestion({ role: plan.role, track: plan.track, topic: slot.topic,
+          difficulty, mode, durationMinutes: preview.durationMinutes }, ordinal);
+        return { ordinal: slot.ordinal, topic: slot.topic, question };
+      });
+      return { schemaVersion: 'PersonalizedQuestionSetRehearsal.v1' as const,
+        references: resolved, plan: preview, questions, provider: 'NONE' as const, runtimeActivated: false as const };
+    });
+  }
   private async authorized(claims: AccessTokenPayload, tx: ClientSession, processing: boolean) {
     if (processing) await this.premium.requirePremium(claims, tx);
     await fenceAuthorizedMutation(this.conn, claims, tx, processing ? this.consent : null);
@@ -123,15 +170,17 @@ export class PersonalizationSourceLifecycleCandidate {
    * persisted export copy. This is a source-domain export, not account export. */
   async exportOwned(claims: AccessTokenPayload): Promise<Source[]> {
     this.check();
-    return runAuthTransaction(this.conn, async tx => {
-      const owner = await this.authorized(claims, tx, false);
-      const docs = await this.rows().find({ userId: owner }, { session: tx, maxTimeMS: 5000 })
-        .sort({ sourceId: 1 }).limit(MAX_SOURCES + 1).toArray();
-      if (docs.length > MAX_SOURCES) throw unavailable();
-      const result = docs.map(doc => this.project(doc, owner));
-      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 64 * 1024) throw unavailable();
-      return result;
-    });
+    return runAuthTransaction(this.conn, tx => this.exportOwnedInTransaction(claims, tx));
+  }
+  async exportOwnedInTransaction(claims: AccessTokenPayload, tx: ClientSession): Promise<Source[]> {
+    this.check();
+    const owner = await this.authorized(claims, tx, false);
+    const docs = await this.rows().find({ userId: owner }, { session: tx, maxTimeMS: 5000 })
+      .sort({ sourceId: 1 }).limit(MAX_SOURCES + 1).toArray();
+    if (docs.length > MAX_SOURCES) throw unavailable();
+    const result = docs.map(doc => this.project(doc, owner));
+    if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 64 * 1024) throw unavailable();
+    return result;
   }
   /** Owner deletion of one independent summary. No attached interview or
    * provider references exist; no account purge/retention claim. No-op for
