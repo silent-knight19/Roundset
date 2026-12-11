@@ -11,6 +11,8 @@ import type { AccessTokenPayload } from '../auth/session/types.js';
 import { IntegrityService } from '../integrity/service.js';
 import { InterviewStore } from './store.js';
 import { describeStaticCode } from './staticCodeCandidate.js';
+import { reviewCodeCues } from './codeReviewCandidate.js';
+import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
 
 const collectionName = 'codeSnapshotsCandidate';
 const submissionsName = 'codeSubmissionsCandidate';
@@ -41,7 +43,8 @@ function project(raw: unknown): CodeCandidateSnapshot {
  * P2 writes serialize same-owner controller operations and consent withdrawal. */
 export class CodeSnapshotCandidate {
   private constructor(private readonly conn: Connection, private readonly consent: RequiredConsent,
-    private readonly interviews: InterviewStore, private readonly integrity: IntegrityService) {}
+    private readonly interviews: InterviewStore, private readonly integrity: IntegrityService,
+    private readonly reviewPremium?: Phase3EntitlementCandidate) {}
   private check() {
     if (process.env.NODE_ENV !== 'test' || this.conn.name !== 'roundset_test' ||
         this.conn.host !== '127.0.0.1' || this.conn.readyState !== 1 || !this.conn.db) throw unavailable();
@@ -74,6 +77,14 @@ export class CodeSnapshotCandidate {
         submissionIndexes.some(i => i.expireAfterSeconds !== undefined || (i.unique && i.name !== '_id_' &&
           JSON.stringify(i.key) !== JSON.stringify(submissionIndex)))) throw unavailable();
     return new CodeSnapshotCandidate(conn, Object.freeze({ ...consent }), interviews, integrity);
+  }
+  /** Explicitly separate review composition. Existing save/recovery callers
+   * do not acquire an entitlement dependency or review authority. */
+  static async createReviewFixture(conn: Connection, consent: RequiredConsent) {
+    const fixture = await this.createReplicaFixture(conn, consent);
+    const premium = new Phase3EntitlementCandidate(conn);
+    await premium.initialize();
+    return new CodeSnapshotCandidate(conn, fixture.consent, fixture.interviews, fixture.integrity, premium);
   }
   private rows() { return this.check().collection<Stored>(collectionName); }
   private submissions() { return this.check().collection<StoredSubmission>(submissionsName); }
@@ -155,6 +166,22 @@ export class CodeSnapshotCandidate {
       const result = await this.verifyFinalized(claims.sub, interviewId, turnId, tx);
       if (!result) throw conflict();
       return describeStaticCode(result.snapshot);
+    });
+  }
+  /** Internal premium review port: no HTTP exposure, source transfer or AI.
+   * Authority and exact immutable submission are checked in the same transaction. */
+  async completedReviewCandidate(claims: AccessTokenPayload, interviewId: string, turnId: string) {
+    this.check();
+    const premium = this.reviewPremium;
+    if (!premium) throw unavailable();
+    return runAuthTransaction(this.conn, async tx => {
+      await premium.requirePremium(claims, tx);
+      await fenceAuthorizedMutation(this.conn, claims, tx, this.consent);
+      const row = await this.interviews.get(claims.sub, interviewId, tx);
+      if (row.status !== 'COMPLETED' || row.slotActive || row.claim || row.generationNeeded) throw conflict();
+      const result = await this.verifyFinalized(claims.sub, interviewId, turnId, tx);
+      if (!result) throw conflict();
+      return reviewCodeCues(result.snapshot);
     });
   }
   private async current(claims: AccessTokenPayload, interviewId: string, input: ReadCodeCandidate, tx: ClientSession) {

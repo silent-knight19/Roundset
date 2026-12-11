@@ -17,6 +17,7 @@ import { signAccessToken, verifyAccessToken } from '../src/modules/auth/session/
 import { RestrictedLocalInterviewCapability } from '../src/modules/interview/localCapability.js';
 import { Types } from 'mongoose';
 import { CodeSnapshotCandidate } from '../src/modules/interview/codeSnapshotCandidate.js';
+import { grantModel } from '../src/modules/entitlements/grants.js';
 import { assertNoUnhandledAccountData } from '../src/modules/auth/privacy/purge-domain-guard.js';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
 import type { InterviewFixtureProvider } from '../src/modules/interview/fixtureGeneration.js';
@@ -195,7 +196,7 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     const state = started.interview, q = state.currentQuestion!;
     const code = await CodeSnapshotCandidate.createReplicaFixture(conn, required);
     const input = { questionId: q.questionId, turnId: q.turnId, expectedSequence: state.publicSequence };
-    const source = 'class Synthetic {\n  // review fixture\n}\n';
+    const source = 'class Synthetic {\n  void run() { for (;;) break; }\n}\n';
     const first = await code.save(f.claims, id, { ...input, expectedRevision: 0, language: 'JAVA', source });
     const latest = await code.save(f.claims, id, { ...input, expectedRevision: first.revision, language: 'JAVA', source: source + '// revision 2' });
     const answer = { questionId: q.questionId, expectedSequence: state.publicSequence,
@@ -230,10 +231,28 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
       execution: 'NOT_EXECUTED', correctness: 'NOT_ASSESSED', complexity: 'NOT_ASSESSED' });
     expect(JSON.stringify(facts)).not.toContain(latest.source);
     await expect(code.completedStaticReview(foreign.claims, id, q.turnId)).rejects.toThrow();
+    await expect(code.completedReviewCandidate(f.claims, id, q.turnId)).rejects.toThrow();
+    const review = await CodeSnapshotCandidate.createReviewFixture(conn, required);
+    await expect(review.completedReviewCandidate(f.claims, id, q.turnId)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    const grants = grantModel(conn);
+    const grant = await grants.create({ userId: f.user._id, grantId: randomUUID(), plan: 'VIP',
+      startsAt: new Date(), endsAt: null, revokedAt: null });
+    await grants.create({ userId: foreign.user._id, grantId: randomUUID(), plan: 'VIP',
+      startsAt: new Date(), endsAt: null, revokedAt: null });
+    const assessment = await review.completedReviewCandidate(f.claims, id, q.turnId);
+    expect(assessment).toMatchObject({ sourceRevision: 2, language: 'JAVA', lineCount: 4,
+      execution: 'NOT_EXECUTED', correctness: 'NOT_ASSESSED', complexity: 'NOT_ASSESSED',
+      approach: 'NOT_ASSESSED', ai: 'NOT_RUN', cues: [{ kind: 'LOOP_TOKEN', line: 2 }] });
+    expect(JSON.stringify(assessment)).not.toContain(latest.source);
+    await expect(review.completedReviewCandidate(foreign.claims, id, q.turnId)).rejects.toThrow();
+    await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
+    await expect(review.completedReviewCandidate(f.claims, id, q.turnId)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: null } });
     await expect(assertNoUnhandledAccountData(conn, f.user._id, new Set(['codeSubmissionsCandidate']))).rejects.toThrow();
     // Tamper in a disposable database only: no review from unverified source.
     await conn.db!.collection('codeSnapshotsCandidate').updateOne({ interviewId: id, revision: 2 }, { $set: { source: 'changed after submission' } });
     await expect(code.completedStaticReview(f.claims, id, q.turnId)).rejects.toThrow();
+    await expect(review.completedReviewCandidate(f.claims, id, q.turnId)).rejects.toThrow();
     await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code)).rejects.toThrow();
   }, 30000);
 
