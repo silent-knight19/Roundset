@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "scopeVersion": "1.0",
-  "reconciledAgainst": "3527fbaed40a0638d2a54e2f8fc28b183c3d703f",
+  "reconciledAgainst": "293219f37c713507013be7441d288a6c79d2457f",
   "phases": [
     {
       "id": 0,
@@ -256,9 +256,10 @@
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-04.md",
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
-        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md"
+        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
+        "docs/TEST_EVIDENCE/BATCH1-RECOVERY-CLOCK-01.md"
       ],
-      "blocker": "Owner O-09/O-10/O-11 principles approved; fixed-clock Q1 guard hardened; versioned pause/refund resolver and accepted G-P2/P3/DB integration outstanding"
+      "blocker": "V2 bounded recovery calculation implemented, V1 fixed-clock preserved; durable outage/CAS/refund migration and accepted G-P2/P3/DB integration outstanding"
     },
     {
       "id": "RS-P04-04",
@@ -294,9 +295,10 @@
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md"
+        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
+        "docs/TEST_EVIDENCE/BATCH1-RECOVERY-CLOCK-01.md"
       ],
-      "blocker": "Seven product decisions recorded; exact recovery/migration, O-01/O-03/O-04/O-07/O-08, accepted prerequisites and actual runtime evidence outstanding"
+      "blocker": "Owner policies and V2 clock calculation recorded; exact durable migration, O-01/O-03/O-04/O-07/O-08, accepted prerequisites and actual runtime evidence outstanding"
     },
     {
       "id": "RS-P05-01",

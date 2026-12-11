@@ -3,6 +3,7 @@ import { preflightExpiry, readyExpiry, startLease, publicationClock, resolveTerm
   assertAnswerWindow, projectSnapshot, projectHistory, type InterviewClockState } from '../src/modules/interview/lifecycle.js';
 import { operationDigest, advanceDomainKey, assertReplayDigest, classifyGeneration, assertLiveClaim,
   type GenerationState } from '../src/modules/interview/operations.js';
+import { resolveRecoveryClock, VERIFIED_RECOVERY_POLICY_V2 as V2, type RecoveryClockState, type OutageInterval } from '../src/modules/interview/recoveryClock.js';
 
 const t = new Date('2026-12-06T12:00:00Z');
 const at = (offset: number) => new Date(t.getTime() + offset);
@@ -81,5 +82,66 @@ describe('generation and replay policy', () => {
     expect(() => assertLiveClaim(state, { operationId: 'op', nonce: 'other', epoch: 1 }, t, at(5000))).toThrow();
     expect(classifyGeneration({ ...state, attemptsUsedTotal: 5 }, at(1000), at(5000))).toBe('RECOVERING');
     expect(classifyGeneration(state, at(5000), at(5000))).toBe('TERMINAL');
+  });
+});
+
+describe('versioned verified recovery clock', () => {
+  const start = t.getTime();
+  const base = start + 900_000;
+  const hard = base + 120_000;
+  const empty: RecoveryClockState = { version: 2, startedAtMs: start, effectiveDeadlineAtMs: base,
+    hardExpiryAtMs: hard, creditedPlatformPauseMs: 0, eligibleOutageIntervalUnion: [] };
+  const range = (a: number, b: number): OutageInterval => ({ startMs: start + a, endMs: start + b });
+  const persist = (result: ReturnType<typeof resolveRecoveryClock>): RecoveryClockState => ({
+    version: 2, startedAtMs: start, effectiveDeadlineAtMs: result.effectiveDeadlineAtMs,
+    hardExpiryAtMs: result.hardExpiryAtMs, creditedPlatformPauseMs: result.creditedPlatformPauseMs,
+    eligibleOutageIntervalUnion: result.eligibleOutageIntervalUnion,
+  });
+  it('preserves V1 fixed deadline and rejects pause evidence for V1', () => {
+    const v1: RecoveryClockState = { version: 1, startedAtMs: start, effectiveDeadlineAtMs: base, hardExpiryAtMs: base };
+    expect(resolveRecoveryClock(v1, base - 1).deadlineReached).toBe(false);
+    expect(resolveRecoveryClock(v1, base).deadlineReached).toBe(true);
+    expect(() => resolveRecoveryClock(v1, base, [range(0, 1)])).toThrow();
+  });
+  it('does not credit elapsed absence or unverified time', () => {
+    const result = resolveRecoveryClock(empty, base + 1);
+    expect(result.creditedPlatformPauseMs).toBe(0);
+    expect(result.deadlineReached).toBe(true);
+  });
+  it('deduplicates overlapping, adjacent, replayed and out-of-order evidence globally', () => {
+    const first = resolveRecoveryClock(empty, start + 70_000, [range(30_000, 50_000), range(10_000, 40_000)]);
+    expect(first.creditedPlatformPauseMs).toBe(40_000);
+    const second = resolveRecoveryClock(persist(first), start + 80_000,
+      [range(50_000, 60_000), range(10_000, 40_000), range(0, 10_000)]);
+    expect(second.newCreditMs).toBe(20_000);
+    expect(second.eligibleOutageIntervalUnion).toEqual([range(0, 60_000)]);
+    expect(resolveRecoveryClock(persist(second), start + 90_000, [range(0, 60_000)]).newCreditMs).toBe(0);
+  });
+  it('clips at start and immutable hard expiry and never exceeds 120 seconds', () => {
+    const result = resolveRecoveryClock(empty, hard, [range(-10_000, 200_000), range(800_000, 1_020_000)]);
+    expect(result.creditedPlatformPauseMs).toBe(V2.maxPlatformPauseMs);
+    expect(result.effectiveDeadlineAtMs).toBe(hard);
+    expect(result.deadlineReached).toBe(true);
+  });
+  it('clips otherwise valid evidence at hard expiry when observed later', () => {
+    const result = resolveRecoveryClock(empty, hard + 60_000, [range(800_000, 1_060_000)]);
+    expect(result.eligibleOutageIntervalUnion).toEqual([range(800_000, 1_020_000)]);
+    expect(result.effectiveDeadlineAtMs).toBe(hard);
+  });
+  it('never revives an expired clock with unrelated late evidence', () => {
+    expect(resolveRecoveryClock(empty, hard, [range(900_000, 950_000)]).newCreditMs).toBe(0);
+    const bridged = resolveRecoveryClock(empty, hard, [range(920_000, 970_000), range(850_000, 900_000)]);
+    expect(bridged.creditedPlatformPauseMs).toBe(100_000);
+    expect(bridged.effectiveDeadlineAtMs).toBe(base + 100_000);
+  });
+  it('rejects future, reversed, oversized and inconsistent persisted evidence', () => {
+    const now = start + 200_000;
+    for (const bad of [[range(5, 4)], [range(0, 200_001)], [{ startMs: NaN, endMs: now }],
+      Array.from({ length: 129 }, () => range(0, 1))]) {
+      expect(() => resolveRecoveryClock(empty, now, bad)).toThrow();
+    }
+    expect(() => resolveRecoveryClock({ ...empty, creditedPlatformPauseMs: 1, effectiveDeadlineAtMs: base + 1 }, now)).toThrow();
+    expect(() => resolveRecoveryClock({ ...empty, creditedPlatformPauseMs: 20, effectiveDeadlineAtMs: base + 20,
+      eligibleOutageIntervalUnion: [range(0, 10), range(10, 20)] }, now)).toThrow();
   });
 });
