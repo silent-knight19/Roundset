@@ -30,3 +30,7 @@ Requires existing ROUNDSET_GROQ_BENCHMARK_ENABLED and ROUNDSET_GROQ_SYNTHETIC_EN
 
 ## Explicit release blockers
 G-PROVIDER: current model/account free-tier limits, measured lifecycle/quality and durable budget settings. G-PRIVACY: owner-approved provider data controls, separate transcript/provider and browser speech vendor consent, source scopes, export/deletion/purge and post-permit withdrawal. G-POLICY: approved runtime/duration/credit/recovery and route activation. G-VOICE: pinned browser assets/license review; Kokoro 1.2.1 browser voice fetch/cache behavior is not proven to use the local staged pack; no network/CSP workaround. Real Chrome microphone/headset/speaker test, device removal, long pause, native restart, permission revoke, disconnect/reconnect, explicit correction, latency and memory measurements. Existing local runtime deliberately denies new processing; no production acceptance. Do not mark Phase 4 or 5 complete simply because this PR merges.
+
+## Current consolidated activation checkpoint
+
+See [BATCH1-EXTERNAL-VALIDATION](BATCH1-EXTERNAL-VALIDATION.md) for recovered native CI evidence, exact review-candidate inventory, current CI remediation and the single owner-side evidence handoff. Do not repeat the existing prototype or re-request previously approved policy principles. No private runtime activated.
