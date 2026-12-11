@@ -58,25 +58,27 @@ export function createEntitlementRouter(options: { allowedOrigin: string; admiss
       } finally { active--; }
     } catch (error) { next(error instanceof HttpError ? error : new ServiceUnavailableError('Entitlement unavailable')); }
   });
-  router.get('/entitlements/me/v2', (req, res, next) => {
-    res.setHeader('Cache-Control', 'no-store');
-    if (req.headers['sec-fetch-site'] === 'cross-site' ||
-        (req.headers.origin !== undefined && req.headers.origin !== options.allowedOrigin)) {
-      return next(new HttpError(403, 'FORBIDDEN', 'Forbidden origin'));
-    }
-    next();
-  }, createFloodShedderMiddleware(options.admission), subnetLimit, async (req, res, next) => {
-    try {
-      if (!InterviewEmptyQuerySchema.safeParse(req.query).success) throw new InvalidInputError('Invalid entitlement request');
-      if (!options.services?.lookupV2 || active >= 4) throw new ServiceUnavailableError('Entitlement unavailable');
-      active++;
+  if (options.services?.lookupV2) {
+    router.get('/entitlements/me/v2', (req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.headers['sec-fetch-site'] === 'cross-site' ||
+          (req.headers.origin !== undefined && req.headers.origin !== options.allowedOrigin)) {
+        return next(new HttpError(403, 'FORBIDDEN', 'Forbidden origin'));
+      }
+      next();
+    }, createFloodShedderMiddleware(options.admission), subnetLimit, async (req, res, next) => {
       try {
-        await options.services.assertReady();
-        const claims = await options.services.authenticate(req.headers.authorization);
-        const data = await options.services.lookupV2(claims);
-        res.json(GetEntitlementV2ResponseSchema.parse({ data: { ...data, candidateOnly: true }, meta: { requestId: getRequestId(res, req) } }));
-      } finally { active--; }
-    } catch (error) { next(error instanceof HttpError ? error : new ServiceUnavailableError('Entitlement unavailable')); }
-  });
+        if (!InterviewEmptyQuerySchema.safeParse(req.query).success) throw new InvalidInputError('Invalid entitlement request');
+        if (!options.services?.lookupV2 || active >= 4) throw new ServiceUnavailableError('Entitlement unavailable');
+        active++;
+        try {
+          await options.services.assertReady();
+          const claims = await options.services.authenticate(req.headers.authorization);
+          const data = await options.services.lookupV2(claims);
+          res.json(GetEntitlementV2ResponseSchema.parse({ data: { ...data, candidateOnly: true }, meta: { requestId: getRequestId(res, req) } }));
+        } finally { active--; }
+      } catch (error) { next(error instanceof HttpError ? error : new ServiceUnavailableError('Entitlement unavailable')); }
+    });
+  }
   return router;
 }

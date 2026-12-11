@@ -204,11 +204,13 @@ export class SandboxBillingService {
     }
     const event = SandboxWebhookEventSchema.safeParse(parsedJson);
     if (!event.success) throw new HttpError(400, 'INVALID_INPUT', 'Invalid webhook payload');
+    const eventId = String(event.data.eventId);
+    const transactionId = String(event.data.transactionId);
 
-    const seen = await this.models.webhooks.findOne({ eventId: event.data.eventId }).lean().exec();
+    const seen = await this.models.webhooks.findOne({ eventId: { $eq: eventId } }).lean().exec();
     if (seen) return { accepted: true, duplicate: true };
 
-    const tx = await this.models.tx.findOne({ transactionId: event.data.transactionId }).exec();
+    const tx = await this.models.tx.findOne({ transactionId: { $eq: transactionId } }).exec();
     if (!tx) throw new NotFoundError('Transaction not found');
 
     const now = this.now();

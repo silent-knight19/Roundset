@@ -288,7 +288,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           const assertReady = passwordAuth.assertReady;
 
           await entitlements.initialize();
-          const evaluations = await DurableEvaluationStore.create(mongoose.connection);
+          const evaluations = await DurableEvaluationStore.createProduction(mongoose.connection);
           const interviews = await PersistentInterviewFixture.createProduction(
             mongoose.connection,
             consent,

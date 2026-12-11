@@ -72,7 +72,7 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
     const stepUp = passwordAuth.createStepUp();
     const entitlements = new EntitlementService(conn);
     await entitlements.initialize();
-    const evaluations = await DurableEvaluationStore.create(conn);
+    const evaluations = await DurableEvaluationStore.createProduction(conn);
     const consent = { policyId: env.POLICY_ID, version: env.POLICY_CONSENT_VERSION };
     const interviews = await PersistentInterviewFixture.createProduction(
       conn,
