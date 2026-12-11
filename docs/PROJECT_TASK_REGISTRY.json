@@ -168,7 +168,7 @@
         "docs/TEST_EVIDENCE/P2-AUTH-04b-OFFLINE.md",
         "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
       ],
-      "blocker": "Brevo runtime wired and Argon2id memory measured (64.47 MiB RSS delta); live Brevo key/delivery, live Firebase Google Chrome OAuth and Chrome remote-debugging E2E remain unverified"
+      "blocker": "Resend runtime wired and Argon2id memory measured (64.47 MiB RSS delta); live Resend key/delivery, live Firebase Google Chrome OAuth and Chrome remote-debugging E2E remain unverified"
     },
     {
       "id": "RS-P02-03",

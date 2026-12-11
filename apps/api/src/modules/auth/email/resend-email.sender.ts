@@ -3,13 +3,19 @@ import { performance } from 'node:perf_hooks';
 import { EmailNormalizedSchema, OtpCodeSchema } from '@roundset/contracts';
 import { z } from 'zod';
 import type { IEmailSendBudget } from '../../identity/models/email-send-budget.model.js';
-import { BudgetedEmailSender } from './budgeted-email.sender.js';
+import { BudgetedEmailSender, type EmailDailyCaps } from './budgeted-email.sender.js';
 import type { EmailPurpose, EmailSender, EmailSendRequest, EmailSendOutcome } from './types.js';
 
-const ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
+const ENDPOINT = 'https://api.resend.com/emails';
 const DEADLINE_MS = 5_000;
 const MAX_IN_FLIGHT = 2;
 const MAX_RESPONSE_BYTES = 4096;
+
+/**
+ * Resend free tier allows 100 emails/day (3,000/month).
+ * Reserve 60 general + 20 recovery = 80/day conservative ceiling with 20/day margin.
+ */
+export const RESEND_FREE_TIER_CAPS: EmailDailyCaps = { general: 60, recovery: 20 };
 
 const subjects: Record<EmailPurpose, string> = {
   REGISTER_VERIFY: 'Verify your Roundset email',
@@ -23,10 +29,10 @@ const configSchema = z.object({
 }).strict();
 
 function failure(failureCode: string): EmailSendOutcome {
-  return { accepted: false, provider: 'brevo', failureCode };
+  return { accepted: false, provider: 'resend', failureCode };
 }
 
-const acceptedResponse = z.object({ messageId: z.string().min(1).max(512) });
+const acceptedResponse = z.object({ id: z.string().min(1).max(512) });
 
 /** Bound provider response bytes; never surface its body or message ID. */
 async function readAcceptance(response: Response): Promise<boolean> {
@@ -55,8 +61,8 @@ async function readAcceptance(response: Response): Promise<boolean> {
 }
 
 /** Private transport: callers can obtain only a budgeted sender, not raw sends. */
-class BrevoTransport implements EmailSender {
-  readonly providerName = 'brevo' as const;
+class ResendTransport implements EmailSender {
+  readonly providerName = 'resend' as const;
   constructor(
     private readonly config: z.infer<typeof configSchema>,
     private readonly transport: typeof fetch,
@@ -82,19 +88,19 @@ class BrevoTransport implements EmailSender {
         redirect: 'error',
         signal: this.signal,
         headers: {
-          'api-key': this.config.apiKey,
+          authorization: `Bearer ${this.config.apiKey}`,
           'content-type': 'application/json',
           accept: 'application/json',
         },
         body: JSON.stringify({
-          sender: { name: 'Roundset', email: this.config.senderEmail },
-          to: [{ email: recipient.data }],
+          from: `Roundset <${this.config.senderEmail}>`,
+          to: [recipient.data],
           subject: subjects[input.purpose],
-          textContent: 'Your Roundset verification code is ' + code.data +
+          text: 'Your Roundset verification code is ' + code.data +
             '. It expires in 5 minutes. If you did not request this, ignore this email.',
         }),
       });
-      if (response.status !== 201) {
+      if (response.status !== 200) {
         await response.body?.cancel().catch(() => undefined);
         if (response.status === 429) return failure('EMAIL_PROVIDER_RATE_LIMITED');
         if (response.status === 401 || response.status === 403) return failure('EMAIL_PROVIDER_UNAVAILABLE');
@@ -103,22 +109,22 @@ class BrevoTransport implements EmailSender {
       if (!(await readAcceptance(response))) return failure('EMAIL_PROVIDER_UNCONFIRMED');
       if (this.signal.aborted || performance.now() >= this.deadline) return failure('EMAIL_PROVIDER_UNCONFIRMED');
       // Provider acceptance is NOT inbox delivery. Do not retain provider metadata.
-      return { accepted: true, provider: 'brevo' };
+      return { accepted: true, provider: 'resend' };
     } catch {
       return failure('EMAIL_PROVIDER_UNCONFIRMED');
     }
   }
 }
 
-export interface BrevoSenderOptions {
+export interface ResendSenderOptions {
   /** Server-only configuration. Never from request bodies or browser storage. */
   apiKey: string;
   senderEmail: string;
   budgetModel: Model<IEmailSendBudget>;
   /**
    * Trusted, account-global release/readiness gate supplied by the integrator.
-   * Must remain false until free sender, reset boundary, allowance and inbox
-   * evidence are approved. Not a user-controlled opt-in or account lookup.
+   * Must remain false until verified sender domain, reset boundary, allowance
+   * and inbox evidence are approved. Not a user-controlled opt-in.
    */
   accountReady: () => boolean;
   transport?: typeof fetch;
@@ -126,19 +132,19 @@ export interface BrevoSenderOptions {
 }
 
 /**
- * Offline A04b adapter candidate. No server wiring or live opt-in exists.
- * Every actual attempt spends the existing durable UTC-day quota first.
+ * Resend HTTPS API email sender (free tier: 3,000/month, 100/day).
+ * Every actual attempt spends the durable UTC-day quota first (60 general + 20 recovery).
  * Two slots bound both DB and network work. A timed-out operation retains
  * its slot until actual settlement, so timeouts cannot create unbounded work.
  */
-export function createBrevoEmailSender(options: BrevoSenderOptions): EmailSender {
+export function createResendEmailSender(options: ResendSenderOptions): EmailSender {
   const parsed = configSchema.safeParse({ apiKey: options.apiKey, senderEmail: options.senderEmail });
-  if (!parsed.success) throw new Error('Invalid Brevo server configuration');
+  if (!parsed.success) throw new Error('Invalid Resend server configuration');
   const config = parsed.data;
   const transport = options.transport ?? fetch;
   let active = 0;
   return {
-    providerName: 'brevo',
+    providerName: 'resend',
     async sendOtpEmail(input) {
       try {
         if (!options.accountReady()) return failure('EMAIL_PROVIDER_UNAVAILABLE');
@@ -153,7 +159,10 @@ export function createBrevoEmailSender(options: BrevoSenderOptions): EmailSender
       const controller = new AbortController();
       const deadline = performance.now() + DEADLINE_MS;
       const budgeted = new BudgetedEmailSender(
-        options.budgetModel, new BrevoTransport(config, transport, controller.signal, deadline, options.accountReady), options.now,
+        options.budgetModel,
+        new ResendTransport(config, transport, controller.signal, deadline, options.accountReady),
+        options.now,
+        RESEND_FREE_TIER_CAPS,
       );
       const work = Promise.resolve().then(() => budgeted.sendOtpEmail(request))
         .then(outcome => performance.now() < deadline && !controller.signal.aborted ? outcome : failure('EMAIL_PROVIDER_UNCONFIRMED'))

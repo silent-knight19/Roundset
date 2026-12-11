@@ -42,14 +42,14 @@ export function createPasswordAuthRuntime(options: {
 }): PasswordAuthRuntime {
   const { config, connection, keyring } = options;
   const mockMode = isIsolatedMockAuthConfig(config) && options.emailSender.providerName === 'mock';
-  const liveBrevoMode =
+  const liveResendMode =
     !config.AUTH_DEV_MOCK_EMAIL &&
-    config.EMAIL_PROVIDER === 'brevo' &&
+    config.EMAIL_PROVIDER === 'resend' &&
     config.EMAIL_PROVIDER_LIVE_READY &&
     !config.MOCK_DATABASE &&
-    options.emailSender.providerName === 'brevo';
-  if (!mockMode && !liveBrevoMode) {
-    throw new Error('Password authentication runtime requires local real-database/mock-email mode or live-ready Brevo mode');
+    options.emailSender.providerName === 'resend';
+  if (!mockMode && !liveResendMode) {
+    throw new Error('Password authentication runtime requires local real-database/mock-email mode or live-ready Resend mode');
   }
   const hmacSecret = config.AUTH_CHALLENGE_HMAC_KEY;
   if (!hmacSecret) throw new Error('AUTH_CHALLENGE_HMAC_KEY is required');
@@ -58,7 +58,7 @@ export function createPasswordAuthRuntime(options: {
   const rateLimits = new AuthRateLimitService({
     rateLimitModel: getAuthRateLimitModel(connection), hmacSecret,
   });
-  const emailSender = options.emailSender.providerName === 'brevo'
+  const emailSender = options.emailSender.providerName === 'resend'
     ? options.emailSender
     : new BudgetedEmailSender(getEmailSendBudgetModel(connection), options.emailSender);
   const pending = new PendingRegistrationService({

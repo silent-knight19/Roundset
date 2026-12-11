@@ -89,7 +89,7 @@ All Phase 1 foundational engineering tasks (`P1-FND-01` through `P1-FND-08`) hav
 - [ ] P2-AUTH-06 Phone OTP provider mock and optional real SMS integration.
 - [ ] P2-AUTH-07 Account linking, profile/privacy/reauth, security tests.
 
-**Phase 2 closure execution addendum (2026-12-11):** Wired Brevo email runtime (`env.ts`, `password/runtime.ts`, `server.ts`), integrated Phone Verification UI into `AccountSettingsPage`, ran all 4 disposable MongoDB 8.0 replica-set integration suites (`85/85` passed), and measured Argon2id RSS/latency (`64.47 MiB` delta, `80.59 ms` hash). See [PHASE_02_FINAL_CLOSURE.md](TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md) for remaining Atlas M0, live Brevo/Firebase, Chrome E2E, approved consent text, and independent acceptance blockers.
+**Phase 2 closure execution addendum (2026-12-11):** Replaced Brevo with Resend and wired Resend email runtime (`env.ts`, `password/runtime.ts`, `server.ts`), integrated Phone Verification UI into `AccountSettingsPage`, ran all 4 disposable MongoDB 8.0 replica-set integration suites (`85/85` passed), and measured Argon2id RSS/latency (`64.47 MiB` delta, `80.59 ms` hash). See [PHASE_02_FINAL_CLOSURE.md](TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md) for remaining Atlas M0, live Resend/Firebase, Chrome E2E, approved consent text, and independent acceptance blockers.
 
 ## Phase 3 — Entitlement and quotas
 

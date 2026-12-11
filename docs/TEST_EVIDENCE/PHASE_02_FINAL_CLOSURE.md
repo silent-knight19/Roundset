@@ -7,10 +7,11 @@
 ## 1. Implementation & Integration Changes
 
 ### Backend (`apps/api`)
-- **Brevo email runtime wiring** (`apps/api/src/config/env.ts`, `apps/api/src/modules/auth/email/index.ts`, `apps/api/src/modules/auth/password/runtime.ts`, `apps/api/src/server.ts`):
-  - Added validated `EMAIL_PROVIDER` (`'mock' | 'brevo'`, default `'mock'`), `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, and `EMAIL_PROVIDER_LIVE_READY` (`false` by default) to `EnvSchema`.
-  - Enforced fail-closed production guards: `EMAIL_PROVIDER=mock` is forbidden when `NODE_ENV=production`; `EMAIL_PROVIDER_LIVE_READY=true` requires `EMAIL_PROVIDER=brevo`, non-placeholder `BREVO_API_KEY` and `BREVO_SENDER_EMAIL`, and `AUTH_CHALLENGE_HMAC_KEY`.
-  - Updated `createPasswordAuthRuntime` and `startServer` to wire `createBrevoEmailSender` (with `BudgetedEmailSender` enforcing 180 general / 60 recovery UTC-day caps) when live Brevo readiness is configured, while preserving isolated `MockEmailSender` in `AUTH_DEV_MOCK_EMAIL` local mode.
+- **Resend email runtime wiring** (`apps/api/src/config/env.ts`, `apps/api/src/modules/auth/email/index.ts`, `apps/api/src/modules/auth/email/resend-email.sender.ts`, `apps/api/src/modules/auth/email/budgeted-email.sender.ts`, `apps/api/src/modules/auth/email/types.ts`, `apps/api/src/modules/auth/password/runtime.ts`, `apps/api/src/server.ts`, `.env.example`):
+  - Replaced Brevo with Resend (`https://api.resend.com/emails`, `RESEND_FREE_TIER_CAPS = { general: 60, recovery: 20 }`).
+  - Added validated `EMAIL_PROVIDER` (`'mock' | 'resend'`, default `'mock'`), `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, and `EMAIL_PROVIDER_LIVE_READY` (`false` by default) to `EnvSchema`.
+  - Enforced fail-closed production guards: `EMAIL_PROVIDER=mock` is forbidden when `NODE_ENV=production`; `EMAIL_PROVIDER_LIVE_READY=true` requires `EMAIL_PROVIDER=resend`, non-placeholder `RESEND_API_KEY` and `RESEND_FROM_EMAIL`, and `AUTH_CHALLENGE_HMAC_KEY`.
+  - Updated `createPasswordAuthRuntime` and `startServer` to wire `createResendEmailSender` (with `BudgetedEmailSender`) when live Resend readiness is configured, while preserving isolated `MockEmailSender` in `AUTH_DEV_MOCK_EMAIL` local mode.
 
 ### Frontend (`apps/web`)
 - **Phone verification UI integration** (`apps/web/src/lib/auth/authClient.ts`, `apps/web/src/pages/AccountSettingsPage.tsx`, `apps/web/src/tests/explicitIdentityFlows.test.tsx`):
@@ -18,7 +19,7 @@
   - Added Phone Verification section to `AccountSettingsPage` showing `phoneVerifiedAt` status, E.164 input, OTP verification step, and explicit disclosure that mock SMS is used in local development and real SMS delivery is disabled without separate authorization.
 
 ### Tests Added
-- `apps/api/tests/brevo-email.test.ts`: Added 3 environment-validation tests for `EMAIL_PROVIDER_LIVE_READY`, `EMAIL_PROVIDER=mock` production rejection, and valid live Brevo configuration (27/27 tests passing).
+- `apps/api/tests/resend-email.test.ts`: Added 24 Resend transport/budget tests and 3 environment-validation tests for `EMAIL_PROVIDER_LIVE_READY`, `EMAIL_PROVIDER=mock` production rejection, and valid live Resend configuration (27/27 tests passing).
 - `apps/web/src/tests/explicitIdentityFlows.test.tsx`: Added mock phone verification start/verify flow test (40/40 tests passing).
 
 ## 2. Verification & Measured Evidence
@@ -40,7 +41,7 @@
 ## 3. Genuine Remaining Blockers & Governance Gates
 
 1. **MongoDB Atlas M0 (`batch1-atlas-transactions.integration.test.ts`)**: `beforeAll` failed with `Atlas test initialization failed; verify dedicated empty DB, scoped access, TLS and index permissions` against `roundset_batch1_test` (1 target-guard test passed, 7 live Atlas tests skipped, exit `1`). Requires owner IP allowlist / scoped DB user permissions on `roundset_batch1_test`.
-2. **Live Brevo Delivery**: Local `.env` does not contain a live `BREVO_API_KEY` or verified `BREVO_SENDER_EMAIL` (and a prior request on another branch replaced Brevo with Resend placeholder config in `.env`). Real Brevo registration/reset delivery and free-tier allowance reset remain unverified.
+2. **Live Resend Delivery**: Local `.env` contains placeholder `RESEND_API_KEY` (`re_placeholder_resend_api_key`) and `RESEND_FROM_EMAIL` (`no-reply@example.test`) with `EMAIL_PROVIDER_LIVE_READY=false`. Real Resend registration/reset delivery and free-tier allowance reset remain unverified.
 3. **Live Firebase Google Chrome OAuth & Browser E2E**: Local `.env` has placeholder `FIREBASE_PROJECT_ID`, and `chrome_devtools` MCP could not connect (`DevToolsActivePort` missing; Chrome remote debugging not enabled, no Playwright installed). Live Google sign-in and interactive Chrome journeys remain unverified.
 4. **Approved Policy Wording & Firebase Deletion Settlement**: `apps/web/src/lib/auth/consentPolicy.ts` intentionally remains empty (`approvedPolicies = []`) pending explicit owner approval of immutable policy text; `P2-AUTH-07b-R1` retains fail-closed quarantine for Google-linked deletion pending approved provider settlement (`P2-DESIGN-02`).
 5. **F-04 Production Retention Migration & Independent Acceptance**: `P2-DESIGN-02` Amendment A migration/operator readiness requires explicit approval before live database activation, and all four Phase 2 release units require separate independent reviewer acceptance.

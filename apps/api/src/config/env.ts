@@ -120,9 +120,9 @@ export const EnvSchema = z
     // Local password-auth integration remains opt-in. Never enable mock email in production.
     AUTH_DEV_MOCK_EMAIL: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .default(false).transform(value => value === true || value === 'true' || value === '1'),
-    EMAIL_PROVIDER: z.enum(['mock', 'brevo']).default('mock'),
-    BREVO_API_KEY: z.string().min(1).optional(),
-    BREVO_SENDER_EMAIL: z.string().min(1).optional(),
+    EMAIL_PROVIDER: z.enum(['mock', 'resend']).default('mock'),
+    RESEND_API_KEY: z.string().min(1).optional(),
+    RESEND_FROM_EMAIL: z.string().min(1).optional(),
     EMAIL_PROVIDER_LIVE_READY: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .default(false).transform(value => value === true || value === 'true' || value === '1'),
     AUTH_CHALLENGE_HMAC_KEY: z.string().regex(/^[a-fA-F0-9]{64}$/, 'Expected a 32-byte hex key').optional(),
@@ -154,17 +154,17 @@ export const EnvSchema = z
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['AUTH_DEV_MOCK_EMAIL'], message: 'Mock auth requires loopback roundset_test replica set, loopback web origin, and distinct explicit 32-byte hex keys' });
     }
     if (data.EMAIL_PROVIDER_LIVE_READY && (
-      data.EMAIL_PROVIDER !== 'brevo' ||
-      !data.BREVO_API_KEY ||
-      isDisallowedPolicyPlaceholder(data.BREVO_API_KEY, 'placeholder-brevo-key') ||
-      !data.BREVO_SENDER_EMAIL ||
-      isDisallowedPolicyPlaceholder(data.BREVO_SENDER_EMAIL, 'no-reply@example.test') ||
+      data.EMAIL_PROVIDER !== 'resend' ||
+      !data.RESEND_API_KEY ||
+      isDisallowedPolicyPlaceholder(data.RESEND_API_KEY, 're_placeholder_resend_api_key') ||
+      !data.RESEND_FROM_EMAIL ||
+      isDisallowedPolicyPlaceholder(data.RESEND_FROM_EMAIL, 'no-reply@example.test') ||
       !data.AUTH_CHALLENGE_HMAC_KEY
     )) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['EMAIL_PROVIDER_LIVE_READY'],
-        message: 'Live email readiness requires EMAIL_PROVIDER=brevo, non-placeholder BREVO_API_KEY, BREVO_SENDER_EMAIL, and AUTH_CHALLENGE_HMAC_KEY',
+        message: 'Live email readiness requires EMAIL_PROVIDER=resend, non-placeholder RESEND_API_KEY, RESEND_FROM_EMAIL, and AUTH_CHALLENGE_HMAC_KEY',
       });
     }
     if (data.ROUNDSET_LOCAL_INTERVIEW_ENABLED && !isRestrictedLocalInterviewConfig(data)) {

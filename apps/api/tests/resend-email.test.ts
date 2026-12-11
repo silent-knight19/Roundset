@@ -1,15 +1,16 @@
 import type { Model } from 'mongoose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadEnv } from '../src/config/env.js';
-import { createBrevoEmailSender } from '../src/modules/auth/email/brevo-email.sender.js';
+import { createResendEmailSender } from '../src/modules/auth/email/resend-email.sender.js';
 import type { EmailSendRequest } from '../src/modules/auth/email/types.js';
 import type { IEmailSendBudget } from '../src/modules/identity/models/email-send-budget.model.js';
 
-const apiKey = 'synthetic-test-key-not-a-credential';
+const apiKey = 're_synthetic_test_key_not_a_credential';
 const input: EmailSendRequest = {
   purpose: 'REGISTER_VERIFY', toEmail: ' Candidate@Example.test ', otpCode: '123456',
   correlationId: 'private-correlation', generation: 1,
 };
+
 function fixture() {
   const execute = vi.fn().mockResolvedValue({ generalUsed: 1, recoveryUsed: 1 });
   const findOneAndUpdate = vi.fn().mockReturnValue({ exec: execute });
@@ -17,34 +18,44 @@ function fixture() {
   const create = vi.fn().mockResolvedValue({});
   const accountReady = vi.fn(() => true);
   const transport = vi.fn<typeof fetch>().mockImplementation(async () =>
-    new Response(JSON.stringify({ messageId: 'synthetic-provider-id' }), { status: 201 }));
-  const options = { apiKey, senderEmail: 'sender@example.test',
+    new Response(JSON.stringify({ id: '4ef9a417-02e9-4d39-ad75-9611e0fcc33c' }), { status: 200 }));
+  const options = {
+    apiKey,
+    senderEmail: 'sender@example.test',
     budgetModel: { findOneAndUpdate, exists, create } as unknown as Model<IEmailSendBudget>,
-    transport, accountReady, now: () => new Date('2026-12-05T12:00:00Z') };
-  return { sender: createBrevoEmailSender(options), options, execute, findOneAndUpdate, exists, create, transport, accountReady };
+    transport,
+    accountReady,
+    now: () => new Date('2026-12-05T12:00:00Z'),
+  };
+  return { sender: createResendEmailSender(options), options, execute, findOneAndUpdate, exists, create, transport, accountReady };
 }
+
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-describe('P2-AUTH-04b offline Brevo transport', () => {
-  it.each([['REGISTER_VERIFY','generalUsed',180], ['LINK_PASSWORD','generalUsed',180], ['RESET_PASSWORD','recoveryUsed',60]] as const)(
+describe('Resend HTTPS email transport', () => {
+  it.each([['REGISTER_VERIFY', 'generalUsed', 60], ['LINK_PASSWORD', 'generalUsed', 60], ['RESET_PASSWORD', 'recoveryUsed', 20]] as const)(
     'spends the correct durable quota for %s before the HTTPS request', async (purpose, key, cap) => {
       const f = fixture();
-      expect(await f.sender.sendOtpEmail({ ...input, purpose })).toEqual({ accepted: true, provider: 'brevo' });
+      expect(await f.sender.sendOtpEmail({ ...input, purpose })).toEqual({ accepted: true, provider: 'resend' });
       expect(f.findOneAndUpdate).toHaveBeenCalledWith({ dateKey: '2026-12-05', [key]: { $lt: cap } }, { $inc: { [key]: 1 } }, { new: true });
       expect(f.execute.mock.invocationCallOrder[0]).toBeLessThan(f.transport.mock.invocationCallOrder[0]!);
       expect(f.transport).toHaveBeenCalledOnce();
       const [url, init] = f.transport.mock.calls[0]!;
-      expect(url).toBe('https://api.brevo.com/v3/smtp/email');
-      expect(init).toMatchObject({ method: 'POST', redirect: 'error', headers: { 'api-key': apiKey } });
+      expect(url).toBe('https://api.resend.com/emails');
+      expect(init).toMatchObject({
+        method: 'POST',
+        redirect: 'error',
+        headers: { authorization: `Bearer ${apiKey}` },
+      });
       const body = JSON.parse(String(init?.body));
-      expect(body.to).toEqual([{ email: 'candidate@example.test' }]);
-      expect(body.sender).toEqual({ name: 'Roundset', email: 'sender@example.test' });
-      expect(body.textContent).toContain('123456');
-      expect(body.textContent).toContain('5 minutes');
+      expect(body.to).toEqual(['candidate@example.test']);
+      expect(body.from).toBe('Roundset <sender@example.test>');
+      expect(body.text).toContain('123456');
+      expect(body.text).toContain('5 minutes');
       expect(String(init?.body)).not.toContain('private-correlation');
       expect(String(init?.body)).not.toContain(apiKey);
-      expect(body).not.toHaveProperty('htmlContent');
-      expect(body).not.toHaveProperty('scheduledAt');
+      expect(body).not.toHaveProperty('html');
+      expect(body).not.toHaveProperty('scheduled_at');
     });
 
   it('fails closed before database/provider work when account evidence is unavailable', async () => {
@@ -64,7 +75,7 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
     expect(f.transport).not.toHaveBeenCalled();
   });
 
-  it.each([400, 401, 403, 429, 500, 302, 200])('rejects provider status %i without retry or exposing provider details', async status => {
+  it.each([400, 401, 403, 429, 500, 302, 201])('rejects provider status %i without retry or exposing provider details', async status => {
     const f = fixture();
     f.transport.mockResolvedValue(new Response('private body containing 123456', { status }));
     const outcome = await f.sender.sendOtpEmail(input);
@@ -74,10 +85,10 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
     expect(f.findOneAndUpdate).toHaveBeenCalledOnce();
   });
 
-  it.each(['not json', '{}', '{"messageId":""}', JSON.stringify({ messageId: 'x'.repeat(5000) })])(
+  it.each(['not json', '{}', '{"id":""}', JSON.stringify({ id: 'x'.repeat(5000) })])(
     'rejects malformed or oversized acceptance without a second send', async body => {
       const f = fixture();
-      f.transport.mockResolvedValue(new Response(body, { status: 201 }));
+      f.transport.mockResolvedValue(new Response(body, { status: 200 }));
       expect(await f.sender.sendOtpEmail(input)).toMatchObject({ accepted: false, failureCode: 'EMAIL_PROVIDER_UNCONFIRMED' });
       expect(f.transport).toHaveBeenCalledOnce();
       expect(f.findOneAndUpdate).toHaveBeenCalledOnce();
@@ -87,7 +98,7 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
     const f = fixture();
     f.transport.mockRejectedValue(new Error('private provider message including ' + apiKey));
     expect(await f.sender.sendOtpEmail(input)).toEqual({
-      accepted: false, provider: 'brevo', failureCode: 'EMAIL_PROVIDER_UNCONFIRMED',
+      accepted: false, provider: 'resend', failureCode: 'EMAIL_PROVIDER_UNCONFIRMED',
     });
     expect(f.transport).toHaveBeenCalledOnce();
     expect(f.findOneAndUpdate).toHaveBeenCalledOnce();
@@ -102,8 +113,8 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
 
   it('does not reveal a malformed configured key or sender', () => {
     const f = fixture();
-    expect(() => createBrevoEmailSender({ ...f.options, apiKey: 'private\nvalue' })).toThrow('Invalid Brevo server configuration');
-    expect(() => createBrevoEmailSender({ ...f.options, senderEmail: 'bad\n@example.test' })).toThrow('Invalid Brevo server configuration');
+    expect(() => createResendEmailSender({ ...f.options, apiKey: 'private\nvalue' })).toThrow('Invalid Resend server configuration');
+    expect(() => createResendEmailSender({ ...f.options, senderEmail: 'bad\n@example.test' })).toThrow('Invalid Resend server configuration');
   });
 
   it('retains timed-out slots until actual work settles and aborts the transport', async () => {
@@ -119,12 +130,12 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(await first).toMatchObject({ failureCode: 'EMAIL_PROVIDER_UNCONFIRMED' });
     expect(await second).toMatchObject({ failureCode: 'EMAIL_PROVIDER_UNCONFIRMED' });
-    expect(f.transport.mock.calls.every(([,init]) => init?.signal?.aborted)).toBe(true);
+    expect(f.transport.mock.calls.every(([, init]) => init?.signal?.aborted)).toBe(true);
     expect(await f.sender.sendOtpEmail(input)).toMatchObject({ failureCode: 'EMAIL_PROVIDER_CAPACITY' });
-    for (const finish of finishes) finish(new Response('{}', { status: 201 }));
+    for (const finish of finishes) finish(new Response('{}', { status: 200 }));
     await vi.advanceTimersByTimeAsync(0);
-    f.transport.mockImplementation(async () => new Response('{"messageId":"synthetic"}', { status: 201 }));
-    expect(await f.sender.sendOtpEmail(input)).toEqual({ accepted: true, provider: 'brevo' });
+    f.transport.mockImplementation(async () => new Response('{"id":"synthetic"}', { status: 200 }));
+    expect(await f.sender.sendOtpEmail(input)).toEqual({ accepted: true, provider: 'resend' });
   });
 
   it('rechecks account readiness after reservation and never refunds that reservation', async () => {
@@ -149,15 +160,15 @@ describe('P2-AUTH-04b offline Brevo transport', () => {
   });
 });
 
-describe('Brevo environment configuration validation', () => {
-  it('rejects EMAIL_PROVIDER_LIVE_READY=true without non-placeholder Brevo credentials', () => {
+describe('Resend environment configuration validation', () => {
+  it('rejects EMAIL_PROVIDER_LIVE_READY=true without non-placeholder Resend credentials', () => {
     expect(() => loadEnv({
       NODE_ENV: 'development',
       MOCK_DATABASE: 'false',
-      EMAIL_PROVIDER: 'brevo',
+      EMAIL_PROVIDER: 'resend',
       EMAIL_PROVIDER_LIVE_READY: 'true',
-      BREVO_API_KEY: 'placeholder-brevo-key',
-      BREVO_SENDER_EMAIL: 'no-reply@example.test',
+      RESEND_API_KEY: 're_placeholder_resend_api_key',
+      RESEND_FROM_EMAIL: 'no-reply@example.test',
       AUTH_CHALLENGE_HMAC_KEY: 'a'.repeat(64),
     })).toThrow(/EMAIL_PROVIDER_LIVE_READY/);
   });
@@ -179,17 +190,17 @@ describe('Brevo environment configuration validation', () => {
     })).toThrow(/EMAIL_PROVIDER=mock is forbidden in production/);
   });
 
-  it('accepts valid live Brevo configuration', () => {
+  it('accepts valid live Resend configuration', () => {
     const env = loadEnv({
       NODE_ENV: 'development',
       MOCK_DATABASE: 'false',
-      EMAIL_PROVIDER: 'brevo',
+      EMAIL_PROVIDER: 'resend',
       EMAIL_PROVIDER_LIVE_READY: 'true',
-      BREVO_API_KEY: 'xkeysib-synthetic-valid-key-format-0001',
-      BREVO_SENDER_EMAIL: 'verified-sender@roundset.test',
+      RESEND_API_KEY: 're_synthetic_valid_key_format_0001',
+      RESEND_FROM_EMAIL: 'verified-sender@roundset.test',
       AUTH_CHALLENGE_HMAC_KEY: 'a'.repeat(64),
     });
-    expect(env.EMAIL_PROVIDER).toBe('brevo');
+    expect(env.EMAIL_PROVIDER).toBe('resend');
     expect(env.EMAIL_PROVIDER_LIVE_READY).toBe(true);
   });
 });

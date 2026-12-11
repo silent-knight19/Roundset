@@ -12,7 +12,7 @@ import { MockReadinessProvider, type ReadinessProvider } from './core/readiness.
 import { SessionKeyring, SessionService } from './modules/auth/session/index.js';
 import { createPasswordAuthRuntime } from './modules/auth/password/runtime.js';
 import { MockEmailSender } from './modules/auth/email/mock-email.sender.js';
-import { createBrevoEmailSender } from './modules/auth/email/brevo-email.sender.js';
+import { createResendEmailSender } from './modules/auth/email/resend-email.sender.js';
 import { createGoogleAuthRuntime } from './modules/auth/google/runtime.js';
 import { RestrictedLocalInterviewCapability } from './modules/interview/localCapability.js';
 import { PersistentInterviewFixture } from './modules/interview/controller.js';
@@ -110,26 +110,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const keyring = new SessionKeyring(config);
   await keyring.initialize();
   const sessionService = new SessionService(config, keyring);
-  const liveBrevoEnabled =
+  const liveResendEnabled =
     !config.AUTH_DEV_MOCK_EMAIL &&
-    config.EMAIL_PROVIDER === 'brevo' &&
+    config.EMAIL_PROVIDER === 'resend' &&
     config.EMAIL_PROVIDER_LIVE_READY &&
     !config.MOCK_DATABASE &&
     Boolean(config.AUTH_CHALLENGE_HMAC_KEY) &&
-    Boolean(config.BREVO_API_KEY) &&
-    Boolean(config.BREVO_SENDER_EMAIL);
+    Boolean(config.RESEND_API_KEY) &&
+    Boolean(config.RESEND_FROM_EMAIL);
   const passwordAuth = config.AUTH_DEV_MOCK_EMAIL && config.NODE_ENV !== 'production' &&
     config.INGRESS_MODE === 'LOCAL' && !config.MOCK_DATABASE && config.AUTH_CHALLENGE_HMAC_KEY
     ? createPasswordAuthRuntime({ config, keyring, connection: mongoose.connection,
         emailSender: new MockEmailSender({ nodeEnv: config.NODE_ENV }) })
-    : liveBrevoEnabled
+    : liveResendEnabled
     ? createPasswordAuthRuntime({
         config,
         keyring,
         connection: mongoose.connection,
-        emailSender: createBrevoEmailSender({
-          apiKey: config.BREVO_API_KEY!,
-          senderEmail: config.BREVO_SENDER_EMAIL!,
+        emailSender: createResendEmailSender({
+          apiKey: config.RESEND_API_KEY!,
+          senderEmail: config.RESEND_FROM_EMAIL!,
           budgetModel: getEmailSendBudgetModel(mongoose.connection),
           accountReady: () => config.EMAIL_PROVIDER_LIVE_READY,
         }),
