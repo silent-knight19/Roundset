@@ -1,0 +1,24 @@
+# P8-CLOSE-02 — Phase 8 consolidated candidate audit and bounded remediation
+
+Baseline 1fd0e99a1bb93a0f2523721e5f73b9428539360a, PR #107 merged, all nine exact-head PR checks passed. Main checks were incomplete at initial audit. Owner authorized consolidated audit/remediation. This is an implementation-side review, not independent acceptance.
+
+## Findings and changes
+
+- F-01 (medium, candidate-only resource/privacy lifecycle): deadline races did not dispose of an eventual transport response after abort. Both public repository protocol paths now cancel late response bodies and reject; synthetic regression on the live candidate. Native fetch normally honors abort, so no demonstrated production exploit.
+- F-02 (medium, candidate-only cache lifecycle): a failed metadata/visibility revalidation left prior summaries resident until TTL; failed scans now evict matching repository summaries; cache hits verify entry identity and expiry again after the final network await. Regression public → private → public rebuild. No confirmed cross-account disclosure: every response already rechecked public visibility and service authorization.
+- F-03 (medium, candidate-only parser resource bounds): malformed nested paragraphs could repeat descendant traversal and duplicate text; XML candidate now bounds element count (16,000 aggregate) and depth (64) and rejects nested paragraphs. Reject internal relationship paths outside existing allowlisted XML parts, traversal and control characters. DOMParser itself still has no hard memory cap.
+- F-04 (low, candidate-only deadline semantics): timers can be delayed by synchronous parsing/browser scheduling. Monotonic elapsed-time check now rejects overdue results even before timer callback; does not preempt synchronous parser work.
+
+## Acceptance matrix (roadmap Phase 8)
+
+- Code persistence/reconnect: isolated versioned snapshot/finalization replica tests; textarea editor. Monaco absent. Actual coding question type and problem constraints absent. No semantic correctness/complexity or AI evaluation; only lexical prompts and descriptive facts. Not accepted for production.
+- Resume PDF/DOCX: bounded browser code and synthetic ZIP/XML/worker mocks; actual native-browser PDF extraction, packaged workers, CSP and network interception, representative DOCX compatibility, hostile decompression and memory testing outstanding. Strict XML-only subset rejects embedded media and some normal documents. No hard memory guarantee. Not accepted.
+- JD/topic allocation: strict candidate DTO and explicit reviewed three-slot preview; normal create interview contract still one topic, 15 minutes. No actual multi-topic runtime; reviewed skills are preferences not verified provenance. Not accepted.
+- GitHub: fixed host, unauthenticated pinned tree/blob, hash binding, no code execution, bounded structured summaries. Tests use synthetic protocol; real network smoke, persistent/deployment-wide budget, DNS/proxy egress, concurrent visibility/ownership and cache policy unresolved. No production mount.
+- Privacy/authorization: app.ts requires test environment and explicit composition for code/personalization/report routes. InterviewPage uses normal InterviewSetup; candidate upload UI excluded by build markers. Existing purge guard fails closed for code snapshot/submission records; it does not implement deletion/export. No approved private-source provenance/retention/export/purge or production paid authority. G-PRIVACY and G-POLICY require owner decisions. No raw source released to providers.
+- Monaco 0.58.0 remains latest stable as checked 2026-12-11 (npm versions page); upstream changelog lists bundled DOMPurify 3.4.17. GHSA-hrxw-jjj6-2g2j affected range <3.5.0; no patched stable distribution verified. Actual Monaco exploitability is not established. Keep dependency absent, no exception or prerelease. Sources: https://www.npmjs.com/package/monaco-editor?activeTab=versions ; https://github.com/microsoft/monaco-editor/blob/main/CHANGELOG.md ; https://github.com/advisories/GHSA-hrxw-jjj6-2g2j .
+- Evidence: prior PRs #98–107 and P8 evidence docs, actual source and checks; no new local test execution. New targeted tests written for all four findings; exact-head CI pending. No CI/security bypass or dependency changes. No deployment or merge authorization.
+
+## Disposition
+
+Phase 8 candidate implementation **REVIEWED WITH RELEASE BLOCKERS**, not ACCEPTED. Fixes proposed in this PR, not verified closed until tests and independent review. No new architecture, storage, live provider, public routes, quota/entitlement or privacy policy changes. Explicit next prerequisites: real browser/evidence harness; patched Monaco; owner-approved code/document provenance and privacy lifecycle; approved multi-topic/coding contracts and isolated end-to-end execution; deployment-wide GitHub budget. Phase 9 work that depends on accepted production Phase 8 must not be silently authorized.

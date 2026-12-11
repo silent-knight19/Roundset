@@ -38,6 +38,14 @@ describe('resume extraction lifetime and input boundary', () => {
     await rejected;
     expect(pdf.mock.calls[0]?.[1].aborted).toBe(true);
   });
+  it('rejects a late parser result even before a delayed timeout callback runs', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      pdf.mockImplementation(async () => { clock.mockReturnValue(8001); return 'Late synthetic text'; });
+      await expect(extractResumeCandidate(fixture('resume.pdf', [37, 80, 68, 70, 45]), new AbortController().signal))
+        .rejects.toThrow('Resume extraction unavailable');
+    } finally { clock.mockRestore(); }
+  });
   it('terminates a DOCX worker on cancellation and ignores late output', async () => {
     const terminate = vi.fn(), postMessage = vi.fn();
     const stub = { onmessage: null, onerror: null, onmessageerror: null, terminate, postMessage };

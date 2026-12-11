@@ -37,7 +37,9 @@ async function readDocx(data: ArrayBuffer, signal: AbortSignal): Promise<string>
  * Caller owns the session fence; no HTTP, cache or persistence occurs here. */
 export async function extractResumeCandidate(file: File, outer: AbortSignal): Promise<string> {
   if (outer.aborted || file.size > L.maxFileBytes || file.size < 5) throw invalid();
+  const deadlineAt = performance.now() + L.deadlineMs;
   const controller = new AbortController();
+  const expired = () => controller.signal.aborted || performance.now() >= deadlineAt;
   const cancel = () => controller.abort();
   const timeout = setTimeout(cancel, L.deadlineMs);
   outer.addEventListener('abort', cancel, { once: true });
@@ -46,16 +48,18 @@ export async function extractResumeCandidate(file: File, outer: AbortSignal): Pr
   controller.signal.addEventListener('abort', rejectAbort, { once: true });
   const work = async () => {
     const data = await file.arrayBuffer();
-    if (controller.signal.aborted || data.byteLength !== file.size) throw invalid();
+    if (expired() || data.byteLength !== file.size) throw invalid();
     const kind = identifyResumeFile(file, new Uint8Array(data, 0, Math.min(5, data.byteLength)));
     if (kind === 'DOCX') return readDocx(data, controller.signal);
     const { extractPdfTextCandidate } = await import('./resumePdfCandidate');
-    if (controller.signal.aborted) throw invalid();
+    if (expired()) throw invalid();
     return extractPdfTextCandidate(new Uint8Array(data), controller.signal);
   };
   try {
     const result = await Promise.race([work(), aborted]);
-    if (controller.signal.aborted) throw invalid();
+    // A delayed timer cannot permit a late result after synchronous XML
+    // parsing or a suspended browser tab resumes.
+    if (expired()) throw invalid();
     return validateExtractedResumeText(result);
   } catch { throw invalid(); }
   finally {
