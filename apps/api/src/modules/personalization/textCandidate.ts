@@ -8,6 +8,7 @@ import type { AccessTokenPayload } from '../auth/session/types.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
 import { scanRepositoryFixture, type RepositoryFixtureTransport } from './repositoryCandidate.js';
+import { RepositoryLiveCandidate } from './repositoryLiveCandidate.js';
 
 const aliases: Record<PersonalizationSkill, RegExp> = {
   REST_API: /\b(?:rest(?:ful)?|apis?)\b/i, HTTP: /\bhttps?\b/i,
@@ -70,14 +71,18 @@ export function suggestPracticeTopics(raw: unknown) {
 /** Stateless, isolated preview only. No raw text persisted or transmitted to AI. */
 export class PersonalizationTextCandidate {
   private constructor(private readonly conn: Connection, private readonly consent: RequiredConsent,
-    private readonly premium: Phase3EntitlementCandidate, private readonly repositoryTransport?: RepositoryFixtureTransport) {}
-  static async createFixture(conn: Connection, consent: RequiredConsent, repositoryTransport?: RepositoryFixtureTransport) {
+    private readonly premium: Phase3EntitlementCandidate, private readonly repositoryTransport?: RepositoryFixtureTransport | RepositoryLiveCandidate) {}
+  static async createFixture(conn: Connection, consent: RequiredConsent, repositoryTransport?: RepositoryFixtureTransport | RepositoryLiveCandidate) {
     isolated();
     if (conn.name !== 'roundset_test' || conn.host !== '127.0.0.1' || !consent?.policyId?.trim() || !consent.version?.trim())
       throw unavailable();
     const premium = new Phase3EntitlementCandidate(conn);
     await premium.initialize();
     return new PersonalizationTextCandidate(conn, Object.freeze({ ...consent }), premium, repositoryTransport);
+  }
+  /** Explicit public-network rehearsal only; never default app composition. */
+  static async createPublicRepositoryFixture(conn: Connection, consent: RequiredConsent, allowPublicNetwork: true) {
+    return this.createFixture(conn, consent, RepositoryLiveCandidate.createNetworkFixture(mentions, allowPublicNetwork));
   }
   private async authorize<T>(claims: AccessTokenPayload, work: () => T): Promise<T> {
     isolated();
@@ -97,7 +102,9 @@ export class PersonalizationTextCandidate {
     await this.authorize(claims, () => undefined);
     if (!this.repositoryTransport) throw unavailable();
     // No transaction held across remote I/O. Reauthorize before disclosing.
-    const summary = await scanRepositoryFixture(input, this.repositoryTransport, mentions);
+    const summary = this.repositoryTransport instanceof RepositoryLiveCandidate
+      ? await this.repositoryTransport.scan(input)
+      : await scanRepositoryFixture(input, this.repositoryTransport, mentions);
     return this.authorize(claims, () => summary);
   }
 }
