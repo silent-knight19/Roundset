@@ -1,0 +1,584 @@
+{
+  "schemaVersion": 1,
+  "scopeVersion": "1.0",
+  "reconciledAgainst": "260764e0ddfbcddac8f4ded7cf9962ffec0f8928",
+  "phases": [
+    {
+      "id": 0,
+      "name": "Feasibility"
+    },
+    {
+      "id": 1,
+      "name": "Foundation"
+    },
+    {
+      "id": 2,
+      "name": "Identity"
+    },
+    {
+      "id": 3,
+      "name": "Entitlements and quotas"
+    },
+    {
+      "id": 4,
+      "name": "AI and interview controller"
+    },
+    {
+      "id": 5,
+      "name": "Voice"
+    },
+    {
+      "id": 6,
+      "name": "Integrity"
+    },
+    {
+      "id": 7,
+      "name": "Evaluation and reports"
+    },
+    {
+      "id": 8,
+      "name": "Coding and personalization"
+    },
+    {
+      "id": 9,
+      "name": "Analytics and coaching"
+    },
+    {
+      "id": 10,
+      "name": "Administration, VIP and sandbox billing"
+    },
+    {
+      "id": 11,
+      "name": "Release and deployment"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "RS-P00-01",
+      "phase": 0,
+      "title": "Research and approved product/architecture baseline",
+      "stage": "integrated",
+      "criterion": "legacy requirements, roadmap and architecture decisions reconciled; conditional choices and risks recorded",
+      "evidence": [
+        "docs/TEST_EVIDENCE/phase-00.md"
+      ],
+      "blocker": "Independent feasibility disposition outstanding"
+    },
+    {
+      "id": "RS-P00-02",
+      "phase": 0,
+      "title": "Scripted local voice feasibility",
+      "stage": "integrated",
+      "criterion": "Owner validates scripted speech, natural interruption and local Kokoro; distinguish scripted latency from live AI",
+      "evidence": [
+        "docs/TEST_EVIDENCE/phase-00.md"
+      ],
+      "blocker": "Independent disposition outstanding"
+    },
+    {
+      "id": "RS-P00-03",
+      "phase": 0,
+      "title": "Live inference feasibility and capacity",
+      "stage": "partial",
+      "criterion": "Actual free account protocol, quotas, quality, full-session token measurements and zero-spend limits evidenced",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "G-PROVIDER; historical short calls not a full benchmark"
+    },
+    {
+      "id": "RS-P00-04",
+      "phase": 0,
+      "title": "Free infrastructure and device feasibility",
+      "stage": "partial",
+      "criterion": "Verify actual free hosting/DB/auth/email, device resources, endurance and integrity accuracy; reuse P2/P5/P6/P11 evidence",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-SPIKE-01.md",
+        "docs/TEST_EVIDENCE/phase-00.md"
+      ],
+      "blocker": "Real infrastructure and physical evidence"
+    },
+    {
+      "id": "RS-P01-01",
+      "phase": 1,
+      "title": "Monorepo and shared contracts (FND-01/03)",
+      "stage": "accepted",
+      "criterion": "Strict workspace builds, schemas and reproducible dependency installation",
+      "evidence": [
+        "docs/TEST_EVIDENCE/phase-01.md",
+        "docs/TEST_EVIDENCE/P1-FND-01.md"
+      ],
+      "blocker": null
+    },
+    {
+      "id": "RS-P01-02",
+      "phase": 1,
+      "title": "API, readiness and configuration (FND-02/04/07)",
+      "stage": "accepted",
+      "criterion": "Safe errors, health/readiness, validated configuration, redaction, origin protection",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P1-BE-01.md",
+        "docs/TEST_EVIDENCE/phase-01.md"
+      ],
+      "blocker": null
+    },
+    {
+      "id": "RS-P01-03",
+      "phase": 1,
+      "title": "Frontend foundation (FND-05)",
+      "stage": "accepted",
+      "criterion": "React route shell, local API proxy, responsive status UI",
+      "evidence": [
+        "docs/TEST_EVIDENCE/phase-01.md"
+      ],
+      "blocker": null
+    },
+    {
+      "id": "RS-P01-04",
+      "phase": 1,
+      "title": "CI and documentation (FND-06/08)",
+      "stage": "accepted",
+      "criterion": "Lint, typecheck, tests, build and foundation docs accepted",
+      "evidence": [
+        "docs/TEST_EVIDENCE/phase-01.md"
+      ],
+      "blocker": null
+    },
+    {
+      "id": "RS-P02-01",
+      "phase": 2,
+      "title": "User identities, password/session foundations",
+      "stage": "implemented",
+      "criterion": "Persist identities and indexes; verify Argon2id, refresh rotation/replay, logout, revocation, CSRF, rate limits and no role escalation",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
+        "docs/TEST_EVIDENCE/P2-SEC-CLOSE-07.md"
+      ],
+      "blocker": "Offline subset accepted; production fencing, migration and runtime acceptance outstanding"
+    },
+    {
+      "id": "RS-P02-02",
+      "phase": 2,
+      "title": "Firebase Google and custom email/password account journey",
+      "stage": "partial",
+      "criterion": "Both login methods reach correct app identity with secure signup, verified email, reset/change password, account linking/unlinking and multi-device sessions; genuine providers",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-AUTH-07b-R1.md",
+        "docs/TEST_EVIDENCE/P2-AUTH-04b-OFFLINE.md"
+      ],
+      "blocker": "Live Firebase/Brevo, sender and Argon2 memory evidence"
+    },
+    {
+      "id": "RS-P02-03",
+      "phase": 2,
+      "title": "Phone verification adapter",
+      "stage": "implemented",
+      "criterion": "Isolated verified-contact mock, bounded OTP and ownership; genuine SMS only separately authorized",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-AUTH-06.md"
+      ],
+      "blocker": "Independent mock acceptance; real SMS conditional"
+    },
+    {
+      "id": "RS-P02-04",
+      "phase": 2,
+      "title": "Account profile, consent and data rights",
+      "stage": "partial",
+      "criterion": "Real profile/step-up, approved consent, session-scoped export and deletion request; no paywall; account-wide lifecycle verified in P11",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
+        "docs/TEST_EVIDENCE/P2-FE-04-R1.md"
+      ],
+      "blocker": "Approved policy text, integration and privacy lifecycle"
+    },
+    {
+      "id": "RS-P03-01",
+      "phase": 3,
+      "title": "Plan catalog and pricing",
+      "stage": "integrated",
+      "criterion": "Free 1/month 15 min, sandbox 250/10 500/25 1000/50, same premium features; VIP no count cap with platform limits",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P3-ENT-01.md"
+      ],
+      "blocker": "Independent acceptance outstanding"
+    },
+    {
+      "id": "RS-P03-02",
+      "phase": 3,
+      "title": "Atomic quota ledger and reconciliation",
+      "stage": "implemented",
+      "criterion": "Reserve, commit, release, refund, period reset, idempotency, races and 100-way Free contention",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P3-ENT-02-04.md"
+      ],
+      "blocker": "Actual shared transaction and live controller integration"
+    },
+    {
+      "id": "RS-P03-03",
+      "phase": 3,
+      "title": "Paid/VIP entitlement and duration integration",
+      "stage": "partial",
+      "criterion": "Current authoritative grants and billing-period source, premium guards, cooldown, 10–60 min paid/VIP, revocation and adjustment",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md"
+      ],
+      "blocker": "Contract amendment and actual runtime; billing dependency"
+    },
+    {
+      "id": "RS-P04-01",
+      "phase": 4,
+      "title": "Groq protocol and bounded provider accounting",
+      "stage": "implemented",
+      "criterion": "Approved Groq model, schema, abort/deadline, no retries beyond policy, durable account-wide admission and settlement",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/P4-AI-CLOSE-01.md"
+      ],
+      "blocker": "G-PROVIDER live account evidence"
+    },
+    {
+      "id": "RS-P04-02",
+      "phase": 4,
+      "title": "Conditional same-model failover",
+      "stage": "partial",
+      "criterion": "Implement and test approved conditional same-model adapter or document owner-approved disposition; no ineligible/paid egress; default off per D-02",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "G-PROVIDER/PRIVACY; do not activate Cloudflare without approval"
+    },
+    {
+      "id": "RS-P04-03",
+      "phase": 4,
+      "title": "Persistent interview lifecycle",
+      "stage": "implemented",
+      "criterion": "Server-authoritative reservation, preflight, start/credit commit, deadline, finalize/advance, expiry, checkpoint, replay and bounded recovery",
+      "evidence": [
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-04.md",
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md"
+      ],
+      "blocker": "G-P2/P3/DB/POLICY, real application journey"
+    },
+    {
+      "id": "RS-P04-04",
+      "phase": 4,
+      "title": "Private generation, provenance and provider consent",
+      "stage": "partial",
+      "criterion": "Approved per-provider data classes and durable consent/claim/permit fence; trusted source binding, cancellation, safe policy rollout and no stale publication",
+      "evidence": [
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "G-PRIVACY and owner decisions O-04/05/12"
+    },
+    {
+      "id": "RS-P04-05",
+      "phase": 4,
+      "title": "Real adaptive interview planning and dialogue",
+      "stage": "partial",
+      "criterion": "Actual practice/assessment, technical/behavioral/mixed, role/topic configuration, adaptive difficulty, question/rubric plan, follow-ups and bounded context; live structured quality",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/MVP-AI-BATCH-05.md"
+      ],
+      "blocker": "G-PROVIDER/POLICY and approved runtime/contract integration"
+    },
+    {
+      "id": "RS-P04-06",
+      "phase": 4,
+      "title": "Authorized application AI composition",
+      "stage": "partial",
+      "criterion": "Normal authenticated app uses accepted persistent controller, real Groq and budget, canonical route/DTO and policy; real text journey plus outage and replay evidence",
+      "evidence": [
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "O-01 through O-12 applicable gates; private runtime unmounted"
+    },
+    {
+      "id": "RS-P05-01",
+      "phase": 5,
+      "title": "Local voice adapters and asset provisioning",
+      "stage": "implemented",
+      "criterion": "Kokoro local WebGPU/WASM, Silero and browser recognition adapters, pinned verified assets and lifecycle; no cloud TTS",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P5-VOICE-04.md",
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "Native browser asset/cache/egress and license acceptance"
+    },
+    {
+      "id": "RS-P05-02",
+      "phase": 5,
+      "title": "Voice turn lifecycle and recovery",
+      "stage": "partial",
+      "criterion": "Natural automatic end-of-turn and interruption, stable transcript, explicit correction and typed fallback, stale operation cancellation, device cleanup",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/P5-VOICE-03.md"
+      ],
+      "blocker": "Automatic submission lab-only; actual recognition/echo and authorized UI"
+    },
+    {
+      "id": "RS-P05-03",
+      "phase": 5,
+      "title": "Real authenticated 15-minute interview",
+      "stage": "partial",
+      "criterion": "Actual AI + STT/VAD/TTS through normal app, headset/speaker, restart, permission loss, reconnect, no stale audio or duplicate turns, latency/memory evidence",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "G-VOICE/PRIVACY/POLICY; resolve roadmap 5+ vs current two-follow-up cap before acceptance"
+    },
+    {
+      "id": "RS-P06-01",
+      "phase": 6,
+      "title": "Integrity browser monitoring",
+      "stage": "implemented",
+      "criterion": "Local camera/mic/fullscreen, visibility/clipboard, MediaPipe presence/count and contextual signals; no media retention",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md"
+      ],
+      "blocker": "Physical browser/asset and false-positive validation"
+    },
+    {
+      "id": "RS-P06-02",
+      "phase": 6,
+      "title": "Authoritative warnings, termination and cooldown",
+      "stage": "implemented",
+      "criterion": "5 yellow then 2 red then terminate; severe red; grouped incidents, exact grace windows, no normal score, consumed credit, 15-min cooldown",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
+        "docs/TEST_EVIDENCE/P6-POLICY-REFERENCE.md"
+      ],
+      "blocker": "Actual scenario/recovery and admin review integration"
+    },
+    {
+      "id": "RS-P06-03",
+      "phase": 6,
+      "title": "Integrity acceptance and fairness",
+      "stage": "partial",
+      "criterion": "Real threshold, false positive, accessibility, device loss, network gaps and admin audited review; no proof-of-cheating claims",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md"
+      ],
+      "blocker": "Physical validation; other-speaker discrimination not established"
+    },
+    {
+      "id": "RS-P07-01",
+      "phase": 7,
+      "title": "Rubrics, scoring and durable aggregate",
+      "stage": "implemented",
+      "criterion": "Evidence-bound 0–10 tenths, concise correct 10/10, grouped rubric, immutable details and idempotent evaluation",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P7-EVAL-01.md"
+      ],
+      "blocker": "Actual provider scoring quality and source approval"
+    },
+    {
+      "id": "RS-P07-02",
+      "phase": 7,
+      "title": "Free results and history access",
+      "stage": "partial",
+      "criterion": "Valid completed aggregate only, normal score absent for integrity termination, basic own history, API no premium leak, honest pending/failed states",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P7-EVAL-01.md",
+        "docs/TEST_EVIDENCE/P7-CLOSE-01.md"
+      ],
+      "blocker": "Live evaluation and actual authenticated journey"
+    },
+    {
+      "id": "RS-P07-03",
+      "phase": 7,
+      "title": "Premium report and upgrade unlock",
+      "stage": "partial",
+      "criterion": "Detailed chronological Q/A, scores, improvements/model answers, code feedback, prior report unlock, revocation, readable Unicode PDF and paywall",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P7-CLOSE-01.md",
+        "docs/TEST_EVIDENCE/P7-EVL-03-04.md"
+      ],
+      "blocker": "Dynamic feedback, PDF Unicode, live entitlement and privacy"
+    },
+    {
+      "id": "RS-P08-01",
+      "phase": 8,
+      "title": "Coding workspace and revision recovery",
+      "stage": "partial",
+      "criterion": "Safe Monaco editor Java/JS/TS/Python/C++, code question type, save/reconnect/finalize and revision history without execution",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P8-COD-01c.md",
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+      ],
+      "blocker": "Monaco dependency security; approved coding contract"
+    },
+    {
+      "id": "RS-P08-02",
+      "phase": 8,
+      "title": "Resume/JD extraction and topic proposals",
+      "stage": "implemented",
+      "criterion": "Bounded local PDF/DOCX extraction, review/edit skills, JD comparison, input limits and injection protection",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P8-RES-02.md",
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+      ],
+      "blocker": "Representative native evidence and actual approved premium path"
+    },
+    {
+      "id": "RS-P08-03",
+      "phase": 8,
+      "title": "Public GitHub bounded retrieval",
+      "stage": "implemented",
+      "criterion": "Pinned public repo, allowlisted bounded files, no secret/source leakage or execution, safe cache/egress and rate limits",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P8-GIT-02.md",
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+      ],
+      "blocker": "Deployment-wide limits, consent and actual integration"
+    },
+    {
+      "id": "RS-P08-04",
+      "phase": 8,
+      "title": "Personalized multi-topic and coding interview",
+      "stage": "partial",
+      "criterion": "Editable weighted topics sum 100%, time/round distribution, no question leakage, resume/JD/repo-specific dialogue and semantic static code review with report",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+      ],
+      "blocker": "Approved persistent contracts, private source scopes and live integration"
+    },
+    {
+      "id": "RS-P09-01",
+      "phase": 9,
+      "title": "Comparable analytics and weak-area recommendations",
+      "stage": "implemented",
+      "criterion": "Persisted score trends, comparable cohorts, no double count, evidence-based weak-area recommendations, premium guard and privacy deletion",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+      ],
+      "blocker": "Candidate recent-history panel only; full history/lifecycle activation"
+    },
+    {
+      "id": "RS-P09-02",
+      "phase": 9,
+      "title": "AI coaching, mastery and individualized study plans",
+      "stage": "partial",
+      "criterion": "Genuine AI answer retry and before/after comparison, grounded mastery trends and learning plans; no fabricated readiness certainty",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+      ],
+      "blocker": "Curated guidance only; private processing and full analytics"
+    },
+    {
+      "id": "RS-P09-03",
+      "phase": 9,
+      "title": "Multi-round mock onsite",
+      "stage": "backlog",
+      "criterion": "Persist and execute authorized multi-round session with round-specific allocation, recovery, evaluation and premium access",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+      ],
+      "blocker": "Approved duration and multi-round runtime"
+    },
+    {
+      "id": "RS-P10-01",
+      "phase": 10,
+      "title": "Admin and operational oversight",
+      "stage": "partial",
+      "criterion": "Protected admin UI/API, bootstrap, current RBAC/step-up, user/activity/results/usage, quotas, plan/suspend/reactivate/delete, audit and narrow private support access",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md",
+        "docs/TEST_EVIDENCE/P4-AI-CLOSE-02.md"
+      ],
+      "blocker": "Only isolated admin/AI capacity candidates"
+    },
+    {
+      "id": "RS-P10-02",
+      "phase": 10,
+      "title": "VIP and registration invitations",
+      "stage": "partial",
+      "criterion": "Issue/revoke email-bound single-use expiring VIP invites, prove email ownership; independent registration admission, expiry and no count cap",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P3-ENT-02-04.md",
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md"
+      ],
+      "blocker": "No complete invitation lifecycle or live VIP"
+    },
+    {
+      "id": "RS-P10-03",
+      "phase": 10,
+      "title": "Sandbox billing lifecycle",
+      "stage": "backlog",
+      "criterion": "Provider-neutral sandbox checkout, signed raw-body webhooks, idempotent/reordered replay, plan changes/renew/cancel/refund, billing history, zero real charges",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md"
+      ],
+      "blocker": "Sandbox provider/contract decision and implementation"
+    },
+    {
+      "id": "RS-P11-01",
+      "phase": 11,
+      "title": "Security and independent release review",
+      "stage": "partial",
+      "criterion": "Exact-head tests, CodeQL/alerts disposition, full-history secrets, threat model, authz/CSRF/CSP, provider abuse, unresolved critical/high zero and independent acceptance",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+      ],
+      "blocker": "Full alert inventory, reviews and release gates"
+    },
+    {
+      "id": "RS-P11-02",
+      "phase": 11,
+      "title": "Complete privacy lifecycle",
+      "stage": "partial",
+      "criterion": "Approved retention, all-domain free export/delete, backup/provider copies, deletion fencing, purge/retention migration and operator evidence",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md",
+        "docs/TEST_EVIDENCE/P7-CLOSE-01.md"
+      ],
+      "blocker": "Owner retention/withdrawal policy and real all-domain cleanup"
+    },
+    {
+      "id": "RS-P11-03",
+      "phase": 11,
+      "title": "End-to-end, endurance, device and accessibility",
+      "stage": "partial",
+      "criterion": "Real 15/30/60 min authorized journeys, fault recovery, latency/memory, browser/device and accessibility, responsive loading/error UX, bundle performance",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md"
+      ],
+      "blocker": "No full authenticated real voice journey or soak"
+    },
+    {
+      "id": "RS-P11-04",
+      "phase": 11,
+      "title": "Zero-cost deployment and operational readiness",
+      "stage": "backlog",
+      "criterion": "Private HTTPS demo, verified free-tier same-origin ingress/cookies, actual Atlas and providers, cold start, budget shutdown, telemetry and runbooks",
+      "evidence": [
+        "docs/TEST_EVIDENCE/phase-00.md",
+        "docs/TEST_EVIDENCE/P2-SPIKE-01.md"
+      ],
+      "blocker": "Real provider/deployment configuration and release authorization"
+    },
+    {
+      "id": "RS-P11-05",
+      "phase": 11,
+      "title": "Recruiter demonstration and final release",
+      "stage": "backlog",
+      "criterion": "Demonstrate login, natural voice, recovery, Free paywall, premium report, personalized/coding, admin, VIP, sandbox billing; truthful README and evidence; all required units accepted",
+      "evidence": [
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+      ],
+      "blocker": "All applicable release prerequisites"
+    }
+  ],
+  "conditional": [
+    "Real SMS delivery: separate explicit spend approval; mock adapter remains required.",
+    "Cloudflare same-model fallback: implementation/disposition tracked in RS-P04-02; live activation remains OFF under D-02 until provider, privacy and cost approval.",
+    "No real charges, paid fallback, remote candidate/repository code execution or raw media recording. Optional proposed personas, STAR bank and other explicitly proposed enhancements are not required for v1."
+  ]
+}
