@@ -1,0 +1,15 @@
+# P8-PRIV-01a — bounded code self-export candidate (Batch B)
+ 
+Baseline 338a82c34ef53ead785cdc268785f9e9eae6df74, PR #108 merged, all nine exact-head checks passed including aggregate CodeQL no new alerts. Main checks initially pending. Owner Mac native rehearsal at cbdf0a86e978ef282ff3c2eb421b49ec22a75513 passed 14/14, zero page CSP violations, zero observed external page requests. Native rerun after CDP refactor not supplied; live public GitHub rehearsal at fe59c08602ae95ad08e79d6bea335788f209fc9a passed 1/1. No production Phase 8 acceptance recorded.
+
+## Scope and authority
+
+Roadmap self-export independent of premium; current authoritative Phase 2 GET export covers only identity/profile/provider types/consent history. This additive internal test-only single-turn code export is not a change to that API. Existing disposable replica factory, authenticated owner, current account and session transactional fence (null consent prerequisite, not AI authorization); no provider, new collection, new index, quota, public route, retention schedule or deletion behavior. Existing code records are queried only for the verified owner/interview/turn, in the same transaction. At most 60 revisions, exact existing schemas, contiguous revisions, question/sequence/time binding, 5 MiB serialized cap, same receipt/hash validation for finalized submission; draft snapshots explicitly not submitted. Output contains own source/revision history and minimal verified submission metadata, not Mongo IDs, owner IDs, operation IDs or digests. No complete account export claim. No persisted export copies. No independently approved production source policy.
+
+## Test evidence
+
+Extend existing disposable controller integration journey: active Free draft export and finalized export, foreign-owner and extra userId rejection, unknown turn, no internal fields, revoked VIP and withdrawn consent access, tamper denial, restore, pending deletion denial. Existing account/session fence tests cover shared transactional writes; no new concurrent export/deletion race test or external egress. Tests written but not executed here; exact-head CI pending. No modifications to the existing auth export endpoint, purge-domain guard or live production composition. Handoff requires independent review and owner merge.
+
+## Remaining Batch B gates
+
+Resume/JD/public repo previews remain stateless, reviewed preferences not authoritative persistent sources. Owner and architect approval required for durable source schemas, per-class retention/expiry and deletion treatment (including historical revisions, export artifacts, public-derived summaries and provider copies), approved provider consent and withdrawal semantics. Existing purge guard must continue blocking completion if downstream data remains. No production retention policy, deletion implementation or private source egress may be inferred from this task. Proposed next scope is an owner-approved lifecycle specification followed by isolated source storage, deletion and complete export implementation; no policy values silently selected.
