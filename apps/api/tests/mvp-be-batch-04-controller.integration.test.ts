@@ -283,6 +283,9 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     expect(JSON.stringify(exported)).not.toContain('private-synthetic-marker');
     const foreignExport = await exportPhase8OwnedCandidate(conn, required, code, sources, foreign.claims);
     expect(foreignExport).toMatchObject({ codeTurns: [], summaries: [foreignSource] });
+    const malformed = await conn.db!.collection('personalizationSourcesCandidate').insertOne({ userId: f.claims.sub });
+    await expect(exportPhase8OwnedCandidate(conn, required, code, sources, f.claims)).rejects.toThrow();
+    await conn.db!.collection('personalizationSourcesCandidate').deleteOne({ _id: malformed.insertedId });
     await expect(purgePendingPhase8Candidate(conn, f.claims.sub, 'DISPOSABLE_PHASE8_PURGE_REHEARSAL')).rejects.toThrow();
     await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
     await expect(code.exportOwnedTurnCandidate(f.claims, exportScope)).rejects.toThrow();

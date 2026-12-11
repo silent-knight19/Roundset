@@ -28,6 +28,13 @@ export async function exportPhase8OwnedCandidate(conn: Connection, consent: Requ
   return runAuthTransaction(conn, async tx => {
     const codeTurns = await code.exportOwnedCodeInTransaction(claims, tx);
     const summaries = await sources.exportOwnedInTransaction(claims, tx);
+    // The valid schemas use BSON ObjectId. Refuse a partial export if a
+    // malformed/legacy string-owner record would otherwise be omitted.
+    const db = isolated(conn);
+    for (const name of domains) {
+      if (await db.collection(name).findOne({ userId: claims.sub },
+        { session: tx, maxTimeMS: 5000, projection: { _id: 1 } })) throw unavailable();
+    }
     const result = { schemaVersion: 'Phase8OwnedExportCandidate.v1' as const,
       scope: 'PHASE8_DOMAINS_ONLY' as const, codeTurns, summaries };
     if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 5 * 1024 * 1024) throw unavailable();
