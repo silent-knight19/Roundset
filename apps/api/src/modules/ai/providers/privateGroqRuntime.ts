@@ -264,13 +264,16 @@ export class PrivateGroqQuestionRuntime {
         const response = this.#fixture ? await this.#fixture(body, signal) :
           await fetch(GROQ_ENDPOINT, { method: 'POST', redirect: 'error', signal,
             headers: { 'content-type': 'application/json', authorization: 'Bearer ' + this.#credential }, body });
-        if (signal.aborted || Date.now() >= cutoff) throw aborted();
+        if (signal.aborted || Date.now() >= cutoff) {
+          void response.body?.cancel().catch(() => undefined);
+          throw aborted();
+        }
         if (!response.ok) {
           void response.body?.cancel().catch(() => undefined);
           if (response.status === 429) throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq rate limited');
           throw unavailable();
         }
-        const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes);
+        const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes, signal, () => Date.now() >= cutoff);
         const terminalTokens = knownGroqTerminalTokens(raw);
         // Exact terminal accounting is independent of proposal validity.
         // Keep the original conservative token reservation; settlement only

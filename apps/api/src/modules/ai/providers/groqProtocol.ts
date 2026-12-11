@@ -80,7 +80,12 @@ export function parseGroqProtocolResult<T>(raw: unknown, validate: (raw: unknown
   };
 }
 
-export async function readGroqResponseBounded(response: Response, max: number): Promise<unknown> {
+export async function readGroqResponseBounded(response: Response, max: number, signal?: AbortSignal,
+  expired: () => boolean = () => false): Promise<unknown> {
+  if (signal?.aborted || expired()) {
+    void response.body?.cancel().catch(() => undefined);
+    throw invalid();
+  }
   const declared = response.headers.get('content-length');
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) {
     void response.body?.cancel().catch(() => undefined);
@@ -90,18 +95,27 @@ export async function readGroqResponseBounded(response: Response, max: number): 
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0; let text = '';
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     for (;;) {
+      if (signal?.aborted || expired()) throw invalid();
       const part = await reader.read();
+      if (signal?.aborted || expired()) throw invalid();
       if (part.done) break;
       size += part.value.byteLength;
       if (size > max) throw invalid();
       text += decoder.decode(part.value, { stream: true });
     }
     text += decoder.decode();
+    if (signal?.aborted || expired()) throw invalid();
     return JSON.parse(text);
   } catch { throw invalid(); }
-  finally { void reader.cancel().catch(() => undefined); }
+  finally {
+    signal?.removeEventListener('abort', cancel);
+    cancel();
+    reader.releaseLock();
+  }
 }
 
 /** No production call path. This exercises the exact model wire protocol using
@@ -166,14 +180,17 @@ export async function runGroqProtocolFixture<T>(rawConfig: unknown, intent: Gene
       await deps.claimMockSend(permit);
       if (signal.aborted || deps.now() >= cutoff || deps.now() >= permit.permitNotAfter) throw abortError();
       const response = await deps.transport({ url: GROQ_ENDPOINT, body, signal });
-      if (signal.aborted || deps.now() >= cutoff) throw abortError();
+      if (signal.aborted || deps.now() >= cutoff) {
+          void response.body?.cancel().catch(() => undefined);
+          throw abortError();
+        }
       const retryable = request.attemptNo < INTERVIEW_MVP_POLICY.maxProviderAttempts && deps.now() < deadline;
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined);
         if (response.status === 429) throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq fixture rate limited', retryable);
         throw new SanitizedAiError('AI_PROVIDER_UNAVAILABLE', 'Groq fixture unavailable', retryable && response.status >= 500);
       }
-      const result = parseGroqProtocolResult(await readGroqResponseBounded(response, c.maxResponseBytes), validate);
+      const result = parseGroqProtocolResult(await readGroqResponseBounded(response, c.maxResponseBytes, signal, () => deps.now() >= cutoff), validate);
       if (signal.aborted || deps.now() >= cutoff) throw abortError();
       return { ...result, provider: 'GROQ' as const, modelId: GROQ_MODEL_ID,
         attemptId: request.attemptId, latencyMs: Math.max(0, deps.now() - start) };
