@@ -399,16 +399,8 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
           result.topics.length !== input.topics.length ||
           result.topics.some(t => !input.topics.some(i => i.topic === t.topic && i.weight === t.weight)))
         throw new InterviewClientError('unavailable');
-      const count = c.INTERVIEW_MVP_POLICY.maxMainQuestions;
-      const ranked = c.InterviewTrackTopics[input.track].map(topic => {
-        const weight = input.topics.find(t => t.topic === topic)!.weight * count;
-        return { topic, count: Math.floor(weight / 100), remainder: weight % 100 };
-      });
-      const left = count - ranked.reduce((sum, t) => sum + t.count, 0);
-      const order = [...ranked].sort((a, b) => b.remainder - a.remainder);
-      for (let i = 0; i < left; i++) order[i]!.count++;
-      const expected = ranked.flatMap(t => Array.from({ length: t.count }, () => t.topic));
-      if (result.slots.some((s, i) => s.topic !== expected[i])) throw new InterviewClientError('unavailable');
+      const expected = c.allocateReviewedTopicSlots(input.track, input.topics);
+      if (result.slots.some((s, i) => s.topic !== expected[i]?.topic)) throw new InterviewClientError('unavailable');
       return result;
     },
     entitlements: (signal?: AbortSignal) => get('/entitlements/me', c.GetEntitlementsMeResponseSchema, signal),

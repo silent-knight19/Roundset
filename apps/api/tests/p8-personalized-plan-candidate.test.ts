@@ -5,7 +5,7 @@ import { CreateInterviewRequestSchema, PersonalizedPlanCandidateSchema } from '@
 const input = { role: 'backend_engineer', track: 'node_ts', reviewedSkills: ['REDIS', 'NODE_JS'],
   confirmed: true, topics: [{ topic: 'api_design', weight: 40 }, { topic: 'concurrency', weight: 25 },
     { topic: 'caching', weight: 10 }, { topic: 'testing', weight: 25 }] };
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.unstubAllEnvs(); });
 describe('personalized practice plan preview', () => {
   it('allocates three main slots by largest remainder with canonical tie breaking', () => {
     const result = allocatePersonalizedPlan(input);
@@ -31,6 +31,7 @@ describe('personalized practice plan preview', () => {
     const result = allocatePersonalizedPlan(input);
     expect(PersonalizedPlanCandidateSchema.safeParse({ ...result, slots: result.slots.slice(1) }).success).toBe(false);
     expect(PersonalizedPlanCandidateSchema.safeParse({ ...result, previewOnly: false }).success).toBe(false);
+    expect(PersonalizedPlanCandidateSchema.safeParse({ ...result, slots: result.slots.map(s => ({ ...s, topic: 'caching' })) }).success).toBe(false);
     vi.stubEnv('NODE_ENV', 'production');
     expect(() => allocatePersonalizedPlan(input)).toThrow();
   });

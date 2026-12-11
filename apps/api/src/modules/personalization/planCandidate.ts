@@ -1,5 +1,5 @@
 import { INTERVIEW_MVP_POLICY, InterviewTrackTopics, PersonalizationSkillSchema,
-  PersonalizedPlanRequestSchema, PersonalizedPlanCandidateSchema } from '@roundset/contracts';
+  PersonalizedPlanRequestSchema, PersonalizedPlanCandidateSchema, allocateReviewedTopicSlots } from '@roundset/contracts';
 import { InvalidInputError, ServiceUnavailableError } from '../../core/errors.js';
 
 /** Deterministic preview only. No question text, AI calls, persistence,
@@ -9,18 +9,8 @@ export function allocatePersonalizedPlan(raw: unknown) {
   const parsed = PersonalizedPlanRequestSchema.safeParse(raw);
   if (!parsed.success) throw new InvalidInputError('Invalid reviewed plan');
   const { role, track, topics, reviewedSkills, confirmed } = parsed.data;
-  // Canonical track order breaks ties, independent of client array ordering.
-  const count = INTERVIEW_MVP_POLICY.maxMainQuestions;
   const canonical = InterviewTrackTopics[track].map(topic => topics.find(t => t.topic === topic)!);
-  const remaining = canonical.map(t => {
-    const units = t.weight * count;
-    return { topic: t.topic, count: Math.floor(units / 100), remainder: units % 100 };
-  });
-  const ranked = [...remaining].sort((a, b) => b.remainder - a.remainder);
-  const left = count - remaining.reduce((sum, t) => sum + t.count, 0);
-  for (let i = 0; i < left; i++) ranked[i]!.count++;
-  const slots = remaining.flatMap(t => Array.from({ length: t.count }, () => t.topic))
-    .map((topic, i) => ({ ordinal: i + 1, topic }));
+  const slots = allocateReviewedTopicSlots(track, topics);
   return PersonalizedPlanCandidateSchema.parse({
     schemaVersion: 'PersonalizedPlanCandidate.v1', role, track, topics: canonical,
     reviewedSkills: PersonalizationSkillSchema.options.filter(s => reviewedSkills.includes(s)),

@@ -89,6 +89,21 @@ function validChoices(v: { role: z.infer<typeof InterviewRoleSchema>; track: z.i
     v.topics.reduce((sum, t) => sum + t.weight, 0) === 100;
 }
 export const PersonalizedPlanRequestSchema = z.object(planChoices).strict().refine(validChoices, 'Invalid reviewed plan');
+/** Shared canonical integer allocation; callers must first validate choices. */
+export function allocateReviewedTopicSlots(track: z.infer<typeof InterviewTrackSchema>, topics: z.infer<typeof planTopics>) {
+  // Canonical track order breaks ties, independent of client array ordering.
+  const count = INTERVIEW_MVP_POLICY.maxMainQuestions;
+  const canonical = InterviewTrackTopics[track].map(topic => topics.find(t => t.topic === topic)!);
+  const remaining = canonical.map(t => {
+    const units = t.weight * count;
+    return { topic: t.topic, count: Math.floor(units / 100), remainder: units % 100 };
+  });
+  const ranked = [...remaining].sort((a, b) => b.remainder - a.remainder);
+  const left = count - remaining.reduce((sum, t) => sum + t.count, 0);
+  for (let i = 0; i < left; i++) ranked[i]!.count++;
+  return remaining.flatMap(t => Array.from({ length: t.count }, () => t.topic))
+    .map((topic, i) => ({ ordinal: i + 1, topic }));
+}
 export const PersonalizedPlanCandidateSchema = z.object({
   schemaVersion: z.literal('PersonalizedPlanCandidate.v1'), ...planChoices,
   durationMinutes: z.literal(INTERVIEW_MVP_POLICY.durationMinutes),
@@ -97,7 +112,8 @@ export const PersonalizedPlanCandidateSchema = z.object({
   method: z.literal('REVIEWED_WEIGHT_ALLOCATION'), previewOnly: z.literal(true),
 }).strict().superRefine((v, ctx) => {
   if (!validChoices(v) || v.slots.some((s, i) => s.ordinal !== i + 1 ||
-      !v.topics.some(t => t.topic === s.topic))) ctx.addIssue({ code: 'custom', message: 'Invalid plan preview' });
+      !v.topics.some(t => t.topic === s.topic)) ||
+      (validChoices(v) && v.slots.some((s, i) => s.topic !== allocateReviewedTopicSlots(v.track, v.topics)[i]?.topic))) ctx.addIssue({ code: 'custom', message: 'Invalid plan preview' });
 });
 export const PersonalizedPlanResponseSchema = z.object({ data: PersonalizedPlanCandidateSchema, meta: ResponseMetaSchema.strict() }).strict();
 export type PersonalizedPlanRequest = z.infer<typeof PersonalizedPlanRequestSchema>;
