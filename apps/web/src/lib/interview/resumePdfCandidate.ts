@@ -14,8 +14,14 @@ export async function extractPdfTextCandidate(data: Uint8Array, signal: AbortSig
   let worker: PDFWorker | undefined;
   let task: ReturnType<typeof getDocument> | undefined;
   const stop = () => { port.terminate(); };
-  signal.addEventListener('abort', stop, { once: true });
-  try {
+  let fail: () => void = () => undefined;
+  const failure = new Promise<never>((_, reject) => {
+    fail = () => { stop(); reject(invalid()); };
+  });
+  signal.addEventListener('abort', fail, { once: true });
+  port.addEventListener('error', fail, { once: true });
+  port.addEventListener('messageerror', fail, { once: true });
+  const parse = async () => {
     worker = PDFWorker.create({ port, verbosity: 0 });
     task = getDocument({
       data, worker, verbosity: 0, stopAtErrors: true, enableXfa: false,
@@ -55,8 +61,12 @@ export async function extractPdfTextCandidate(data: Uint8Array, signal: AbortSig
       if (text.length > 12000) throw invalid();
     }
     return validateExtractedResumeText(text.trim());
-  } finally {
-    signal.removeEventListener('abort', stop);
+  };
+  try { return await Promise.race([parse(), failure]); }
+  finally {
+    signal.removeEventListener('abort', fail);
+    port.removeEventListener('error', fail);
+    port.removeEventListener('messageerror', fail);
     // Destruction can wait on an unresponsive parser. Never delay hard
     // termination or leak a rejection from the best-effort cleanup promise.
     if (task) void task.destroy().catch(() => undefined);

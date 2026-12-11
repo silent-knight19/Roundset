@@ -1,17 +1,7 @@
 import { Uint8ArrayReader, ZipReader, type Entry } from '@zip.js/zip.js';
 import { RESUME_FILE_CANDIDATE_LIMITS as L } from './resumeFileBoundary';
 
-/** Conservative XML-only Office Open XML subset. No embedded binaries,
- * macros, objects, custom XML, external links or extract-to-disk operation. */
-const fixed = new Set(['[Content_Types].xml', '_rels/.rels', 'docProps/core.xml',
-  'docProps/app.xml', 'docProps/custom.xml', 'word/document.xml', 'word/_rels/document.xml.rels',
-  'word/styles.xml', 'word/stylesWithEffects.xml', 'word/settings.xml', 'word/webSettings.xml',
-  'word/fontTable.xml', 'word/numbering.xml', 'word/theme/theme1.xml', 'word/footnotes.xml',
-  'word/endnotes.xml', 'word/comments.xml']);
-const directories = new Set(['_rels/', 'docProps/', 'word/', 'word/_rels/', 'word/theme/']);
-export const isDocxXmlPart = (name: string) => fixed.has(name) ||
-  /^word\/(?:header|footer)[1-9][0-9]?\.xml$/.test(name) ||
-  /^word\/_rels\/(?:header|footer|footnotes|endnotes)[0-9]*\.xml\.rels$/.test(name);
+import { docxDirectories, isDocxXmlPart } from './resumeDocxPolicy';
 export type DocxXmlPart = { path: string; xml: string };
 const invalid = () => new Error('Unsupported or invalid resume document');
 const validSize = (n: number) => Number.isSafeInteger(n) && n >= 0;
@@ -37,7 +27,7 @@ export async function readDocxXmlCandidate(bytes: Uint8Array): Promise<DocxXmlPa
         throw invalid();
       seen.add(name.toLowerCase());
       if (entry.directory) {
-        if (!directories.has(name) || entry.uncompressedSize !== 0) throw invalid();
+        if (!docxDirectories.has(name) || entry.uncompressedSize !== 0) throw invalid();
         continue;
       }
       if (!isDocxXmlPart(name) || entry.uncompressedSize > L.maxXmlBytes) throw invalid();

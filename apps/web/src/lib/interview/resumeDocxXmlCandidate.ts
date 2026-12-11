@@ -1,5 +1,5 @@
 import { RESUME_FILE_CANDIDATE_LIMITS as L, validateExtractedResumeText } from './resumeFileBoundary';
-import { isDocxXmlPart } from './resumeDocxCandidate';
+import { isDocxXmlPart } from './resumeDocxPolicy';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const REL = 'http://schemas.openxmlformats.org/package/2006/relationships';
