@@ -35,6 +35,9 @@ import type { PersistentInterviewFixture } from './modules/interview/controller.
 import { RestrictedLocalInterviewCapability } from './modules/interview/localCapability.js';
 import { createAiCapacityFixtureRouter, type AiCapacityFixtureServices } from './routes/aiCapacityFixture.js';
 import { RuntimeProviderBudgetLedger } from './modules/ai/budget/ledger.js';
+import { createBillingRouter, type BillingRouteServices } from './routes/billing.js';
+import { createAdminRouter, type AdminRouteServices } from './routes/admin.js';
+import { createCoachingRouter, type CoachingRouteServices } from './routes/coaching.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -55,6 +58,18 @@ export interface CreateAppOptions {
   interviewFixture?: { service: PersistentInterviewFixture; authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
   interviewLocal?: { capability: RestrictedLocalInterviewCapability; service: PersistentInterviewFixture;
     authenticate: EntitlementRouteServices['authenticate']; assertReady: EntitlementRouteServices['assertReady'] };
+  runtimeRouter?: Router;
+  runtimeServices?: {
+    authenticate: EntitlementRouteServices['authenticate'];
+    assertReady: EntitlementRouteServices['assertReady'];
+    interviews?: PersistentInterviewFixture;
+    reports?: ReportCandidateService;
+    code?: CodeSnapshotCandidate;
+    personalization?: PersonalizationTextCandidate;
+    billing?: BillingRouteServices['service'];
+    admin?: AdminRouteServices['service'];
+    coaching?: CoachingRouteServices['service'];
+  };
 }
 
 /**
@@ -124,7 +139,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   }));
   app.use('/api/v1/auth', createAuthRouter({
     sessionService,
-    googleAuth: config.NODE_ENV === 'test' || config.AUTH_DEV_GOOGLE_ENABLED ? options.googleAuth : undefined,
+    googleAuth: options.googleAuth,
     allowedOrigin: config.WEB_ORIGIN,
     isProduction: config.NODE_ENV === 'production',
     flood: authFlood,
@@ -132,24 +147,24 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.use('/api/v1/auth', createStepUpRouter({
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
-    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) ? options.stepUp : undefined,
+    services: options.stepUp,
   }));
 
   app.use('/api/v1', createProfileRouter({
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
     policy: { id: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION },
     restrictedGoogleAuthenticate: local?.authenticate,
-    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) || !!local ? options.stepUp : undefined,
+    services: options.stepUp,
   }));
 
   app.use('/api/v1/auth', createPhoneRouter({
     allowedOrigin: config.WEB_ORIGIN, isProduction: config.NODE_ENV === 'production', admission: authAdmission,
-    enabled: isIsolatedMockAuthConfig(config), services: options.phone,
+    enabled: isIsolatedMockAuthConfig(config) || Boolean(options.phone), services: options.phone,
   }));
 
   app.use('/api/v1', createEntitlementRouter({
     allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
-    services: config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) || !!local ? options.entitlements : undefined,
+    services: options.entitlements ?? (config.NODE_ENV === 'test' || isIsolatedMockAuthConfig(config) || !!local ? options.entitlements : undefined),
   }));
 
   if (options.phase3Candidate) {
@@ -179,6 +194,55 @@ export function createApp(options: CreateAppOptions = {}): Express {
       assertReady: local.assertReady, authenticate: local.authenticate,
       interviews: local.service, evaluation: local.service,
     }));
+  }
+  if (options.runtimeRouter) {
+    app.use('/api/v1', options.runtimeRouter);
+  }
+  if (options.runtimeServices) {
+    const rt = options.runtimeServices;
+    if (rt.interviews) {
+      app.use('/api/v1', createInterviewRouter({
+        allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        assertReady: rt.assertReady, authenticate: rt.authenticate,
+        interviews: rt.interviews, evaluation: rt.interviews,
+      }));
+    }
+    if (rt.reports) {
+      app.use('/api/v1', createReportCandidateRouter({
+        service: rt.reports, allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        assertReady: rt.assertReady, authenticate: rt.authenticate, allowRuntime: true,
+      }));
+    }
+    if (rt.code) {
+      app.use('/api/v1', createCodeCandidateRouter({
+        service: rt.code, allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        assertReady: rt.assertReady, authenticate: rt.authenticate, allowRuntime: true,
+      }));
+    }
+    if (rt.personalization) {
+      app.use('/api/v1', createPersonalizationTextCandidateRouter({
+        service: rt.personalization, allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        assertReady: rt.assertReady, authenticate: rt.authenticate, allowRuntime: true,
+      }));
+    }
+    if (rt.billing) {
+      app.use('/api/v1', createBillingRouter({
+        allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        services: { service: rt.billing, assertReady: rt.assertReady, authenticate: rt.authenticate },
+      }));
+    }
+    if (rt.admin) {
+      app.use('/api/v1', createAdminRouter({
+        allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        services: { service: rt.admin, assertReady: rt.assertReady, authenticate: rt.authenticate },
+      }));
+    }
+    if (rt.coaching) {
+      app.use('/api/v1', createCoachingRouter({
+        allowedOrigin: config.WEB_ORIGIN, admission: authAdmission,
+        services: { service: rt.coaching, assertReady: rt.assertReady, authenticate: rt.authenticate },
+      }));
+    }
   }
   // 8. JSON body parsing bounded at 64 KiB for all remaining routes
   app.use(express.json({ limit: JSON_BODY_LIMIT_BYTES }));

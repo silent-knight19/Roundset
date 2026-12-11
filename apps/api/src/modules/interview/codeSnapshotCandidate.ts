@@ -13,6 +13,7 @@ import { InterviewStore } from './store.js';
 import { describeStaticCode } from './staticCodeCandidate.js';
 import { reviewCodeCues } from './codeReviewCandidate.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
+import type { EntitlementService } from '../entitlements/service.js';
 
 const collectionName = 'codeSnapshotsCandidate';
 const submissionsName = 'codeSubmissionsCandidate';
@@ -44,10 +45,12 @@ function project(raw: unknown): CodeCandidateSnapshot {
 export class CodeSnapshotCandidate {
   private constructor(private readonly conn: Connection, private readonly consent: RequiredConsent,
     private readonly interviews: InterviewStore, private readonly integrity: IntegrityService,
-    private readonly reviewPremium?: Phase3EntitlementCandidate) {}
+    private readonly reviewPremium?: Phase3EntitlementCandidate | EntitlementService,
+    private readonly allowRuntime = false) {}
   private check() {
-    if (process.env.NODE_ENV !== 'test' || this.conn.name !== 'roundset_test' ||
-        this.conn.host !== '127.0.0.1' || this.conn.readyState !== 1 || !this.conn.db) throw unavailable();
+    if (!this.allowRuntime && (process.env.NODE_ENV !== 'test' || this.conn.name !== 'roundset_test' ||
+        this.conn.host !== '127.0.0.1')) throw unavailable();
+    if (this.conn.readyState !== 1 || !this.conn.db) throw unavailable();
     return this.conn.db;
   }
   static async createReplicaFixture(conn: Connection, consent: RequiredConsent) {
@@ -84,7 +87,19 @@ export class CodeSnapshotCandidate {
     const fixture = await this.createReplicaFixture(conn, consent);
     const premium = new Phase3EntitlementCandidate(conn);
     await premium.initialize();
-    return new CodeSnapshotCandidate(conn, fixture.consent, fixture.interviews, fixture.integrity, premium);
+    return new CodeSnapshotCandidate(conn, fixture.consent, fixture.interviews, fixture.integrity, premium, false);
+  }
+  static async createProduction(conn: Connection, consent: RequiredConsent, entitlements: EntitlementService) {
+    if (conn.readyState !== 1 || !conn.db || !consent?.policyId?.trim() || !consent.version?.trim()) throw unavailable();
+    const interviews = new InterviewStore(conn, undefined, true);
+    await interviews.initialize();
+    const integrity = new IntegrityService(conn);
+    await integrity.initialize();
+    const rows = conn.db.collection<Stored>(collectionName);
+    await rows.createIndex(exactIndex, { unique: true });
+    const submissions = conn.db.collection<StoredSubmission>(submissionsName);
+    await submissions.createIndex(submissionIndex, { unique: true });
+    return new CodeSnapshotCandidate(conn, Object.freeze({ ...consent }), interviews, integrity, entitlements, true);
   }
   private rows() { return this.check().collection<Stored>(collectionName); }
   private submissions() { return this.check().collection<StoredSubmission>(submissionsName); }

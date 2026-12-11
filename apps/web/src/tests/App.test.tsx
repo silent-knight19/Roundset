@@ -61,26 +61,23 @@ describe('App and Navigation Tests', () => {
     expect(screen.getByRole('link', { name: /Return to Home/i })).toBeTruthy();
   });
 
-  it('ensures no actual admin access is available', () => {
-    globalThis.fetch = vi.fn().mockImplementation(() => new Promise(() => {}));
+  it('gates admin route when unauthenticated', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: { code: 'AUTH_REQUIRED', message: 'No session' } }),
+    } as unknown as Response);
 
-    // 1. Check navigation placeholder is non-interactive
     const homeRouter = createMemoryRouter(routes, { initialEntries: ['/'] });
     const { unmount } = render(<App router={homeRouter} />);
-
-    const adminPlaceholder = screen.getByText(/Admin \(Disabled\)/i);
-    expect(adminPlaceholder.getAttribute('aria-disabled')).toBe('true');
-    expect(adminPlaceholder.tagName.toLowerCase()).not.toBe('a');
+    expect(screen.queryByRole('link', { name: /^Admin$/i })).toBeNull();
     unmount();
 
-    // 2. Direct navigation to /admin displays 404 Not Found
     const adminRouter = createMemoryRouter(routes, { initialEntries: ['/admin'] });
     render(<App router={adminRouter} />);
-
-    expect(screen.getByRole('heading', { name: /Page Not Found/i })).toBeTruthy();
-    expect(
-      screen.getByText(/no administrative interface is accessible without verified authentication/i),
-    ).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Sign in/i })).toBeTruthy();
+    });
   });
 
   it('gates interview route when unauthenticated and renders when authenticated', async () => {
@@ -197,14 +194,13 @@ describe('App and Navigation Tests', () => {
     await waitFor(() => expect(screen.getAllByText(/Interview service unavailable/i).length).toBeGreaterThan(0));
   });
 
-  it('shows the approved catalog without offering checkout', () => {
+  it('shows the approved catalog and sandbox-only billing notice', () => {
     globalThis.fetch = vi.fn().mockImplementation(() => new Promise(() => {}));
     const testRouter = createMemoryRouter(routes, { initialEntries: ['/pricing'] });
     render(<App router={testRouter} />);
 
-    expect(screen.getByRole('heading', { name: /Plans & Pricing Catalog/i })).toBeTruthy();
-    expect(screen.getByText(/Paid and VIP activation are not available yet/i)).toBeTruthy();
-    expect(screen.getByText(/No checkout or payment processing is enabled/i)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /Plans & Sandbox Billing/i })).toBeTruthy();
+    expect(screen.getByText(/No real payment processor or card details are used/i)).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'VIP / Demo' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /buy|subscribe|checkout/i })).toBeNull();
   });

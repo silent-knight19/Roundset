@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { INTERVIEW_MVP_POLICY, isTerminalInterviewStatus, type CandidateInterviewSnapshot, type IntegrityStatusProjection, type StartInterviewResponse, type StartInterviewPendingResponse, type AdvanceInterviewTurnResponse, type AdvanceInterviewTurnPendingResponse, type FinalizeInterviewTurnResponse } from '@roundset/contracts';
 import { InterviewClientError, type InterviewClient, type InterviewOperation } from '../../lib/interview/interviewClient';
@@ -9,6 +9,10 @@ import { Notice, field, panel, primary, secondary, readable, safeMessage } from 
 import { IntegrityStatusPanel } from './IntegrityStatusPanel';
 import { PracticeObservations } from './PracticeObservations';
 import { VoiceInterviewConsumer, type VoiceRuntime } from './VoiceInterviewConsumer';
+
+const CodeWorkspaceCandidate = lazy(() =>
+  import('./CodeWorkspaceCandidate').then((m) => ({ default: m.CodeWorkspaceCandidate })),
+);
 
 type Generation = StartInterviewResponse['data'] | StartInterviewPendingResponse['data'] | AdvanceInterviewTurnResponse['data'] | AdvanceInterviewTurnPendingResponse['data'];
 type ClosedTurn = { id: string; sequence: number };
@@ -29,6 +33,7 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
   const microphoneBusy = useRef(false);
   const [microphoneCheckBusy, setMicrophoneCheckBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<CandidateInterviewSnapshot | null>(null);
+  const [showCodeEditor, setShowCodeEditor] = useState(false);
   const authoritative = useRef<CandidateInterviewSnapshot | null>(null);
   const [draft, setDraft] = useState('');
   const [observedAt, setObservedAt] = useState(0);
@@ -452,6 +457,12 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
             <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-slate-500">{draft.length} / {INTERVIEW_MVP_POLICY.maxAnswerCharacters} characters</span><button className={primary} disabled={!canAnswer || !draft.trim()} onClick={finalize}>Done answering</button></div>
             <p className="text-xs text-slate-500">A finalized answer cannot be edited. The next question requires a separate server operation.</p>
             {voiceAllowed && loadVoiceRuntime && <><button type="button" className={secondary} disabled={!canAnswer || microphoneCheckBusy} onClick={() => void enterVoice()}>Open voice workspace</button>{microphoneCheckBusy && <Notice>Stop the readiness microphone check and resolve any permission prompt before opening voice.</Notice>}</>}
+            <button type="button" className={secondary} onClick={() => setShowCodeEditor(v => !v)}>{showCodeEditor ? 'Hide coding workspace' : 'Open coding workspace'}</button>
+            {showCodeEditor && (
+              <Suspense fallback={<p className="text-xs text-slate-500">Loading coding workspace…</p>}>
+                <CodeWorkspaceCandidate client={client} interviewId={id} binding={{ questionId: question.questionId, turnId: question.turnId, expectedSequence: snapshot.publicSequence }} active={canAnswer} />
+              </Suspense>
+            )}
           </> : <div className="space-y-4"><p className="text-sm text-slate-600">{snapshot.status === 'PREFLIGHT' ? 'Verify readiness before starting. No question or timer is committed yet.' : snapshot.status === 'READY' ? 'Ready for the first committed question. The server starts the timer and consumes the credit.' : snapshot.status === 'RECOVERING' ? 'The server requires recovery before continuing.' : closedTurn ? 'Your answer is finalized. Request the next question when ready.' : 'No playable question is currently committed. Check server state.'}</p>
             {['PREFLIGHT', 'READY'].includes(snapshot.status) && preflightEnforced && !monitor.preflight.ready && (
               <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">

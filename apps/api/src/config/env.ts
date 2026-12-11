@@ -129,6 +129,11 @@ export const EnvSchema = z
     AUTH_DEV_GOOGLE_ENABLED: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .default(false).transform(value => value === true || value === 'true' || value === '1'),
     FIREBASE_PROJECT_ID: z.string().optional(),
+    GROQ_API_KEY: z.string().optional(),
+    GROQ_MODEL: z.string().default('qwen/qwen3.8-27b'),
+    ADMIN_BOOTSTRAP_EMAIL: z.string().optional(),
+    BILLING_MODE: z.enum(['sandbox']).default('sandbox'),
+    SANDBOX_WEBHOOK_SECRET: z.string().min(16).optional(),
     ROUNDSET_LOCAL_INTERVIEW_ENABLED: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .transform(value => value === true || value === 'true' || value === '1').optional(),
 

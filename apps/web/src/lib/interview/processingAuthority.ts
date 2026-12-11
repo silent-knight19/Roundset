@@ -1,4 +1,5 @@
 import type { VoiceRuntime } from '../../components/interview/VoiceInterviewConsumer';
+import { approvedConsentText } from '../auth/consentPolicy';
 
 /** Internal normalized adapter output, NOT an HTTP schema or approval receipt.
  * Only the designated accepted server adapter may produce it. No adapter or
@@ -23,10 +24,69 @@ export interface ProcessingAuthority {
   subscribe?: (invalidate: () => void) => () => void;
 }
 export type ProcessingLease = { userId: string; sessionId: string; expiresAt: number; interview: boolean; evaluation: boolean; voice: boolean };
-const approvedProcessingPolicies: ReadonlyArray<{ policyId: string; version: string; text: string }> = [];
 export function approvedProcessingText(policyId: string, version: string): string | null {
-  const policy = approvedProcessingPolicies.find(p => p.policyId === policyId && p.version === version);
-  return policy?.text.trim() ? policy.text : null;
+  return approvedConsentText(policyId, version);
+}
+
+/**
+ * Default runtime ProcessingAuthority backed by the authenticated account profile
+ * and server-recorded privacy consent, with lazy-loaded local voice runtime.
+ */
+export function createDefaultProcessingAuthority(): ProcessingAuthority {
+  return {
+    async read({ bearer, signal }): Promise<ProcessingProjection | null> {
+      const resp = await fetch('/api/v1/account/profile', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          Accept: 'application/json',
+        },
+        credentials: 'include',
+        signal,
+      });
+      if (!resp.ok) return null;
+      const body = (await resp.json()) as {
+        data?: {
+          userId?: string;
+          sessionId?: string;
+          activePolicyId?: string;
+          activeConsentVersion?: string;
+          consentAcceptedAt?: string | null;
+        };
+      };
+      const d = body.data;
+      if (!d?.userId || !d?.activePolicyId || !d?.activeConsentVersion) return null;
+      const nowIso = new Date().toISOString();
+      const validUntilIso = new Date(Date.now() + 30_000).toISOString();
+      return {
+        version: 1,
+        userId: d.userId,
+        sessionId: d.sessionId ?? '',
+        serverNow: nowIso,
+        validUntil: validUntilIso,
+        policyId: d.activePolicyId,
+        policyVersion: d.activeConsentVersion,
+        consent: {
+          policyId: d.activePolicyId,
+          policyVersion: d.activeConsentVersion,
+          accepted: Boolean(d.consentAcceptedAt),
+        },
+        availability: {
+          interview: Boolean(d.consentAcceptedAt),
+          evaluation: Boolean(d.consentAcceptedAt),
+          browserSpeechRecognition: Boolean(d.consentAcceptedAt),
+        },
+      };
+    },
+    async loadVoiceRuntime(): Promise<VoiceRuntime> {
+      if (import.meta.env.DEV) {
+        const mod = await import('./candidateVoiceRuntime');
+        return mod.candidateVoiceRuntime;
+      }
+      const mod = await import('./browserVoiceRuntime');
+      return mod.browserVoiceRuntime;
+    },
+  };
 }
 function record(v: unknown): v is Record<string, unknown> { return typeof v === 'object' && v !== null && !Array.isArray(v); }
 function exact(v: Record<string, unknown>, keys: readonly string[]) { return Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k)); }

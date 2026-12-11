@@ -5,6 +5,7 @@ import { HttpError, NotFoundError, ServiceUnavailableError } from '../../core/er
 import { runAuthTransaction } from '../auth/transaction.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
+import type { EntitlementService } from '../entitlements/service.js';
 import { InterviewStore } from '../interview/store.js';
 import type { InterviewRecord, QuestionRecord, ResponseRecord } from '../interview/storageSchemas.js';
 import { restrictedQuestion } from '../ai/rubrics/restricted.js';
@@ -60,8 +61,9 @@ const validDate = (d: Date) => Number.isFinite(d.getTime());
 /** Build only from server-loaded, completed immutable history and validated
  * score details. Follow-ups contribute to the parent rubric, not extra grades. */
 export function buildReportCandidate(row: InterviewRecord, completedAt: number,
-  questions: QuestionRecord[], responses: ResponseRecord[], raw: GroupedScoreDetails) {
-  if (process.env.NODE_ENV !== 'test') throw unavailable();
+  questions: QuestionRecord[], responses: ResponseRecord[], raw: GroupedScoreDetails,
+  options?: { allowRuntime?: boolean }) {
+  if (!options?.allowRuntime && process.env.NODE_ENV !== 'test') throw unavailable();
   const details = parseGroupedScoreDetails(raw);
   if (row.status !== 'COMPLETED' || row.slotActive || row.claim || row.generationNeeded ||
       details.interviewId !== row.interviewId || details.completedAt !== completedAt ||
@@ -96,13 +98,17 @@ export function buildReportCandidate(row: InterviewRecord, completedAt: number,
       answeredAt: r?.finalizedAt.toISOString() ?? null };
   });
   const scores = mains.map((q, index) => {
-    const expected = restrictedQuestion(row.config, index);
-    if (!same(q.proposal, expected)) throw invalid();
     const d = details.questions[index];
+    if (!d || d.questionId !== q.questionId || !byTurn.has(q.turnId) || q.proposal.schemaVersion !== 'QuestionProposal.v1') throw invalid();
+    const expected = options?.allowRuntime ? q.proposal : restrictedQuestion(row.config, index);
+    if (!options?.allowRuntime && !same(q.proposal, expected)) throw invalid();
     const concept = expected.expectedConcepts[0] ?? '';
-    const example = examples[concept], tips = coaching[concept];
-    if (!d || d.questionId !== q.questionId || !example || !tips || !byTurn.has(q.turnId) ||
-        d.criteria.length !== expected.scoringRubric.length) throw invalid();
+    const example = examples[concept] ?? `Address ${expected.expectedConcepts.join(', ')} with concrete invariants, trade-offs, and failure handling.`;
+    const tips = coaching[concept] ?? [
+      'State the core invariant and boundary conditions explicitly.',
+      'Explain failure modes, concurrency edge cases, and verification.',
+    ];
+    if (d.criteria.length !== expected.scoringRubric.length) throw invalid();
     const related = transcript.filter(t => t.questionId === q.questionId || t.parentQuestionId === q.questionId);
     const criteria = d.criteria.map((c, i) => {
       const rubric = expected.scoringRubric[i];
@@ -134,8 +140,9 @@ export type PremiumReportCandidate = PremiumReportCandidateData;
  * Reads never create scores or make AI requests. No additional stored report
  * copies; existing purge guard continues to block unhandled source data. */
 export class ReportCandidateService {
-  private constructor(private readonly conn: Connection, private readonly entitlements: Phase3EntitlementCandidate,
-    private readonly interviews: InterviewStore, private readonly evaluations: DurableEvaluationStore) {}
+  private constructor(private readonly conn: Connection, private readonly entitlements: Phase3EntitlementCandidate | EntitlementService,
+    private readonly interviews: InterviewStore, private readonly evaluations: DurableEvaluationStore,
+    private readonly allowRuntime = false) {}
   static async createFixture(conn: Connection) {
     if (process.env.NODE_ENV !== 'test' || conn.name !== 'roundset_test' || conn.host !== '127.0.0.1') throw unavailable();
     const evaluations = await DurableEvaluationStore.createReplicaFixture(conn);
@@ -143,10 +150,14 @@ export class ReportCandidateService {
     await interviews.initialize();
     const entitlements = new Phase3EntitlementCandidate(conn);
     await entitlements.initialize();
-    return new ReportCandidateService(conn, entitlements, interviews, evaluations);
+    return new ReportCandidateService(conn, entitlements, interviews, evaluations, false);
+  }
+  static async createProduction(conn: Connection, entitlements: EntitlementService, interviews: InterviewStore, evaluations: DurableEvaluationStore) {
+    if (conn.readyState !== 1) throw unavailable();
+    return new ReportCandidateService(conn, entitlements, interviews, evaluations, true);
   }
   async practiceAnalytics(claims: AccessTokenPayload) {
-    if (process.env.NODE_ENV !== 'test') throw unavailable();
+    if (!this.allowRuntime && process.env.NODE_ENV !== 'test') throw unavailable();
     return runAuthTransaction(this.conn, async tx => {
       await this.entitlements.requirePremium(claims, tx);
       const rows = await this.interviews.history(claims.sub, PRACTICE_ANALYTICS_LIMITS.historyRows + 1, null, tx);
@@ -158,7 +169,7 @@ export class ReportCandidateService {
           const details = await this.evaluations.reportDetailsForFixture(claims.sub, row.interviewId, at, row.generationEpoch, tx);
           if (details) report = buildReportCandidate(row, at,
             await this.interviews.questions(claims.sub, row.interviewId, tx),
-            await this.interviews.responses(claims.sub, row.interviewId, tx), details);
+            await this.interviews.responses(claims.sub, row.interviewId, tx), details, { allowRuntime: this.allowRuntime });
         }
         items.push({ interviewId: row.interviewId, config: row.config, status: row.status, report });
       }
@@ -166,7 +177,7 @@ export class ReportCandidateService {
     });
   }
   async read(claims: AccessTokenPayload, interviewId: string): Promise<PremiumReportCandidate> {
-    if (process.env.NODE_ENV !== 'test' || !InterviewResourceIdSchema.safeParse(interviewId).success) throw unavailable();
+    if ((!this.allowRuntime && process.env.NODE_ENV !== 'test') || !InterviewResourceIdSchema.safeParse(interviewId).success) throw unavailable();
     return runAuthTransaction(this.conn, async tx => {
       await this.entitlements.requirePremium(claims, tx);
       const row = await this.interviews.get(claims.sub, interviewId, tx);
@@ -176,7 +187,7 @@ export class ReportCandidateService {
       if (!details) throw invalid();
       const questions = await this.interviews.questions(claims.sub, interviewId, tx);
       const responses = await this.interviews.responses(claims.sub, interviewId, tx);
-      const report = buildReportCandidate(row, completedAt, questions, responses, details);
+      const report = buildReportCandidate(row, completedAt, questions, responses, details, { allowRuntime: this.allowRuntime });
       return report;
     });
   }
