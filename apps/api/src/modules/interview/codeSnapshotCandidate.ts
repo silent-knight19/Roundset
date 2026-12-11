@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Types, type ClientSession, type Connection } from 'mongoose';
 import { z } from 'zod';
 import { CODE_CANDIDATE_LIMITS as L, CodeCandidateSnapshotSchema, ReadCodeCandidateSchema,
-  SaveCodeCandidateSchema, CodeSubmissionCandidateSchema,
+  SaveCodeCandidateSchema, CodeSubmissionCandidateSchema, InterviewResourceIdSchema,
   type CodeCandidateSnapshot, type ReadCodeCandidate } from '@roundset/contracts';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../../core/errors.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authorizationFence.js';
@@ -182,6 +182,51 @@ export class CodeSnapshotCandidate {
       const result = await this.verifyFinalized(claims.sub, interviewId, turnId, tx);
       if (!result) throw conflict();
       return reviewCodeCues(result.snapshot);
+    });
+  }
+  /** Internal self-export candidate for one existing turn. Privacy access,
+   * not premium review or consent to AI processing. No HTTP mount, cached
+   * export snapshot, deletion handler or lifecycle policy. */
+  async exportOwnedTurnCandidate(claims: AccessTokenPayload, raw: unknown) {
+    this.check();
+    const scope = z.object({ interviewId: InterviewResourceIdSchema, turnId: InterviewResourceIdSchema }).strict().safeParse(raw);
+    if (!scope.success) throw invalid();
+    const { interviewId, turnId } = scope.data;
+    return runAuthTransaction(this.conn, async tx => {
+      // Self-export remains available after consent withdrawal and plan
+      // downgrade, but only for a current active authenticated account.
+      await fenceAuthorizedMutation(this.conn, claims, tx, null);
+      const row = await this.interviews.get(claims.sub, interviewId, tx);
+      const question = (await this.interviews.questions(claims.sub, interviewId, tx)).find(q => q.turnId === turnId);
+      if (!question) throw conflict();
+      const docs = await this.rows().find({ userId: row.userId, interviewId, turnId },
+        { session: tx, maxTimeMS: 5000 }).sort({ revision: 1 }).limit(L.maxRevisionsPerTurn + 1).toArray();
+      if (docs.length > L.maxRevisionsPerTurn) throw unavailable();
+      const snapshots = docs.map((doc, i) => {
+        const { _id: _mongoId, ...rawRecord } = doc;
+        const parsed = storedSchema.safeParse(rawRecord);
+        if (!parsed.success || !parsed.data.userId.equals(row.userId)) throw unavailable();
+        const snapshot = project(rawRecord);
+        if (snapshot.interviewId !== interviewId || snapshot.turnId !== turnId ||
+            snapshot.questionId !== question.questionId || snapshot.revision !== i + 1 ||
+            (i > 0 && (snapshot.publicSequence !== docs[0]?.publicSequence ||
+              Date.parse(snapshot.savedAt) < Date.parse(docs[i - 1]!.savedAt)))) throw unavailable();
+        return snapshot;
+      });
+      const bound = await this.verifyFinalized(claims.sub, interviewId, turnId, tx);
+      const submission = bound ? {
+        sourceRevision: bound.submission.sourceRevision,
+        finalizedAt: bound.submission.finalizedAt,
+        finalizedSequence: bound.submission.finalizedSequence,
+      } : null;
+      // Missing binding does not imply that saved drafts were submitted.
+      const result = {
+        schemaVersion: 'CodeTurnSelfExportCandidate.v1' as const,
+        interviewId, questionId: question.questionId, turnId, snapshots, submission,
+        scope: 'SINGLE_TURN_ONLY' as const,
+      };
+      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 5 * 1024 * 1024) throw unavailable();
+      return result;
     });
   }
   private async current(claims: AccessTokenPayload, interviewId: string, input: ReadCodeCandidate, tx: ClientSession) {

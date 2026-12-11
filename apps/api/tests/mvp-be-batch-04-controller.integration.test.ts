@@ -199,6 +199,12 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     const source = 'class Synthetic {\n  void run() { for (;;) break; }\n}\n';
     const first = await code.save(f.claims, id, { ...input, expectedRevision: 0, language: 'JAVA', source });
     const latest = await code.save(f.claims, id, { ...input, expectedRevision: first.revision, language: 'JAVA', source: source + '// revision 2' });
+    const exportScope = { interviewId: id, turnId: q.turnId };
+    const draftExport = await code.exportOwnedTurnCandidate(f.claims, exportScope);
+    expect(draftExport).toMatchObject({ scope: 'SINGLE_TURN_ONLY', submission: null, snapshots: [first, latest] });
+    await expect(code.exportOwnedTurnCandidate(foreign.claims, exportScope)).rejects.toThrow();
+    await expect(code.exportOwnedTurnCandidate(f.claims, { ...exportScope, userId: String(foreign.user._id) })).rejects.toThrow();
+    await expect(code.exportOwnedTurnCandidate(f.claims, { interviewId: id, turnId: 'unknown' })).rejects.toThrow();
     const answer = { questionId: q.questionId, expectedSequence: state.publicSequence,
       revision: 0, answerText: 'Synthetic reasoning', codeRevision: latest.revision };
     const bindings = conn.db!.collection('codeSubmissionsCandidate');
@@ -218,6 +224,12 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     } });
     const stored = await bindings.findOne(scope);
     expect(JSON.stringify(stored)).not.toContain(latest.source);
+    const finalizedExport = await code.exportOwnedTurnCandidate(f.claims, exportScope);
+    expect(finalizedExport).toMatchObject({ snapshots: [first, latest],
+      submission: { sourceRevision: latest.revision, finalizedSequence: finalized.interview.publicSequence } });
+    expect(JSON.stringify(finalizedExport)).not.toContain('sourceDigest');
+    expect(JSON.stringify(finalizedExport)).not.toContain('operationId');
+    expect(JSON.stringify(finalizedExport)).not.toContain('userId');
     expect((await controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code)).operationReceipt)
       .toEqual(finalized.operationReceipt);
     await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, { ...answer, codeRevision: 1 }, code)).rejects.toThrow();
@@ -247,13 +259,22 @@ describe.skipIf(!enabled)('MVP-BE-BATCH-04 persistent isolated interview journey
     await expect(review.completedReviewCandidate(foreign.claims, id, q.turnId)).rejects.toThrow();
     await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
     await expect(review.completedReviewCandidate(f.claims, id, q.turnId)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    expect(await code.exportOwnedTurnCandidate(f.claims, exportScope)).toEqual(finalizedExport);
+    await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { consentVersion: 'withdrawn' } });
+    expect(await code.exportOwnedTurnCandidate(f.claims, exportScope)).toEqual(finalizedExport);
+    await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { consentVersion: required.version } });
     await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: null } });
     await expect(assertNoUnhandledAccountData(conn, f.user._id, new Set(['codeSubmissionsCandidate']))).rejects.toThrow();
     // Tamper in a disposable database only: no review from unverified source.
     await conn.db!.collection('codeSnapshotsCandidate').updateOne({ interviewId: id, revision: 2 }, { $set: { source: 'changed after submission' } });
     await expect(code.completedStaticReview(f.claims, id, q.turnId)).rejects.toThrow();
     await expect(review.completedReviewCandidate(f.claims, id, q.turnId)).rejects.toThrow();
+    await expect(code.exportOwnedTurnCandidate(f.claims, exportScope)).rejects.toThrow();
     await expect(controller.finalizeWithCodeCandidate(ctx(f.claims), id, q.turnId, answer, code)).rejects.toThrow();
+    await conn.db!.collection('codeSnapshotsCandidate').updateOne({ interviewId: id, revision: 2 }, { $set: { source: latest.source } });
+    expect(await code.exportOwnedTurnCandidate(f.claims, exportScope)).toEqual(finalizedExport);
+    await getUserModel(conn).updateOne({ _id: f.user._id }, { $set: { accountStatus: 'PENDING_DELETION' } });
+    await expect(code.exportOwnedTurnCandidate(f.claims, exportScope)).rejects.toThrow();
   }, 30000);
 
   it('concurrent create and start exactly once; post-start abort does not refund', async () => {
