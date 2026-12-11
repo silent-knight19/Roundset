@@ -9,6 +9,7 @@ import { runAuthTransaction } from '../auth/transaction.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
 import { scanRepositoryFixture, type RepositoryFixtureTransport } from './repositoryCandidate.js';
 import { RepositoryLiveCandidate } from './repositoryLiveCandidate.js';
+import { allocatePersonalizedPlan } from './planCandidate.js';
 
 const aliases: Record<PersonalizationSkill, RegExp> = {
   REST_API: /\b(?:rest(?:ful)?|apis?)\b/i, HTTP: /\bhttps?\b/i,
@@ -97,6 +98,9 @@ export class PersonalizationTextCandidate {
   }
   jd(claims: AccessTokenPayload, input: unknown) {
     return this.authorize(claims, () => suggestPracticeTopics(input));
+  }
+  plan(claims: AccessTokenPayload, input: unknown) {
+    return this.authorize(claims, () => allocatePersonalizedPlan(input));
   }
   async repository(claims: AccessTokenPayload, input: unknown) {
     await this.authorize(claims, () => undefined);

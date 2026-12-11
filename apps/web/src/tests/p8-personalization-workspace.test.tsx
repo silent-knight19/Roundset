@@ -74,6 +74,22 @@ describe('personalization preview', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirm preview weights' }));
     expect(screen.getByText(/No interview has been created/)).toBeTruthy();
     expect(f.fetcher).toHaveBeenCalledTimes(2);
+    f.fetcher.mockResolvedValueOnce(reply({ schemaVersion: 'PersonalizedPlanCandidate.v1',
+      role: 'backend_engineer', track: 'node_ts', confirmed: true, reviewedSkills: ['NODE_JS'],
+      topics: [{ topic: 'api_design', weight: 40 }, { topic: 'concurrency', weight: 25 },
+        { topic: 'caching', weight: 10 }, { topic: 'testing', weight: 25 }],
+      slots: [{ ordinal: 1, topic: 'api_design' }, { ordinal: 2, topic: 'concurrency' }, { ordinal: 3, topic: 'testing' }],
+      durationMinutes: 15, method: 'REVIEWED_WEIGHT_ALLOCATION', previewOnly: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate interview plan preview' }));
+    await screen.findByLabelText('Personalized plan preview');
+    expect(f.fetcher.mock.calls[2]?.[0]).toBe('/api/v1/personalization/plan');
+    expect(JSON.parse(String(f.fetcher.mock.calls[2]?.[1]?.body))).toEqual({
+      role: 'backend_engineer', track: 'node_ts', confirmed: true, reviewedSkills: ['NODE_JS'],
+      topics: [{ topic: 'api_design', weight: 40 }, { topic: 'concurrency', weight: 25 },
+        { topic: 'caching', weight: 10 }, { topic: 'testing', weight: 25 }],
+    });
+    act(() => { window.dispatchEvent(new Event('pagehide')); });
+    expect(screen.queryByLabelText('Personalized plan preview')).toBeNull();
   });
   it('renders only bounded repository summaries and requires separate skill confirmation', async () => {
     const f = fixture(); f.fetcher.mockResolvedValueOnce(reply(repository)); f.mount();

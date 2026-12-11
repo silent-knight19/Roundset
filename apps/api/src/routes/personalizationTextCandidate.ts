@@ -1,7 +1,7 @@
 import { Router, json, type RequestHandler } from 'express';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { isIP } from 'node:net';
-import { PERSONALIZATION_CANDIDATE_LIMITS as L, InterviewEmptyQuerySchema, ResumeTextCandidateResponseSchema, JdCandidateResponseSchema, RepositoryCandidateResponseSchema } from '@roundset/contracts';
+import { PERSONALIZATION_CANDIDATE_LIMITS as L, InterviewEmptyQuerySchema, ResumeTextCandidateResponseSchema, JdCandidateResponseSchema, RepositoryCandidateResponseSchema, PersonalizedPlanResponseSchema } from '@roundset/contracts';
 import { InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
 import { getRequestId } from '../core/request-id.js';
 import { createOriginAndFetchMetadataMiddleware } from '../modules/auth/session/middleware.js';
@@ -30,7 +30,7 @@ export function createPersonalizationTextCandidateRouter(options: {
     keyGenerator: req => { const ip = extractTrustedClientIp(req); return isIP(ip) ? ipKeyGenerator(ip, 64) : 'unknown'; },
     handler: (_req, res, next) => { res.setHeader('Retry-After', '60'); next(new RateLimitExceededError(60, 'AUTH_RATE_LIMITED')); } });
   let active = 0;
-  function handle(kind: 'resume' | 'jd' | 'repository'): RequestHandler {
+  function handle(kind: 'resume' | 'jd' | 'repository' | 'plan'): RequestHandler {
     return async (req, res, next) => {
       try {
         if (process.env.NODE_ENV !== 'test' || active >= 2) throw new ServiceUnavailableError('Personalization unavailable');
@@ -45,7 +45,9 @@ export function createPersonalizationTextCandidateRouter(options: {
             ? ResumeTextCandidateResponseSchema.parse({ data: await options.service.resume(claims, req.body), meta })
             : kind === 'jd'
               ? JdCandidateResponseSchema.parse({ data: await options.service.jd(claims, req.body), meta })
-              : RepositoryCandidateResponseSchema.parse({ data: await options.service.repository(claims, req.body), meta });
+              : kind === 'plan'
+                ? PersonalizedPlanResponseSchema.parse({ data: await options.service.plan(claims, req.body), meta })
+                : RepositoryCandidateResponseSchema.parse({ data: await options.service.repository(claims, req.body), meta });
           res.status(200).json(data);
         } finally { active--; }
       } catch (error) { next(error); }
@@ -62,5 +64,6 @@ export function createPersonalizationTextCandidateRouter(options: {
   router.post('/personalization/resume', headers, origin, flood, limiter, jsonOnly, parse, handle('resume'));
   router.post('/personalization/jd', headers, origin, flood, limiter, jsonOnly, parse, handle('jd'));
   router.post('/personalization/repository', headers, origin, flood, limiter, jsonOnly, parse, handle('repository'));
+  router.post('/personalization/plan', headers, origin, flood, limiter, jsonOnly, parse, handle('plan'));
   return router;
 }
