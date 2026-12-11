@@ -797,6 +797,9 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     } };
     const app = createApp({ env, reportFixture });
     const unmounted = createApp({ env });
+    const analytics = (token = 'fixture-owner') => request(app).get('/api/v1/analytics/practice').set('Authorization', 'Bearer ' + token);
+    expect((await request(unmounted).get('/api/v1/analytics/practice')).status).toBe(404);
+    expect((await analytics()).status).toBe(403);
     expect((await request(unmounted).get('/api/v1/interviews/' + f.row.interviewId + '/report')).status).toBe(404);
     expect(() => createApp({ env: { ...env, NODE_ENV: 'production' }, reportFixture })).toThrow('Invalid report test composition');
     const get = (suffix = '', token = 'fixture-owner', id = f.row.interviewId) =>
@@ -825,6 +828,18 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
       scores: [{ questionId: e.questionId, score: 10, modelAnswerSource: 'RESTRICTED_REFERENCE_V1',
         criteria: [{ improvement: null }, { improvement: null }] }] });
     expect(report.body.data.scores[0].modelAnswer).toContain('idempotency key');
+    const summary = await analytics();
+    expect(summary.status).toBe(200);
+    expect(summary.headers['cache-control']).toBe('no-store');
+    expect(summary.body.data).toMatchObject({ completed: 1, withoutDetailedEvaluation: 0,
+      cohorts: [{ mainQuestionCount: 1, averageScore: 10, changeTenths: null, latestPracticeFocus: null,
+        attempts: [{ interviewId: f.row.interviewId, score: 10 }] }], mastery: 'NOT_ESTIMATED' });
+    expect(JSON.stringify(summary.body)).not.toContain('unique key');
+    const foreignAnalytics = await analytics('fixture-stranger');
+    expect(foreignAnalytics.status).toBe(200);
+    expect(foreignAnalytics.body.data).toMatchObject({ completed: 0, cohorts: [] });
+    expect((await analytics().set('Origin', 'https://evil.example.test')).status).toBe(403);
+    expect((await analytics().query({ userId: stranger.claims.sub })).status).toBe(400);
     expect(JSON.stringify(report.body)).not.toContain('claimNonce');
     const pdf = await get('.pdf');
     expect(pdf.status).toBe(200);
@@ -839,6 +854,7 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
     expect((await get()).status).toBe(403);
     expect((await get('.pdf')).status).toBe(403);
+    expect((await analytics()).status).toBe(403);
     await grants.updateOne({ _id: grant._id }, { $set: { revokedAt: null, startsAt: new Date(Date.now() - 60000),
       endsAt: new Date(Date.now() - 1000) } });
     expect((await get()).status).toBe(403);
@@ -868,11 +884,15 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { accountStatus: 'PENDING_DELETION' } });
     expect((await get()).status).toBe(401);
     expect((await get('.pdf')).status).toBe(401);
+    expect((await analytics()).status).toBe(401);
     await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { accountStatus: 'ACTIVE' } });
     // An aggregate-only historical result is not reconstructed or rescored.
     await conn.db!.collection('evaluations').updateOne({ interviewId: f.row.interviewId }, { $unset: { scoreDetails: '' } });
     expect((await get()).status).toBe(409);
     expect((await get('.pdf')).status).toBe(409);
+    const legacy = await analytics();
+    expect(legacy.status).toBe(200);
+    expect(legacy.body.data).toMatchObject({ completed: 1, withoutDetailedEvaluation: 1, cohorts: [] });
     expect(await e.boundary.result(f.claims, f.row.interviewId)).toEqual({ status: 'AVAILABLE', overallScore: 10 });
     expect(f.transport).toHaveBeenCalledTimes(2);
   }, 30000);

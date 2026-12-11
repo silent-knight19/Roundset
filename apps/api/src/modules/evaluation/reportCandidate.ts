@@ -1,5 +1,6 @@
 import type { Connection } from 'mongoose';
-import { InterviewResourceIdSchema, PremiumReportCandidateSchema, type PremiumReportCandidateData } from '@roundset/contracts';
+import { InterviewResourceIdSchema, PremiumReportCandidateSchema, PRACTICE_ANALYTICS_LIMITS,
+  type PremiumReportCandidateData } from '@roundset/contracts';
 import { HttpError, NotFoundError, ServiceUnavailableError } from '../../core/errors.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
@@ -9,6 +10,7 @@ import type { InterviewRecord, QuestionRecord, ResponseRecord } from '../intervi
 import { restrictedQuestion } from '../ai/rubrics/restricted.js';
 import { aggregateGroupedScore, parseGroupedScoreDetails, type GroupedScoreDetails } from './grouped.js';
 import { DurableEvaluationStore } from './store.js';
+import { buildPracticeAnalytics } from './practiceAnalyticsCandidate.js';
 
 const unavailable = () => new ServiceUnavailableError('Report unavailable');
 const invalid = () => new HttpError(409, 'REPORT_UNAVAILABLE', 'Detailed report unavailable');
@@ -142,6 +144,26 @@ export class ReportCandidateService {
     const entitlements = new Phase3EntitlementCandidate(conn);
     await entitlements.initialize();
     return new ReportCandidateService(conn, entitlements, interviews, evaluations);
+  }
+  async practiceAnalytics(claims: AccessTokenPayload) {
+    if (process.env.NODE_ENV !== 'test') throw unavailable();
+    return runAuthTransaction(this.conn, async tx => {
+      await this.entitlements.requirePremium(claims, tx);
+      const rows = await this.interviews.history(claims.sub, PRACTICE_ANALYTICS_LIMITS.historyRows + 1, null, tx);
+      const items: Parameters<typeof buildPracticeAnalytics>[0][number][] = [];
+      for (const row of rows.slice(0, PRACTICE_ANALYTICS_LIMITS.historyRows)) {
+        let report: PremiumReportCandidateData | null = null;
+        if (row.status === 'COMPLETED') {
+          const at = (await this.interviews.completedAt(claims.sub, row.interviewId, tx)).getTime();
+          const details = await this.evaluations.reportDetailsForFixture(claims.sub, row.interviewId, at, row.generationEpoch, tx);
+          if (details) report = buildReportCandidate(row, at,
+            await this.interviews.questions(claims.sub, row.interviewId, tx),
+            await this.interviews.responses(claims.sub, row.interviewId, tx), details);
+        }
+        items.push({ interviewId: row.interviewId, config: row.config, status: row.status, report });
+      }
+      return buildPracticeAnalytics(items, rows.length > PRACTICE_ANALYTICS_LIMITS.historyRows);
+    });
   }
   async read(claims: AccessTokenPayload, interviewId: string): Promise<PremiumReportCandidate> {
     if (process.env.NODE_ENV !== 'test' || !InterviewResourceIdSchema.safeParse(interviewId).success) throw unavailable();
