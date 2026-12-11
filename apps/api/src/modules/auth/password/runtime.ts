@@ -41,8 +41,15 @@ export function createPasswordAuthRuntime(options: {
   emailSender: EmailSender;
 }): PasswordAuthRuntime {
   const { config, connection, keyring } = options;
-  if (!isIsolatedMockAuthConfig(config) || options.emailSender.providerName !== 'mock') {
+  const isMock = options.emailSender.providerName === 'mock';
+  const isResendLive = options.emailSender.providerName === 'resend' &&
+    config.EMAIL_PROVIDER === 'resend' && config.EMAIL_PROVIDER_LIVE_READY &&
+    !config.MOCK_DATABASE && !!config.MONGODB_URI;
+  if (isMock && !isIsolatedMockAuthConfig(config)) {
     throw new Error('Password authentication runtime requires local real-database/mock-email mode');
+  }
+  if (!isMock && !isResendLive) {
+    throw new Error('Password authentication runtime requires an authorized email provider');
   }
   const hmacSecret = config.AUTH_CHALLENGE_HMAC_KEY;
   if (!hmacSecret) throw new Error('AUTH_CHALLENGE_HMAC_KEY is required');
@@ -51,7 +58,9 @@ export function createPasswordAuthRuntime(options: {
   const rateLimits = new AuthRateLimitService({
     rateLimitModel: getAuthRateLimitModel(connection), hmacSecret,
   });
-  const emailSender = new BudgetedEmailSender(getEmailSendBudgetModel(connection), options.emailSender);
+  const emailSender = isMock
+    ? new BudgetedEmailSender(getEmailSendBudgetModel(connection), options.emailSender)
+    : options.emailSender;
   const pending = new PendingRegistrationService({
     pendingRegistrationModel: getPendingRegistrationModel(connection),
     rateLimitService: rateLimits, passwordService: passwords, emailSender, hmacSecret,

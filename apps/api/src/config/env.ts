@@ -117,6 +117,13 @@ export const EnvSchema = z
     POLICY_CONSENT_VERSION: z.string().min(1).default('2026-11-22'),
     REGISTRATION_MODE: z.enum(['PUBLIC', 'INVITE_ONLY']).default('PUBLIC'),
 
+    // Email provider configuration (Resend HTTPS API free tier; live delivery requires explicit readiness opt-in)
+    EMAIL_PROVIDER: z.enum(['mock', 'resend']).default('resend'),
+    RESEND_API_KEY: z.string().min(1).optional(),
+    RESEND_FROM_EMAIL: z.string().email().optional(),
+    EMAIL_PROVIDER_LIVE_READY: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+      .default(false).transform(value => value === true || value === 'true' || value === '1'),
+
     // Local password-auth integration remains opt-in. Never enable mock email in production.
     AUTH_DEV_MOCK_EMAIL: z.union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
       .default(false).transform(value => value === true || value === 'true' || value === '1'),
@@ -230,6 +237,17 @@ export const EnvSchema = z
     }
 
     if (data.NODE_ENV === 'production') {
+      if (data.EMAIL_PROVIDER === 'mock') {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Mock email provider is forbidden in production', path: ['EMAIL_PROVIDER'] });
+      }
+      if (data.EMAIL_PROVIDER === 'resend' && data.EMAIL_PROVIDER_LIVE_READY) {
+        if (!data.RESEND_API_KEY || data.RESEND_API_KEY.includes('placeholder')) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'RESEND_API_KEY is required when live Resend email is enabled in production', path: ['RESEND_API_KEY'] });
+        }
+        if (!data.RESEND_FROM_EMAIL) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'RESEND_FROM_EMAIL is required when live Resend email is enabled in production', path: ['RESEND_FROM_EMAIL'] });
+        }
+      }
       if (data.AUTH_DEV_MOCK_EMAIL) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Mock email is forbidden in production', path: ['AUTH_DEV_MOCK_EMAIL'] });
       }
