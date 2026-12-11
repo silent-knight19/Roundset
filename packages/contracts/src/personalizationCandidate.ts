@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ResponseMetaSchema } from './common.js';
+import { RequestIdSchema, ResponseMetaSchema } from './common.js';
 import { InterviewRoleSchema, InterviewTrackSchema, InterviewTopicSchema } from './interview/enums.js';
 import { InterviewRoleTracks, InterviewTrackTopics } from './interview/domain.js';
 
@@ -43,3 +43,33 @@ export const JdCandidateSchema = z.object({
 export const ResumeTextCandidateResponseSchema = z.object({ data: ResumeTextCandidateSchema, meta: ResponseMetaSchema.strict() }).strict();
 export const JdCandidateResponseSchema = z.object({ data: JdCandidateSchema, meta: ResponseMetaSchema.strict() }).strict();
 export type JdCandidateRequest = z.infer<typeof JdCandidateRequestSchema>;
+
+export const RepositoryCandidatePaths = ['README.md', 'package.json', 'tsconfig.json', 'src/index.ts', 'src/index.js'] as const;
+export const REPOSITORY_CANDIDATE_LIMITS = Object.freeze({
+  maxFileBytes: 12_000, maxResponseBytes: 32_000, maxCalls: 7, deadlineMs: 8_000,
+} as const);
+const repoIdentity = {
+  owner: z.string().min(1).max(39).regex(/^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*$/),
+  repository: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_.-]+$/).refine(v => v !== '.' && v !== '..'),
+};
+export const RepositoryCandidateRequestSchema = z.object(repoIdentity).strict();
+export const RepositoryCandidateSchema = z.object({
+  schemaVersion: z.literal('RepositoryCandidate.v1'), ...repoIdentity,
+  commit: z.string().regex(/^[a-f0-9]{40}$/),
+  files: z.array(z.object({ path: z.enum(RepositoryCandidatePaths), detectedSkills: skills }).strict()).max(RepositoryCandidatePaths.length),
+  detectedSkills: skills, method: z.literal('BOUNDED_PUBLIC_TEXT_MENTIONS'),
+  reviewRequired: z.literal(true), execution: z.literal('NOT_EXECUTED'),
+}).strict().superRefine((v, ctx) => {
+  const union = new Set(v.files.flatMap(f => f.detectedSkills));
+  if (new Set(v.files.map(f => f.path)).size !== v.files.length || union.size !== v.detectedSkills.length ||
+      v.detectedSkills.some(s => !union.has(s)))
+    ctx.addIssue({ code: 'custom', message: 'Inconsistent repository summary' });
+});
+export const RepositoryCandidateResponseSchema = z.object({ data: RepositoryCandidateSchema, meta: ResponseMetaSchema.strict() }).strict();
+export const PersonalizationCandidateErrorSchema = z.object({ error: z.object({
+  code: z.enum(['PREMIUM_REQUIRED', 'CONSENT_REQUIRED']), message: z.string().min(1).max(300), requestId: RequestIdSchema,
+}).strict() }).strict();
+export type RepositoryCandidateRequest = z.infer<typeof RepositoryCandidateRequestSchema>;
+export type RepositoryCandidateData = z.infer<typeof RepositoryCandidateSchema>;
+export type ResumeTextCandidateData = z.infer<typeof ResumeTextCandidateSchema>;
+export type JdCandidateData = z.infer<typeof JdCandidateSchema>;

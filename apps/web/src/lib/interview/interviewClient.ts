@@ -14,6 +14,9 @@ type SafeError = c.InterviewErrorResponse['error'];
 export class ReportAccessError extends Error {
   constructor(readonly kind: 'premium' | 'missing') { super('Detailed report unavailable'); }
 }
+export class PersonalizationAccessError extends Error {
+  constructor(readonly kind: 'premium' | 'consent') { super('Personalization access unavailable'); }
+}
 export class InterviewClientError extends Error {
   constructor(
     readonly kind: InterviewErrorKind,
@@ -73,6 +76,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
     signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, timeoutMs);
     const codeRequest = /\/code(?:\?|$)/.test(path);
+    const personalizationRequest = path.startsWith('/personalization/');
     let dispatched = false;
     let rejectAbort: (() => void) | undefined;
     try {
@@ -84,7 +88,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
         assertCurrent();
         if (controller.signal.aborted) throw new InterviewClientError(dispatched && mutation ? 'uncertain' : 'cancelled');
         const privateCommand = mutation && (path === '/interviews' || /\/(preflight|start|finalize|advance|evaluate)$/.test(path));
-        if ((privateCommand || codeRequest) && options.processingAllowed && !options.processingAllowed(path.endsWith('/evaluate') ? 'evaluation' : 'interview')) throw new InterviewClientError('rejected', 'AI_PRIVACY_INELIGIBLE');
+        if ((privateCommand || codeRequest || personalizationRequest) && options.processingAllowed && !options.processingAllowed(path.endsWith('/evaluate') ? 'evaluation' : 'interview')) throw new InterviewClientError('rejected', 'AI_PRIVACY_INELIGIBLE');
         dispatched = true;
         const response = await fetcher('/api/v1' + path, {
           method: mutation ? mutation.method ?? 'POST' : 'GET',
@@ -98,7 +102,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
         });
         assertCurrent();
         if (controller.signal.aborted) throw new InterviewClientError(mutation ? 'uncertain' : 'cancelled');
-        const raw: unknown = codeRequest ? await readBoundedCodeResponse(response, controller.signal) : await response.json();
+        const raw: unknown = (codeRequest || personalizationRequest) ? await readBoundedCodeResponse(response, controller.signal) : await response.json();
         assertCurrent();
         return { status: response.status, raw };
       };
@@ -118,6 +122,10 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       }
       assertCurrent();
       if (controller.signal.aborted) throw new InterviewClientError(mutation && dispatched ? 'uncertain' : 'cancelled');
+      if (personalizationRequest && reply.status === 403) {
+        const access = c.PersonalizationCandidateErrorSchema.safeParse(reply.raw);
+        if (access.success) throw new PersonalizationAccessError(access.data.error.code === 'PREMIUM_REQUIRED' ? 'premium' : 'consent');
+      }
       const selected = specs.find(item => item.status === reply.status);
       if (selected) {
         const parsed = selected.schema.safeParse(reply.raw);
@@ -156,7 +164,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
         failure.success ? failure.data.error.code : undefined);
     } catch (error) {
       if (!current()) throw new InterviewClientError('stale');
-      if (error instanceof InterviewClientError) throw error;
+      if (error instanceof InterviewClientError || error instanceof PersonalizationAccessError) throw error;
       throw new InterviewClientError(mutation && dispatched ? 'uncertain' : signal?.aborted ? 'cancelled' : 'unavailable');
     } finally {
       clearTimeout(timer);
@@ -337,6 +345,13 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
     }
   }
 
+  async function personalization<I, T>(kind: 'resume' | 'jd' | 'repository', raw: unknown, request: Parser<I>,
+    response: Parser<Envelope<T>>, signal?: AbortSignal) {
+    const body = JSON.stringify(validated(request, raw));
+    if (new TextEncoder().encode(body).byteLength > c.PERSONALIZATION_CANDIDATE_LIMITS.maxRequestBytes)
+      throw new InterviewClientError('invalid_input');
+    return exchange('/personalization/' + kind, [spec(200, response)], signal, { body });
+  }
   function get<T>(path: string, schema: Parser<Envelope<T>>, signal?: AbortSignal) {
     return exchange(path, [spec(200, schema)], signal);
   }
@@ -359,6 +374,22 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
   return {
     isCurrent: current,
     report, reportPdf, readCode, saveCode,
+    resumePreview: (extractedText: string, signal?: AbortSignal) =>
+      personalization('resume', { extractedText }, c.ResumeTextCandidateRequestSchema, c.ResumeTextCandidateResponseSchema, signal),
+    jdPreview: async (raw: c.JdCandidateRequest, signal?: AbortSignal) => {
+      const input = validated(c.JdCandidateRequestSchema, raw);
+      const result = await personalization('jd', input, c.JdCandidateRequestSchema, c.JdCandidateResponseSchema, signal);
+      if (result.role !== input.role || result.track !== input.track ||
+          result.matchingSkills.some(s => !input.reviewedSkills.includes(s)) ||
+          result.unconfirmedSkills.some(s => input.reviewedSkills.includes(s))) throw new InterviewClientError('unavailable');
+      return result;
+    },
+    repositoryPreview: async (raw: c.RepositoryCandidateRequest, signal?: AbortSignal) => {
+      const input = validated(c.RepositoryCandidateRequestSchema, raw);
+      const result = await personalization('repository', input, c.RepositoryCandidateRequestSchema, c.RepositoryCandidateResponseSchema, signal);
+      if (result.owner !== input.owner || result.repository !== input.repository) throw new InterviewClientError('unavailable');
+      return result;
+    },
     entitlements: (signal?: AbortSignal) => get('/entitlements/me', c.GetEntitlementsMeResponseSchema, signal),
     list: (input: Partial<c.ListInterviewsQuery> = {}, signal?: AbortSignal) => {
       const query = validated(c.ListInterviewsQuerySchema, input);

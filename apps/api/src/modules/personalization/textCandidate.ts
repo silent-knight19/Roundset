@@ -7,6 +7,7 @@ import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authoriza
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
+import { scanRepositoryFixture, type RepositoryFixtureTransport } from './repositoryCandidate.js';
 
 const aliases: Record<PersonalizationSkill, RegExp> = {
   REST_API: /\b(?:rest(?:ful)?|apis?)\b/i, HTTP: /\bhttps?\b/i,
@@ -69,14 +70,14 @@ export function suggestPracticeTopics(raw: unknown) {
 /** Stateless, isolated preview only. No raw text persisted or transmitted to AI. */
 export class PersonalizationTextCandidate {
   private constructor(private readonly conn: Connection, private readonly consent: RequiredConsent,
-    private readonly premium: Phase3EntitlementCandidate) {}
-  static async createFixture(conn: Connection, consent: RequiredConsent) {
+    private readonly premium: Phase3EntitlementCandidate, private readonly repositoryTransport?: RepositoryFixtureTransport) {}
+  static async createFixture(conn: Connection, consent: RequiredConsent, repositoryTransport?: RepositoryFixtureTransport) {
     isolated();
     if (conn.name !== 'roundset_test' || conn.host !== '127.0.0.1' || !consent?.policyId?.trim() || !consent.version?.trim())
       throw unavailable();
     const premium = new Phase3EntitlementCandidate(conn);
     await premium.initialize();
-    return new PersonalizationTextCandidate(conn, Object.freeze({ ...consent }), premium);
+    return new PersonalizationTextCandidate(conn, Object.freeze({ ...consent }), premium, repositoryTransport);
   }
   private async authorize<T>(claims: AccessTokenPayload, work: () => T): Promise<T> {
     isolated();
@@ -91,5 +92,12 @@ export class PersonalizationTextCandidate {
   }
   jd(claims: AccessTokenPayload, input: unknown) {
     return this.authorize(claims, () => suggestPracticeTopics(input));
+  }
+  async repository(claims: AccessTokenPayload, input: unknown) {
+    await this.authorize(claims, () => undefined);
+    if (!this.repositoryTransport) throw unavailable();
+    // No transaction held across remote I/O. Reauthorize before disclosing.
+    const summary = await scanRepositoryFixture(input, this.repositoryTransport, mentions);
+    return this.authorize(claims, () => summary);
   }
 }
