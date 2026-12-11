@@ -4,6 +4,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { createInterviewClient } from '../lib/interview/interviewClient';
 import { PersonalizationWorkspaceCandidate } from '../components/interview/PersonalizationWorkspaceCandidate';
 
+const { extract } = vi.hoisted(() => ({ extract: vi.fn<(file: File, signal: AbortSignal) => Promise<string>>() }));
+vi.mock('../lib/interview/resumeExtractionCandidate', () => ({ extractResumeCandidate: extract }));
+
 const resume = { schemaVersion: 'ResumeTextCandidate.v1', detectedSkills: ['NODE_JS'],
   reviewRequired: true, evidenceType: 'KEYWORD_MENTION_ONLY' };
 const jd = { schemaVersion: 'JdCandidate.v1', role: 'backend_engineer', track: 'node_ts',
@@ -24,8 +27,31 @@ function fixture() {
   const mount = (active = true) => render(<PersonalizationWorkspaceCandidate client={client} active={active} />);
   return { client, fetcher, mount, invalidate: () => { generation++; } };
 }
-afterEach(cleanup);
+afterEach(() => { cleanup(); extract.mockReset(); });
 describe('personalization preview', () => {
+  it('extracts locally, requires a separate submit action and clears source on pagehide', async () => {
+    const f = fixture(); extract.mockResolvedValue('Synthetic JavaScript');
+    f.mount();
+    const input = screen.getByLabelText(/Resume document/);
+    fireEvent.change(input, { target: { files: [new File(['%PDF-'], 'synthetic.pdf')] } });
+    await waitFor(() => expect((screen.getByLabelText('Extracted resume text') as HTMLTextAreaElement).value).toBe('Synthetic JavaScript'));
+    expect(f.fetcher).not.toHaveBeenCalled();
+    act(() => { window.dispatchEvent(new Event('pagehide')); });
+    expect((screen.getByLabelText('Extracted resume text') as HTMLTextAreaElement).value).toBe('');
+    expect(f.fetcher).not.toHaveBeenCalled();
+  });
+  it('cancels local extraction and never restores a late result', async () => {
+    const f = fixture();
+    let resolve!: (value: string) => void;
+    extract.mockReturnValue(new Promise(r => { resolve = r; }));
+    f.mount();
+    fireEvent.change(screen.getByLabelText(/Resume document/), { target: { files: [new File(['%PDF-'], 'synthetic.pdf')] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel extraction' }));
+    expect(extract.mock.calls[0]?.[1].aborted).toBe(true);
+    await act(async () => { resolve('late private text'); });
+    expect((screen.getByLabelText('Extracted resume text') as HTMLTextAreaElement).value).toBe('');
+    expect(f.fetcher).not.toHaveBeenCalled();
+  });
   it('requires reviewed skills and weights totaling 100 before confirming a preview', async () => {
     const f = fixture(); f.fetcher.mockResolvedValueOnce(reply(resume)).mockResolvedValueOnce(reply(jd));
     f.mount();

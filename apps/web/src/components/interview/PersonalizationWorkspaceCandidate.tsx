@@ -6,6 +6,7 @@ import { InterviewRoleSchema, InterviewRoleTracks, PersonalizationSkillSchema, J
   type RepositoryCandidateData } from '@roundset/contracts';
 import { PersonalizationAccessError, type InterviewClient } from '../../lib/interview/interviewClient';
 import { Notice, field, panel, primary, secondary, readable } from './CandidateUi';
+import { extractResumeCandidate } from '../../lib/interview/resumeExtractionCandidate';
 
 type Props = { client: InterviewClient; active: boolean };
 const labels: Record<PersonalizationSkill, string> = {
@@ -38,6 +39,7 @@ function Workspace({ client }: { client: InterviewClient }) {
   const [repoResult, setRepoResult] = useState<RepositoryCandidateData | null>(null);
   const [approved, setApproved] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [extracting, setExtracting] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
     liveClient.current = client;
@@ -46,7 +48,7 @@ function Workspace({ client }: { client: InterviewClient }) {
       pending.current?.abort(); pending.current = null;
       setResume(''); setJd(''); setOwner(''); setRepository('');
       setSkills([]); setReviewed(false); setProposal(null); setRepoResult(null);
-      setApproved(false); setBusy(false); setError('');
+      setApproved(false); setBusy(false); setExtracting(false); setError('');
     };
     clear();
     const hidden = () => { if (document.visibilityState === 'hidden') clear(); };
@@ -87,11 +89,26 @@ function Workspace({ client }: { client: InterviewClient }) {
   if (scope !== client || !client.isCurrent()) return null;
   return <section className={panel + ' space-y-5'} aria-label="Personalization preview">
     <header><h2 className="text-xl font-semibold">Interview personalization</h2>
-      <p className="text-sm text-slate-600">Review-only preview. Paste already-extracted resume text. File extraction and interview activation are not available here.</p></header>
+      <p className="text-sm text-slate-600">Review-only preview. Select a supported text-based PDF or DOCX, or paste text. Review the extracted text before sending it for skill identification. Interview activation remains disabled.</p></header>
     {error && <Notice error>{error}</Notice>}
-    {busy && <Notice>Checking authorized preview…</Notice>}
+    {busy && <Notice>{extracting ? 'Extracting text locally…' : 'Checking authorized preview…'}</Notice>}
+    {extracting && <button type="button" className={secondary} onClick={() => {
+      pending.current?.abort(); pending.current = null; setExtracting(false); setBusy(false); setResume(''); setError('Extraction cancelled.');
+    }}>Cancel extraction</button>}
     <fieldset disabled={busy} className="space-y-3">
       <legend className="font-semibold">Resume skills</legend>
+      <label className="block text-sm">Resume document (PDF or DOCX, 2 MiB maximum)
+        <input className={field} type="file" accept=".pdf,.docx" onChange={e => {
+          const file = e.currentTarget.files?.[0];
+          e.currentTarget.value = '';
+          if (!file || pending.current || !client.isCurrent()) return;
+          setResume(''); setSkills([]); setReviewed(false); invalidateProposal(); setExtracting(true);
+          void run(signal => extractResumeCandidate(file, signal), setResume).finally(() => {
+            if (!pending.current && liveClient.current === client) setExtracting(false);
+          });
+        }} />
+      </label>
+      <p className="text-xs text-slate-600">Local text extraction only. Scans, password-protected PDFs, images/objects in DOCX and external relationships may be rejected. No raw file is uploaded.</p>
       <label className="block text-sm">Extracted resume text
         <textarea className={field + ' min-h-28'} maxLength={L.maxCharacters} value={resume}
           onChange={e => { setResume(e.target.value); setSkills([]); setReviewed(false); invalidateProposal(); }} />
