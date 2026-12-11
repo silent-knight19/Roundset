@@ -1,4 +1,4 @@
-/* global console, process, WebSocket, setTimeout, clearTimeout, URL */
+/* global console, process, WebSocket, setTimeout, clearTimeout */
 import { build } from 'vite';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -30,8 +30,8 @@ const mime = p => p.endsWith('.html') ? 'text/html; charset=utf-8' :
 try {
   // Separate temporary output; never change Vite application entry points,
   // production dist, CSP or router. No development server or API proxy.
-  await build({ root: web, configFile: false, mode: 'production', logLevel: 'warn',
-    build: { outDir: dist, emptyOutDir: true, assetsInlineLimit: 0,
+  await build({ root: web, configFile: false, publicDir: false, mode: 'production', logLevel: 'warn',
+    build: { outDir: dist, emptyOutDir: true, assetsInlineLimit: 0, modulePreload: { polyfill: false },
       rollupOptions: { input: resolve(web, 'rehearsals/p8-resume/index.html') } } });
   await inventory(dist);
   const page = '/rehearsals/p8-resume/index.html';
