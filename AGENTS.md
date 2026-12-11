@@ -75,3 +75,10 @@ REVIEWED → CHANGES_REQUESTED → IMPLEMENTED → REVIEWED
 - Only the **Principal Architect** determines whether implementation satisfies technical acceptance criteria.
 - Only the **project owner** authorizes merging into the main line.
 - **Implementation completed does NOT mean accepted.**
+
+## 7. Canonical release scope and status (P11-STATUS-01)
+
+- Read [docs/PROJECT_RELEASE_SCOPE.md](docs/PROJECT_RELEASE_SCOPE.md), [docs/PROJECT_TASK_REGISTRY.json](docs/PROJECT_TASK_REGISTRY.json) and [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) before planning or reporting completion.
+- Existing approved product requirements, ADRs, contracts, independent review and owner merge/activation gates remain in force. The registry is authoritative only for release-unit tracking. No invented completion percentages, no feature cuts or new units without owner-approved versioned scope change.
+- Every implementation PR identifies affected RS-P IDs, updates evidence/stage where warranted (or explicitly explains unchanged status), and regenerates the report using `node scripts/project-status.mjs --write`. CI checks the registry and report. Quote the current commit SHA; passing CI or merging alone never implies acceptance.
+- Prefer a complete user journey over another isolated candidate. Close only actual missing requirements or evidenced defects; map every follow-on ticket to an existing release unit. Do not treat the free milestone as full v1.
