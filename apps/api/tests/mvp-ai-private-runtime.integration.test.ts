@@ -240,7 +240,21 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
 
   it('authorizes premium reviewed-text personalization without storing or forwarding source content', async () => {
     const f = await setup();
-    const service = await PersonalizationTextCandidate.createFixture(conn, required);
+    const repoTransport = vi.fn(async (url: string, _init: RequestInit) => {
+      const root = 'https://api.github.com/repos/synthetic/fixture';
+      const commit = 'a'.repeat(40);
+      const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data),
+        { status, headers: { 'Content-Type': 'application/json' } });
+      if (url === root) return reply({ full_name: 'synthetic/fixture', visibility: 'public', private: false });
+      if (url === root + '/commits?per_page=1') return reply([{ sha: commit }]);
+      if (url === root + '/contents/README.md?ref=' + commit) {
+        const source = 'Redis synthetic-private-marker';
+        return reply({ path: 'README.md', type: 'file', encoding: 'base64',
+          size: Buffer.byteLength(source), content: Buffer.from(source).toString('base64') });
+      }
+      return reply({}, 404);
+    });
+    const service = await PersonalizationTextCandidate.createFixture(conn, required, repoTransport);
     const origin = 'https://roundset.example.test';
     const env = loadEnv({ NODE_ENV: 'test', MOCK_DATABASE: true, WEB_ORIGIN: origin });
     const personalizationFixture = { service, assertReady: async () => {}, authenticate: async (raw: string | undefined) => {
@@ -254,6 +268,9 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect((await request(createApp({ env })).post('/api/v1/personalization/resume').set('Origin', origin).send(text)).status).toBe(404);
     expect(() => createApp({ env: { ...env, NODE_ENV: 'production' }, personalizationFixture })).toThrow('Invalid personalization test composition');
     expect((await post('resume').send(text)).body.error.code).toBe('PREMIUM_REQUIRED');
+    const repo = { owner: 'synthetic', repository: 'fixture' };
+    expect((await post('repository').send(repo)).body.error.code).toBe('PREMIUM_REQUIRED');
+    expect(repoTransport).not.toHaveBeenCalled();
     const grant = await grantModel(conn).create({ userId: f.row.userId, grantId: randomUUID(),
       plan: 'VIP', startsAt: new Date(), endsAt: null, revokedAt: null });
     expect((await post('resume').set('Origin', 'https://evil.example.test').send(text)).status).toBe(403);
@@ -271,6 +288,11 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(proposal.body.data).toMatchObject({ matchingSkills: ['NODE_JS'],
       unconfirmedSkills: ['CONCURRENCY', 'REDIS', 'TESTING'], reviewRequired: true });
     expect((await post('resume').send({ extractedText: 'x'.repeat(12001) })).status).toBe(400);
+    const scanned = await post('repository').send(repo);
+    expect(scanned.status).toBe(200);
+    expect(scanned.body.data).toMatchObject({ detectedSkills: ['REDIS'], execution: 'NOT_EXECUTED' });
+    expect(JSON.stringify(scanned.body)).not.toContain('synthetic-private-marker');
+    expect(repoTransport).toHaveBeenCalledTimes(7);
     await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
     expect((await post('jd').send(jd)).body.error.code).toBe('PREMIUM_REQUIRED');
     await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: null } });
