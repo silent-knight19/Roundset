@@ -345,7 +345,7 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
     }
   }
 
-  async function personalization<I, T>(kind: 'resume' | 'jd' | 'repository', raw: unknown, request: Parser<I>,
+  async function personalization<I, T>(kind: 'resume' | 'jd' | 'repository' | 'plan', raw: unknown, request: Parser<I>,
     response: Parser<Envelope<T>>, signal?: AbortSignal) {
     const body = JSON.stringify(validated(request, raw));
     if (new TextEncoder().encode(body).byteLength > c.PERSONALIZATION_CANDIDATE_LIMITS.maxRequestBytes)
@@ -388,6 +388,27 @@ export function createInterviewClient(auth: Auth, options: { fetcher?: typeof fe
       const input = validated(c.RepositoryCandidateRequestSchema, raw);
       const result = await personalization('repository', input, c.RepositoryCandidateRequestSchema, c.RepositoryCandidateResponseSchema, signal);
       if (result.owner !== input.owner || result.repository !== input.repository) throw new InterviewClientError('unavailable');
+      return result;
+    },
+    personalizedPlan: async (raw: c.PersonalizedPlanRequest, signal?: AbortSignal) => {
+      const input = validated(c.PersonalizedPlanRequestSchema, raw);
+      const result = await personalization('plan', input, c.PersonalizedPlanRequestSchema, c.PersonalizedPlanResponseSchema, signal);
+      if (result.role !== input.role || result.track !== input.track ||
+          result.reviewedSkills.length !== input.reviewedSkills.length ||
+          result.reviewedSkills.some(s => !input.reviewedSkills.includes(s)) ||
+          result.topics.length !== input.topics.length ||
+          result.topics.some(t => !input.topics.some(i => i.topic === t.topic && i.weight === t.weight)))
+        throw new InterviewClientError('unavailable');
+      const count = c.INTERVIEW_MVP_POLICY.maxMainQuestions;
+      const ranked = c.InterviewTrackTopics[input.track].map(topic => {
+        const weight = input.topics.find(t => t.topic === topic)!.weight * count;
+        return { topic, count: Math.floor(weight / 100), remainder: weight % 100 };
+      });
+      const left = count - ranked.reduce((sum, t) => sum + t.count, 0);
+      const order = [...ranked].sort((a, b) => b.remainder - a.remainder);
+      for (let i = 0; i < left; i++) order[i]!.count++;
+      const expected = ranked.flatMap(t => Array.from({ length: t.count }, () => t.topic));
+      if (result.slots.some((s, i) => s.topic !== expected[i])) throw new InterviewClientError('unavailable');
       return result;
     },
     entitlements: (signal?: AbortSignal) => get('/entitlements/me', c.GetEntitlementsMeResponseSchema, signal),

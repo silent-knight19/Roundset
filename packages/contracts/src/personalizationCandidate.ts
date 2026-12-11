@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { RequestIdSchema, ResponseMetaSchema } from './common.js';
 import { InterviewRoleSchema, InterviewTrackSchema, InterviewTopicSchema } from './interview/enums.js';
-import { InterviewRoleTracks, InterviewTrackTopics } from './interview/domain.js';
+import { InterviewRoleTracks, InterviewTrackTopics, INTERVIEW_MVP_POLICY } from './interview/domain.js';
 
 export const PERSONALIZATION_CANDIDATE_LIMITS = Object.freeze({
   maxCharacters: 12_000, maxUtf8Bytes: 32_000, maxRequestBytes: 64 * 1024,
@@ -73,3 +73,32 @@ export type RepositoryCandidateRequest = z.infer<typeof RepositoryCandidateReque
 export type RepositoryCandidateData = z.infer<typeof RepositoryCandidateSchema>;
 export type ResumeTextCandidateData = z.infer<typeof ResumeTextCandidateSchema>;
 export type JdCandidateData = z.infer<typeof JdCandidateSchema>;
+
+// Additive isolated preview DTO, not an interview-start configuration.
+// Every input is an explicitly reviewed choice, never verified employment,
+// repository ownership, or a trusted source reference.
+const planTopics = z.array(z.object({ topic: InterviewTopicSchema,
+  weight: z.number().int().min(1).max(100) }).strict()).min(1).max(5);
+const planChoices = { ...roleTrack, topics: planTopics, reviewedSkills: skills, confirmed: z.literal(true) };
+function validChoices(v: { role: z.infer<typeof InterviewRoleSchema>; track: z.infer<typeof InterviewTrackSchema>;
+  topics: z.infer<typeof planTopics> }) {
+  return InterviewRoleTracks[v.role].includes(v.track) &&
+    v.topics.length === InterviewTrackTopics[v.track].length &&
+    new Set(v.topics.map(t => t.topic)).size === v.topics.length &&
+    v.topics.every(t => InterviewTrackTopics[v.track].includes(t.topic)) &&
+    v.topics.reduce((sum, t) => sum + t.weight, 0) === 100;
+}
+export const PersonalizedPlanRequestSchema = z.object(planChoices).strict().refine(validChoices, 'Invalid reviewed plan');
+export const PersonalizedPlanCandidateSchema = z.object({
+  schemaVersion: z.literal('PersonalizedPlanCandidate.v1'), ...planChoices,
+  durationMinutes: z.literal(INTERVIEW_MVP_POLICY.durationMinutes),
+  slots: z.array(z.object({ ordinal: z.number().int().min(1).max(INTERVIEW_MVP_POLICY.maxMainQuestions),
+    topic: InterviewTopicSchema }).strict()).length(INTERVIEW_MVP_POLICY.maxMainQuestions),
+  method: z.literal('REVIEWED_WEIGHT_ALLOCATION'), previewOnly: z.literal(true),
+}).strict().superRefine((v, ctx) => {
+  if (!validChoices(v) || v.slots.some((s, i) => s.ordinal !== i + 1 ||
+      !v.topics.some(t => t.topic === s.topic))) ctx.addIssue({ code: 'custom', message: 'Invalid plan preview' });
+});
+export const PersonalizedPlanResponseSchema = z.object({ data: PersonalizedPlanCandidateSchema, meta: ResponseMetaSchema.strict() }).strict();
+export type PersonalizedPlanRequest = z.infer<typeof PersonalizedPlanRequestSchema>;
+export type PersonalizedPlanCandidateData = z.infer<typeof PersonalizedPlanCandidateSchema>;

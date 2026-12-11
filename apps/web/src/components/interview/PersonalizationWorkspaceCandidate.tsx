@@ -3,7 +3,7 @@ import { InterviewRoleSchema, InterviewRoleTracks, PersonalizationSkillSchema, J
   ResumeTextCandidateRequestSchema, JdCandidateRequestSchema, RepositoryCandidateRequestSchema,
   PERSONALIZATION_CANDIDATE_LIMITS as L,
   type InterviewRole, type InterviewTrack, type PersonalizationSkill, type JdCandidateData,
-  type RepositoryCandidateData } from '@roundset/contracts';
+  type RepositoryCandidateData, type PersonalizedPlanCandidateData } from '@roundset/contracts';
 import { PersonalizationAccessError, type InterviewClient } from '../../lib/interview/interviewClient';
 import { Notice, field, panel, primary, secondary, readable } from './CandidateUi';
 import { extractResumeCandidate } from '../../lib/interview/resumeExtractionCandidate';
@@ -38,6 +38,7 @@ function Workspace({ client }: { client: InterviewClient }) {
   const [proposal, setProposal] = useState<JdCandidateData | null>(null);
   const [repoResult, setRepoResult] = useState<RepositoryCandidateData | null>(null);
   const [approved, setApproved] = useState(false);
+  const [plan, setPlan] = useState<PersonalizedPlanCandidateData | null>(null);
   const [busy, setBusy] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [error, setError] = useState('');
@@ -48,7 +49,7 @@ function Workspace({ client }: { client: InterviewClient }) {
       pending.current?.abort(); pending.current = null;
       setResume(''); setJd(''); setOwner(''); setRepository('');
       setSkills([]); setReviewed(false); setProposal(null); setRepoResult(null);
-      setApproved(false); setBusy(false); setExtracting(false); setError('');
+      setApproved(false); setPlan(null); setBusy(false); setExtracting(false); setError('');
     };
     clear();
     const hidden = () => { if (document.visibilityState === 'hidden') clear(); };
@@ -60,11 +61,11 @@ function Workspace({ client }: { client: InterviewClient }) {
       window.removeEventListener('pagehide', clear);
     };
   }, [client]);
-  function invalidateProposal() { setProposal(null); setApproved(false); }
+  function invalidateProposal() { setProposal(null); setApproved(false); setPlan(null); }
   async function run<T>(work: (signal: AbortSignal) => Promise<T>, apply: (value: T) => void) {
     if (pending.current || liveClient.current !== client || !client.isCurrent()) return;
     const controller = new AbortController(); pending.current = controller;
-    setBusy(true); setError(''); setApproved(false);
+    setBusy(true); setError(''); setApproved(false); setPlan(null);
     const live = () => pending.current === controller && !controller.signal.aborted &&
       liveClient.current === client && client.isCurrent();
     try {
@@ -153,12 +154,22 @@ function Workspace({ client }: { client: InterviewClient }) {
           <input className={field} type="number" min={1} max={100} step={1} value={t.weight}
             onChange={e => {
               const weight = Number(e.target.value);
-              setApproved(false);
+              setApproved(false); setPlan(null);
               setProposal({ ...proposal, topics: proposal.topics.map(item => item.topic === t.topic ? { ...item, weight } : item) });
             }} /></label>)}
         <p role="status">Total weight: {proposal.topics.reduce((sum, t) => sum + t.weight, 0)}%</p>
         <button type="button" className={secondary} disabled={!proposalValid} onClick={() => setApproved(true)}>Confirm preview weights</button>
         {approved && <Notice>Weights reviewed. No interview has been created or changed.</Notice>}
+        <button type="button" className={primary} disabled={!approved || !reviewed || !proposalValid} onClick={() => {
+          if (!proposal || !approved || !reviewed) return;
+          void run(signal => client.personalizedPlan({ role, track, topics: proposal.topics,
+            reviewedSkills: skills, confirmed: true }, signal), setPlan);
+        }}>Generate interview plan preview</button>
+        {plan && <section aria-label="Personalized plan preview" className="space-y-2">
+          <p className="font-semibold">15-minute practice plan preview</p>
+          <p className="text-xs text-slate-600">Three planned main questions. Rounded allocation may omit low-weight topics. No question text, interview creation or credit use.</p>
+          {plan.slots.map(s => <p key={s.ordinal} className="text-sm">Slot {s.ordinal}: {readable(s.topic)}</p>)}
+        </section>}
       </>}
     </fieldset>
     <fieldset disabled={busy} className="space-y-3 border-t border-slate-200 pt-4">

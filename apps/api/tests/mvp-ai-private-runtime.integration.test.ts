@@ -238,6 +238,41 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(f.transport).toHaveBeenCalledTimes(1);
   }, 30000);
 
+  it('requires current premium authority and consent for an isolated plan without starting an interview', async () => {
+    const f = await setup();
+    const service = await PersonalizationTextCandidate.createFixture(conn, required);
+    const origin = 'https://roundset.example.test';
+    const env = loadEnv({ NODE_ENV: 'test', MOCK_DATABASE: true, WEB_ORIGIN: origin });
+    const app = createApp({ env, personalizationFixture: { service, assertReady: async () => {},
+      authenticate: async raw => {
+        if (raw === 'Bearer fixture-owner') return f.claims;
+        throw new UnauthorizedError();
+      } } });
+    const endpoint = '/api/v1/personalization/plan';
+    const post = () => request(app).post(endpoint).set('Origin', origin).set('Authorization', 'Bearer fixture-owner');
+    const plan = { role: 'backend_engineer', track: 'node_ts', confirmed: true, reviewedSkills: ['REDIS'],
+      topics: ['api_design', 'concurrency', 'caching', 'testing'].map(topic => ({ topic, weight: 25 })) };
+    const before = await f.read();
+    expect((await request(createApp({ env })).post(endpoint).set('Origin', origin).send(plan)).status).toBe(404);
+    expect((await post().send(plan)).body.error.code).toBe('PREMIUM_REQUIRED');
+    const grant = await grantModel(conn).create({ userId: f.row.userId, grantId: randomUUID(),
+      plan: 'VIP', startsAt: new Date(), endsAt: null, revokedAt: null });
+    expect((await post().send({ ...plan, resumeText: 'private-marker' })).status).toBe(400);
+    expect((await post().set('Origin', 'https://evil.example.test').send(plan)).status).toBe(403);
+    const response = await post().send(plan);
+    expect(response.status).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.body.data).toMatchObject({ previewOnly: true, durationMinutes: 15 });
+    expect(response.body.data.slots).toHaveLength(3);
+    expect(await f.read()).toEqual(before);
+    expect(f.transport).not.toHaveBeenCalled();
+    await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
+    expect((await post().send(plan)).body.error.code).toBe('PREMIUM_REQUIRED');
+    await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: null } });
+    await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { consentVersion: 'withdrawn' } });
+    expect((await post().send(plan)).body.error.code).toBe('CONSENT_REQUIRED');
+  }, 30000);
+
   it('authorizes premium reviewed-text personalization without storing or forwarding source content', async () => {
     const f = await setup();
     const repoTransport = vi.fn(async (url: string, _init: RequestInit) => {
