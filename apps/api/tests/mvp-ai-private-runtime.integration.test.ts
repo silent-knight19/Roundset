@@ -275,6 +275,22 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     expect(repository.summary).toMatchObject({ detectedSkills: ['REDIS'], execution: 'NOT_EXECUTED' });
     const ref = { sourceId: first.sourceId, revision: first.revision };
     expect(await reconnect.readPreview(f.claims, ref)).toEqual(first);
+    const plan = { role: 'backend_engineer', track: 'node_ts', confirmed: true, reviewedSkills: ['REDIS'],
+      topics: [{ topic: 'api_design', weight: 49 }, { topic: 'concurrency', weight: 1 },
+        { topic: 'caching', weight: 49 }, { topic: 'testing', weight: 1 }] };
+    const request = { plan, references: [ref, { sourceId: jd.sourceId, revision: 1 },
+      { sourceId: repository.sourceId, revision: 1 }], difficulty: 'MEDIUM', mode: 'TEXT' };
+    const before = await f.read();
+    const compiled = await service.compileOwnedQuestionSet(f.claims, request);
+    expect(compiled).toMatchObject({ provider: 'NONE', runtimeActivated: false, references: request.references });
+    expect(compiled.questions.map(q => q.topic)).toEqual(['api_design', 'api_design', 'caching']);
+    expect(new Set(compiled.questions.map(q => q.question.text)).size).toBe(3);
+    expect(compiled.questions.every(q => q.question.topic === q.topic)).toBe(true);
+    expect(await reconnect.compileOwnedQuestionSet(f.claims, request)).toEqual(compiled);
+    await expect(service.compileOwnedQuestionSet(stranger.claims, request)).rejects.toThrow();
+    await expect(service.compileOwnedQuestionSet(f.claims, { ...request, references: [ref, ref] })).rejects.toThrow();
+    await expect(service.compileOwnedQuestionSet(f.claims, { ...request, plan: { ...plan, topics: [] } })).rejects.toThrow();
+    expect(await f.read()).toEqual(before);
     await expect(service.readPreview(stranger.claims, ref)).rejects.toThrow();
     await expect(service.readPreview(f.claims, { ...ref, revision: 2 })).rejects.toThrow();
     expect(await service.removeOwned(stranger.claims, ref)).toEqual({ deleted: false });
@@ -290,14 +306,20 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await expect(assertNoUnhandledAccountData(conn, f.row.userId, new Set(['personalizationSourcesCandidate']))).rejects.toThrow();
     await rows.updateOne({ userId: f.row.userId, sourceId: first.sourceId }, { $set: { 'summary.detectedSkills': ['SQL'] } });
     await expect(service.readPreview(f.claims, ref)).rejects.toThrow();
+    await expect(service.compileOwnedQuestionSet(f.claims, request)).rejects.toThrow();
     await expect(service.exportOwned(f.claims)).rejects.toThrow();
     // A corrupt historical summary must still be deletable by its owner.
     await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
     await expect(service.readPreview(f.claims, ref)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    await expect(service.compileOwnedQuestionSet(f.claims, request)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: null } });
     await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { consentVersion: 'withdrawn' } });
+    await expect(service.compileOwnedQuestionSet(f.claims, request)).rejects.toMatchObject({ code: 'CONSENT_REQUIRED' });
     expect(await service.removeOwned(f.claims, ref)).toEqual({ deleted: true });
     expect(await reconnect.removeOwned(f.claims, ref)).toEqual({ deleted: false });
     expect(await service.exportOwned(f.claims)).toEqual(expect.arrayContaining([jd, repository]));
+    await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { consentVersion: required.version } });
+    await expect(service.compileOwnedQuestionSet(f.claims, request)).rejects.toThrow();
     // Same-owner concurrent removal from two connections: one deletion only.
     const jdRef = { sourceId: jd.sourceId, revision: jd.revision };
     const deletes = await Promise.all([service.removeOwned(f.claims, jdRef), reconnect.removeOwned(f.claims, jdRef)]);

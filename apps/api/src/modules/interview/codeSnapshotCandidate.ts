@@ -193,41 +193,78 @@ export class CodeSnapshotCandidate {
     if (!scope.success) throw invalid();
     const { interviewId, turnId } = scope.data;
     return runAuthTransaction(this.conn, async tx => {
-      // Self-export remains available after consent withdrawal and plan
-      // downgrade, but only for a current active authenticated account.
       await fenceAuthorizedMutation(this.conn, claims, tx, null);
-      const row = await this.interviews.get(claims.sub, interviewId, tx);
-      const question = (await this.interviews.questions(claims.sub, interviewId, tx)).find(q => q.turnId === turnId);
-      if (!question) throw conflict();
-      const docs = await this.rows().find({ userId: row.userId, interviewId, turnId },
-        { session: tx, maxTimeMS: 5000 }).sort({ revision: 1 }).limit(L.maxRevisionsPerTurn + 1).toArray();
-      if (docs.length > L.maxRevisionsPerTurn) throw unavailable();
-      const snapshots = docs.map((doc, i) => {
-        const { _id: _mongoId, ...rawRecord } = doc;
-        const parsed = storedSchema.safeParse(rawRecord);
-        if (!parsed.success || !parsed.data.userId.equals(row.userId)) throw unavailable();
-        const snapshot = project(rawRecord);
-        if (snapshot.interviewId !== interviewId || snapshot.turnId !== turnId ||
-            snapshot.questionId !== question.questionId || snapshot.revision !== i + 1 ||
-            (i > 0 && (snapshot.publicSequence !== docs[0]?.publicSequence ||
-              Date.parse(snapshot.savedAt) < Date.parse(docs[i - 1]!.savedAt)))) throw unavailable();
-        return snapshot;
-      });
-      const bound = await this.verifyFinalized(claims.sub, interviewId, turnId, tx);
-      const submission = bound ? {
-        sourceRevision: bound.submission.sourceRevision,
-        finalizedAt: bound.submission.finalizedAt,
-        finalizedSequence: bound.submission.finalizedSequence,
-      } : null;
-      // Missing binding does not imply that saved drafts were submitted.
-      const result = {
-        schemaVersion: 'CodeTurnSelfExportCandidate.v1' as const,
-        interviewId, questionId: question.questionId, turnId, snapshots, submission,
-        scope: 'SINGLE_TURN_ONLY' as const,
-      };
-      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 5 * 1024 * 1024) throw unavailable();
-      return result;
+      return this.exportTurnInTransaction(claims.sub, interviewId, turnId, tx);
     });
+  }
+  private async exportTurnInTransaction(owner: string, interviewId: string, turnId: string, tx: ClientSession) {
+    if (!tx.inTransaction()) throw unavailable();
+    const row = await this.interviews.get(owner, interviewId, tx);
+    const question = (await this.interviews.questions(owner, interviewId, tx)).find(q => q.turnId === turnId);
+    if (!question) throw conflict();
+    const docs = await this.rows().find({ userId: row.userId, interviewId, turnId },
+      { session: tx, maxTimeMS: 5000 }).sort({ revision: 1 }).limit(L.maxRevisionsPerTurn + 1).toArray();
+    if (docs.length > L.maxRevisionsPerTurn) throw unavailable();
+    const snapshots = docs.map((doc, i) => {
+      const { _id: _mongoId, ...rawRecord } = doc;
+      const parsed = storedSchema.safeParse(rawRecord);
+      if (!parsed.success || !parsed.data.userId.equals(row.userId)) throw unavailable();
+      const snapshot = project(rawRecord);
+      if (snapshot.interviewId !== interviewId || snapshot.turnId !== turnId ||
+          snapshot.questionId !== question.questionId || snapshot.revision !== i + 1 ||
+          (i > 0 && (snapshot.publicSequence !== docs[0]?.publicSequence ||
+            Date.parse(snapshot.savedAt) < Date.parse(docs[i - 1]!.savedAt)))) throw unavailable();
+      return snapshot;
+    });
+    const bound = await this.verifyFinalized(owner, interviewId, turnId, tx);
+    const submission = bound ? {
+      sourceRevision: bound.submission.sourceRevision,
+      finalizedAt: bound.submission.finalizedAt,
+      finalizedSequence: bound.submission.finalizedSequence,
+    } : null;
+    // Missing binding does not imply that saved drafts were submitted.
+    const result = {
+      schemaVersion: 'CodeTurnSelfExportCandidate.v1' as const,
+      interviewId, questionId: question.questionId, turnId, snapshots, submission,
+      scope: 'SINGLE_TURN_ONLY' as const,
+    };
+    if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 5 * 1024 * 1024) throw unavailable();
+    return result;
+  }
+  /** Complete Phase 8 code-domain export only within explicit fixture bounds.
+   * Never silently truncate. Both draft and submission collections contribute
+   * scope so orphaned/tampered binding records cannot be silently omitted. */
+  async exportOwnedCodeInTransaction(claims: AccessTokenPayload, tx: ClientSession) {
+    this.check();
+    await fenceAuthorizedMutation(this.conn, claims, tx, null);
+    const userId = new Types.ObjectId(claims.sub);
+    const maxTurns = 12;
+    const maxRows = maxTurns * L.maxRevisionsPerTurn;
+    const drafts = await this.rows().find({ userId }, { session: tx, maxTimeMS: 5000 })
+      .project<{ interviewId: string; turnId: string }>({ interviewId: 1, turnId: 1, _id: 0 })
+      .limit(maxRows + 1).toArray();
+    const bindings = await this.submissions().find({ userId }, { session: tx, maxTimeMS: 5000 })
+      .project<{ submission: { interviewId: string; turnId: string } }>({
+        'submission.interviewId': 1, 'submission.turnId': 1, _id: 0,
+      }).limit(maxTurns + 1).toArray();
+    if (drafts.length > maxRows || bindings.length > maxTurns) throw unavailable();
+    const scopeSchema = z.object({ interviewId: InterviewResourceIdSchema, turnId: InterviewResourceIdSchema }).strict();
+    const scopes = new Map<string, z.infer<typeof scopeSchema>>();
+    for (const raw of [...drafts, ...bindings.map(b => b.submission)]) {
+      const parsed = scopeSchema.safeParse(raw);
+      if (!parsed.success) throw unavailable();
+      scopes.set(JSON.stringify([parsed.data.interviewId, parsed.data.turnId]), parsed.data);
+    }
+    if (scopes.size > maxTurns) throw unavailable();
+    const turns: Awaited<ReturnType<CodeSnapshotCandidate['exportTurnInTransaction']>>[] = [];
+    let bytes = 0;
+    for (const scope of [...scopes.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, value]) => value)) {
+      const turn = await this.exportTurnInTransaction(claims.sub, scope.interviewId, scope.turnId, tx);
+      bytes += Buffer.byteLength(JSON.stringify(turn), 'utf8');
+      if (bytes > 5 * 1024 * 1024) throw unavailable();
+      turns.push(turn);
+    }
+    return turns;
   }
   private async current(claims: AccessTokenPayload, interviewId: string, input: ReadCodeCandidate, tx: ClientSession) {
     this.check();
