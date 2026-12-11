@@ -6,7 +6,37 @@ const output = document.getElementById('result');
 if (!output) throw Error('Missing rehearsal output');
 const cases: { name: string; passed: boolean }[] = [];
 let violations = 0;
-document.addEventListener('securitypolicyviolation', () => { violations++; });
+let activeCase = 'initialization';
+const cspDetails: { test: string; directive: string; blocked: string; source: string; line: number; column: number }[] = [];
+const directives = new Set(['default-src', 'script-src', 'script-src-elem', 'script-src-attr',
+  'worker-src', 'connect-src', 'style-src', 'style-src-elem', 'style-src-attr',
+  'font-src', 'img-src', 'object-src', 'frame-src', 'child-src', 'base-uri', 'form-action']);
+function resourceKind(value: string): string {
+  if (!value) return 'empty';
+  if (['inline', 'eval', 'wasm-eval', 'trusted-types-sink', 'trusted-types-policy'].includes(value)) return value;
+  if (value.startsWith('blob:')) return 'blob';
+  if (value.startsWith('data:')) return 'data';
+  try {
+    const url = new URL(value, location.href);
+    if (url.origin !== location.origin) return 'external-or-other-origin';
+    const filename = url.pathname.split('/').at(-1) ?? '';
+    if (/^pdf\.worker[-.]/i.test(filename)) return 'same-origin-pdf-worker';
+    if (/^resumeDocx\.worker[-.]/i.test(filename)) return 'same-origin-docx-worker';
+    if (/^[a-zA-Z0-9_.-]{1,100}\.(?:m?js|wasm|html|css)$/i.test(filename))
+      return 'same-origin-asset:' + filename;
+    return 'same-origin-other';
+  } catch { return 'other'; }
+}
+document.addEventListener('securitypolicyviolation', event => {
+  violations++;
+  if (cspDetails.length < 64) cspDetails.push({
+    test: activeCase,
+    directive: directives.has(event.effectiveDirective) ? event.effectiveDirective : 'other',
+    blocked: resourceKind(event.blockedURI), source: resourceKind(event.sourceFile),
+    line: Number.isSafeInteger(event.lineNumber) ? event.lineNumber : 0,
+    column: Number.isSafeInteger(event.columnNumber) ? event.columnNumber : 0,
+  });
+});
 
 /** ASCII-only synthetic PDF, with actual byte offsets and xref. No user data. */
 function pdf(pages = 1, blank = false): File {
@@ -54,8 +84,12 @@ async function docx(options: { xml?: string; relationships?: string; extra?: str
   });
 }
 async function check(name: string, work: () => Promise<void>) {
+  activeCase = name;
   try { await work(); cases.push({ name, passed: true }); }
   catch { cases.push({ name, passed: false }); }
+  // CSP events are asynchronous: this is diagnostic attribution, not proof
+  // of causation. The aggregate counter remains the strict pass/fail gate.
+  await new Promise(resolve => setTimeout(resolve, 50));
 }
 const extract = (file: File) => extractResumeCandidate(file, new AbortController().signal);
 async function reject(file: File) {
@@ -92,7 +126,7 @@ async function run() {
   });
   // Allow queued CSP violation notifications to arrive before publication.
   await new Promise(resolve => setTimeout(resolve, 100));
-  output!.textContent = JSON.stringify({ marker, cases, violations,
+  output!.textContent = JSON.stringify({ marker, cases, violations, cspDetails,
     passed: cases.length === 14 && cases.every(c => c.passed) && violations === 0 });
 }
-void run().catch(() => { output!.textContent = JSON.stringify({ marker, passed: false, cases, violations }); });
+void run().catch(() => { output!.textContent = JSON.stringify({ marker, passed: false, cases, violations, cspDetails }); });
