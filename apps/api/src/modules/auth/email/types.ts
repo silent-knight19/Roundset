@@ -10,12 +10,12 @@ export interface EmailSendRequest {
 
 export interface EmailSendOutcome {
   accepted: boolean;
-  provider: 'mock' | 'brevo';
+  provider: 'mock' | 'resend';
   messageId?: string;
   failureCode?: string;
 }
 
 export interface EmailSender {
-  readonly providerName: 'mock' | 'brevo';
+  readonly providerName: 'mock' | 'resend';
   sendOtpEmail(request: EmailSendRequest): Promise<EmailSendOutcome>;
 }

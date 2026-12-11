@@ -4,6 +4,7 @@ import type { AuthMetaResponseData, UserIdentityProfile, SessionListItem, Reauth
 import { useAuth } from '../app/AuthContext';
 import { acceptAccountConsent, changeAccountPassword, exportAccountData, downloadPagedAccountData, pagedExportEnabled, getAuthMeta, getIdentityProfile, listAccountSessions,
   patchAccountProfile, requestAccountDeletion, requestReauthTicket, revokeAccountSession,
+  startPhoneVerification, verifyPhoneCode,
   type IdentityMutationResult } from '../lib/auth/authClient';
 import { approvedConsentText } from '../lib/auth/consentPolicy';
 import { prepareGoogleProofClient, type GoogleProofClient } from '../lib/auth/firebaseProof';
@@ -44,6 +45,9 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [phoneCode, setPhoneCode] = useState('');
+  const [phoneStarted, setPhoneStarted] = useState(false);
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -56,7 +60,7 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
     const controller = new AbortController();
     const fence = captureFence();
     const token = getAccessToken();
-    setLoading(true); setProfile(null); setSessions(null); setPolicy(null); setAccepted(false); setConsentTime(''); setAction(null); setPassword(''); setNewPassword(''); setConfirmPassword(''); setConfirmation('');
+    setLoading(true); setProfile(null); setSessions(null); setPolicy(null); setAccepted(false); setConsentTime(''); setAction(null); setPassword(''); setNewPassword(''); setConfirmPassword(''); setConfirmation(''); setPhoneNumber(''); setPhoneCode(''); setPhoneStarted(false);
     void prepareGoogleProofClient().then(client => { if (!controller.signal.aborted) setGoogle(client); });
     if (fence && token) {
       void Promise.all([getIdentityProfile(token, { signal: controller.signal }), listAccountSessions(token, { signal: controller.signal }), getAuthMeta({ signal: controller.signal })]).then(([p, s, m]) => {
@@ -187,6 +191,42 @@ function AccountSettings({ userId, sessionId }: { userId: string; sessionId: str
         <p>Changing your password requires your current password and signs out every Roundset session.</p>
         <button className={button} disabled={!writable} onClick={() => selectAction({ kind: 'change-password' })}>Change password</button>
       </section>}
+      <section className={panel} aria-labelledby="phone-title">
+        <h2 id="phone-title" className="font-semibold">Phone verification</h2>
+        <p className="text-sm">{profile.phoneVerifiedAt ? `Verified on ${new Date(profile.phoneVerifiedAt).toLocaleString()}.` : 'No verified phone number recorded.'}</p>
+        <p className="text-sm text-slate-600">Mock verification only in local development; real SMS delivery is disabled without separate authorization.</p>
+        <form className="space-y-3" onSubmit={e => {
+          e.preventDefault();
+          const trimmedPhone = phoneNumber.trim();
+          if (!trimmedPhone) return;
+          run(async (token, signal, fence) => {
+            const result = await startPhoneVerification(token, { phoneE164: trimmedPhone }, { signal });
+            if (show(result, result.kind === 'success' ? result.data.message : 'Phone verification started.', signal, fence) && result.kind === 'success') {
+              setPhoneStarted(true);
+            }
+          }, false);
+        }}>
+          <label className="block">Phone number (E.164)<input className={field} placeholder="+15551234567" value={phoneNumber} disabled={busy || loading} onChange={e => setPhoneNumber(e.target.value)} /></label>
+          <button className={button} disabled={busy || loading || !phoneNumber.trim()} type="submit">Send phone verification code</button>
+        </form>
+        {phoneStarted && <form className="space-y-3" onSubmit={e => {
+          e.preventDefault();
+          const trimmedPhone = phoneNumber.trim();
+          const trimmedCode = phoneCode.trim();
+          if (!trimmedPhone || !trimmedCode) return;
+          run(async (token, signal, fence) => {
+            const result = await verifyPhoneCode(token, { phoneE164: trimmedPhone, code: trimmedCode }, { signal });
+            if (show(result, 'Phone number verified.', signal, fence) && result.kind === 'success') {
+              setProfile(p => p ? { ...p, phoneVerifiedAt: result.data.phoneVerifiedAt } : null);
+              setPhoneCode('');
+              setPhoneStarted(false);
+            }
+          }, false);
+        }}>
+          <label className="block">Verification code<input className={field} inputMode="numeric" maxLength={6} value={phoneCode} disabled={busy || loading} onChange={e => setPhoneCode(e.target.value)} /></label>
+          <button className={button} disabled={busy || loading || !phoneCode.trim()} type="submit">Verify phone code</button>
+        </form>}
+      </section>
       <section className={panel} aria-labelledby="consent-title">
         <h2 id="consent-title" className="font-semibold">Policy and consent</h2>
         <p>Accepted version: {profile.consentVersion}</p>

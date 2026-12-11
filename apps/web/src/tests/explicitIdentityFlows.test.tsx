@@ -663,4 +663,27 @@ describe('P2-FE-04 account management UI', () => {
     expect(fetch.mock.calls.filter(([url]) => url === '/api/v1/me/account/delete')).toHaveLength(1);
     assertNoPersistedSecrets();
   });
+  it('completes mock phone verification start and verify flow without exposing secrets', async () => {
+    const fetch = settingsFetch((url, init) => {
+      if (url === '/api/v1/auth/phone/start' && init.method === 'POST') {
+        return response(202, { message: 'Development mock only: no SMS was sent.' });
+      }
+      if (url === '/api/v1/auth/phone/verify' && init.method === 'POST') {
+        return response(200, { phoneE164: '+15551234567', phoneVerifiedAt: '2026-12-11T12:00:00.000Z' });
+      }
+      return rejection(503, 'SERVICE_UNAVAILABLE');
+    });
+    settingsView();
+    const phoneInput = await screen.findByLabelText('Phone number (E.164)');
+    fireEvent.change(phoneInput, { target: { value: '+15551234567' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send phone verification code' }));
+    await screen.findByText('Development mock only: no SMS was sent.');
+    const codeInput = await screen.findByLabelText('Verification code');
+    fireEvent.change(codeInput, { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify phone code' }));
+    await screen.findByText('Phone number verified.');
+    expect(requestBody(fetch.mock.calls.find(([url]) => url === '/api/v1/auth/phone/start')!)).toEqual({ phoneE164: '+15551234567' });
+    expect(requestBody(fetch.mock.calls.find(([url]) => url === '/api/v1/auth/phone/verify')!)).toEqual({ phoneE164: '+15551234567', code: '123456' });
+    assertNoPersistedSecrets();
+  });
 });

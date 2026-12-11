@@ -2,6 +2,13 @@ import type { Model } from 'mongoose';
 import type { IEmailSendBudget } from '../../identity/models/email-send-budget.model.js';
 import type { EmailSendOutcome, EmailSendRequest, EmailSender } from './types.js';
 
+export interface EmailDailyCaps {
+  general: number;
+  recovery: number;
+}
+
+const DEFAULT_DAILY_CAPS: EmailDailyCaps = { general: 180, recovery: 60 };
+
 /**
  * Durable UTC-day cap for both registration and recovery. Reservation is spent
  * before the call, including failed or uncertain sends. A provider whose reset
@@ -14,6 +21,7 @@ export class BudgetedEmailSender implements EmailSender {
     private readonly model: Model<IEmailSendBudget>,
     private readonly sender: EmailSender,
     private readonly now: () => Date = () => new Date(),
+    private readonly caps: EmailDailyCaps = DEFAULT_DAILY_CAPS,
   ) {
     this.providerName = sender.providerName;
   }
@@ -24,7 +32,7 @@ export class BudgetedEmailSender implements EmailSender {
     };
     const recovery = input.purpose === 'RESET_PASSWORD';
     const key = recovery ? 'recoveryUsed' : 'generalUsed';
-    const cap = recovery ? 60 : 180;
+    const cap = recovery ? this.caps.recovery : this.caps.general;
     const dateKey = this.now().toISOString().slice(0, 10);
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {

@@ -41,8 +41,15 @@ export function createPasswordAuthRuntime(options: {
   emailSender: EmailSender;
 }): PasswordAuthRuntime {
   const { config, connection, keyring } = options;
-  if (!isIsolatedMockAuthConfig(config) || options.emailSender.providerName !== 'mock') {
-    throw new Error('Password authentication runtime requires local real-database/mock-email mode');
+  const mockMode = isIsolatedMockAuthConfig(config) && options.emailSender.providerName === 'mock';
+  const liveResendMode =
+    !config.AUTH_DEV_MOCK_EMAIL &&
+    config.EMAIL_PROVIDER === 'resend' &&
+    config.EMAIL_PROVIDER_LIVE_READY &&
+    !config.MOCK_DATABASE &&
+    options.emailSender.providerName === 'resend';
+  if (!mockMode && !liveResendMode) {
+    throw new Error('Password authentication runtime requires local real-database/mock-email mode or live-ready Resend mode');
   }
   const hmacSecret = config.AUTH_CHALLENGE_HMAC_KEY;
   if (!hmacSecret) throw new Error('AUTH_CHALLENGE_HMAC_KEY is required');
@@ -51,7 +58,9 @@ export function createPasswordAuthRuntime(options: {
   const rateLimits = new AuthRateLimitService({
     rateLimitModel: getAuthRateLimitModel(connection), hmacSecret,
   });
-  const emailSender = new BudgetedEmailSender(getEmailSendBudgetModel(connection), options.emailSender);
+  const emailSender = options.emailSender.providerName === 'resend'
+    ? options.emailSender
+    : new BudgetedEmailSender(getEmailSendBudgetModel(connection), options.emailSender);
   const pending = new PendingRegistrationService({
     pendingRegistrationModel: getPendingRegistrationModel(connection),
     rateLimitService: rateLimits, passwordService: passwords, emailSender, hmacSecret,
@@ -79,9 +88,13 @@ export function createPasswordAuthRuntime(options: {
   async function checkDatabase(): Promise<boolean> {
     try {
       const hello = await connection.db?.admin().command({ hello: 1, maxTimeMS: 5000 });
-      if (connection.name !== 'roundset_test' || (connection.host !== '127.0.0.1' && connection.host !== 'localhost') ||
-          hello?.setName !== 'rs0' || hello.logicalSessionTimeoutMinutes == null ||
-          !Array.isArray(hello.hosts) || hello.hosts.some((host: unknown) => typeof host !== 'string' || !/^(localhost|127\.0\.0\.1):\d{1,5}$/.test(host))) return false;
+      if (mockMode) {
+        if (connection.name !== 'roundset_test' || (connection.host !== '127.0.0.1' && connection.host !== 'localhost') ||
+            hello?.setName !== 'rs0' || hello.logicalSessionTimeoutMinutes == null ||
+            !Array.isArray(hello.hosts) || hello.hosts.some((host: unknown) => typeof host !== 'string' || !/^(localhost|127\.0\.0\.1):\d{1,5}$/.test(host))) return false;
+      } else {
+        if (hello?.isWritablePrimary !== true || hello.logicalSessionTimeoutMinutes == null) return false;
+      }
       return (await verifyIdentityIndexes(connection)).ok;
     } catch {
       return false;
