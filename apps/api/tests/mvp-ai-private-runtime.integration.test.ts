@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { PersonalizationSourceLifecycleCandidate } from '../src/modules/personalization/sourceLifecycleCandidate.js';
 import { PersonalizationTextCandidate } from '../src/modules/personalization/textCandidate.js';
 import { CodeSnapshotCandidate } from '../src/modules/interview/codeSnapshotCandidate.js';
 import { IntegrityService } from '../src/modules/integrity/service.js';
@@ -236,6 +237,78 @@ describe.skipIf(!ci && !local)('actual P2 + interview + budget private-runtime c
     await getUserModel(conn).updateOne({ _id: row.userId }, { $set: { consentVersion: 'withdrawn' } });
     await expect(code.read(f.claims, row.interviewId, input)).rejects.toThrow();
     expect(f.transport).toHaveBeenCalledTimes(1);
+  }, 30000);
+
+  it('binds historical summaries to their owner and permits privacy export/deletion without processing consent or premium', async () => {
+    const f = await setup(), stranger = await setup();
+    const repoTransport = vi.fn(async (url: string, _init: RequestInit) => {
+      const root = 'https://api.github.com/repos/synthetic/fixture', commit = 'a'.repeat(40);
+      const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data),
+        { status, headers: { 'Content-Type': 'application/json' } });
+      if (url === root) return reply({ full_name: 'synthetic/fixture', visibility: 'public', private: false });
+      if (url === root + '/commits?per_page=1') return reply([{ sha: commit }]);
+      if (url === root + '/contents/README.md?ref=' + commit) {
+        const source = 'Redis synthetic-repo-secret-marker';
+        return reply({ path: 'README.md', type: 'file', encoding: 'base64', size: Buffer.byteLength(source),
+          content: Buffer.from(source).toString('base64') });
+      }
+      return reply({}, 404);
+    });
+    const service = await PersonalizationSourceLifecycleCandidate.createReplicaFixture(conn, required, repoTransport);
+    const reconnect = await PersonalizationSourceLifecycleCandidate.createReplicaFixture(other, required);
+    const resume = { kind: 'RESUME', input: { extractedText: 'Node.js Redis synthetic-resume-secret-marker' } };
+    const repo = { kind: 'REPOSITORY', input: { owner: 'synthetic', repository: 'fixture' } };
+    await expect(service.create(f.claims, resume)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    await expect(service.create(f.claims, repo)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    expect(repoTransport).not.toHaveBeenCalled();
+    const grant = await grantModel(conn).create({ userId: f.row.userId, grantId: randomUUID(),
+      plan: 'VIP', startsAt: new Date(), endsAt: null, revokedAt: null });
+    await grantModel(conn).create({ userId: stranger.row.userId, grantId: randomUUID(),
+      plan: 'VIP', startsAt: new Date(), endsAt: null, revokedAt: null });
+    await expect(service.create(f.claims, { ...resume, userId: stranger.claims.sub })).rejects.toThrow();
+    const first = await service.create(f.claims, resume);
+    const jd = await service.create(f.claims, { kind: 'JD', input: { role: 'backend_engineer', track: 'node_ts',
+      jobDescription: 'Redis synthetic-jd-secret-marker', reviewedSkills: [] } });
+    const repository = await service.create(f.claims, repo);
+    expect(first).toMatchObject({ revision: 1, purpose: 'HISTORICAL_PREVIEW_ONLY',
+      summary: { detectedSkills: ['NODE_JS', 'REDIS'] } });
+    expect(repository.summary).toMatchObject({ detectedSkills: ['REDIS'], execution: 'NOT_EXECUTED' });
+    const ref = { sourceId: first.sourceId, revision: first.revision };
+    expect(await reconnect.readPreview(f.claims, ref)).toEqual(first);
+    await expect(service.readPreview(stranger.claims, ref)).rejects.toThrow();
+    await expect(service.readPreview(f.claims, { ...ref, revision: 2 })).rejects.toThrow();
+    expect(await service.removeOwned(stranger.claims, ref)).toEqual({ deleted: false });
+    expect(await service.exportOwned(stranger.claims)).toEqual([]);
+    const rows = conn.db!.collection('personalizationSourcesCandidate');
+    const documents = await rows.find({ userId: f.row.userId }).toArray();
+    expect(documents).toHaveLength(3);
+    expect(JSON.stringify(documents)).not.toContain('secret-marker');
+    const exported = await reconnect.exportOwned(f.claims);
+    expect(exported).toHaveLength(3);
+    expect(exported).toEqual(expect.arrayContaining([first, jd, repository]));
+    expect(JSON.stringify(exported)).not.toMatch(/"userId"|"digest"|"extractedText"|"jobDescription"/);
+    await expect(assertNoUnhandledAccountData(conn, f.row.userId, new Set(['personalizationSourcesCandidate']))).rejects.toThrow();
+    await rows.updateOne({ userId: f.row.userId, sourceId: first.sourceId }, { $set: { 'summary.detectedSkills': ['SQL'] } });
+    await expect(service.readPreview(f.claims, ref)).rejects.toThrow();
+    await expect(service.exportOwned(f.claims)).rejects.toThrow();
+    // A corrupt historical summary must still be deletable by its owner.
+    await grantModel(conn).updateOne({ _id: grant._id }, { $set: { revokedAt: new Date() } });
+    await expect(service.readPreview(f.claims, ref)).rejects.toMatchObject({ code: 'PREMIUM_REQUIRED' });
+    await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { consentVersion: 'withdrawn' } });
+    expect(await service.removeOwned(f.claims, ref)).toEqual({ deleted: true });
+    expect(await reconnect.removeOwned(f.claims, ref)).toEqual({ deleted: false });
+    expect(await service.exportOwned(f.claims)).toEqual(expect.arrayContaining([jd, repository]));
+    // Same-owner concurrent removal from two connections: one deletion only.
+    const jdRef = { sourceId: jd.sourceId, revision: jd.revision };
+    const deletes = await Promise.all([service.removeOwned(f.claims, jdRef), reconnect.removeOwned(f.claims, jdRef)]);
+    expect(deletes.filter(d => d.deleted)).toHaveLength(1);
+    expect(await service.removeOwned(f.claims, { sourceId: repository.sourceId, revision: 1 })).toEqual({ deleted: true });
+    expect(await service.exportOwned(f.claims)).toEqual([]);
+    await assertNoUnhandledAccountData(conn, f.row.userId, new Set(['personalizationSourcesCandidate']));
+    await getUserModel(conn).updateOne({ _id: f.row.userId }, { $set: { accountStatus: 'PENDING_DELETION' } });
+    await expect(service.exportOwned(f.claims)).rejects.toThrow();
+    await expect(service.removeOwned(f.claims, ref)).rejects.toThrow();
+    expect(f.transport).not.toHaveBeenCalled();
   }, 30000);
 
   it('requires current premium authority and consent for an isolated plan without starting an interview', async () => {
