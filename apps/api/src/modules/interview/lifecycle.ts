@@ -3,6 +3,7 @@ import { CandidateInterviewSnapshotSchema, InterviewHistoryItemSchema, INTERVIEW
   type InterviewStatus, type InterviewConfig, type CandidateQuestion } from '@roundset/contracts';
 import { HttpError } from '../../core/errors.js';
 import { computePreStartCutoff } from '../ai/deadlines.js';
+import { resolveRecoveryClock } from './recoveryClock.js';
 
 function conflict(): never { throw new HttpError(409, 'INTERVIEW_STATE_CONFLICT', 'Interview state conflict'); }
 export interface InterviewClockState {
@@ -67,11 +68,13 @@ export function resolveTerminal(state: InterviewClockState, now: Date, complete 
     if (complete) conflict();
   } else if (state.status === 'ACTIVE' || state.status === 'RECOVERING') {
     if (!state.startedAt || !state.effectiveDeadlineAt || !state.hardExpiryAt ||
-        ms(state.startedAt) + P.durationMs !== ms(state.effectiveDeadlineAt) ||
-        ms(state.effectiveDeadlineAt) !== ms(state.hardExpiryAt) || t < ms(state.startedAt) ||
         !Number.isInteger(state.finalizedAnswers) || state.finalizedAnswers < 0 ||
         state.finalizedAnswers > P.maxFinalizedAnswers) conflict();
-    if (complete || t >= ms(state.hardExpiryAt)) {
+    // Every existing V1 caller shares the same clock resolver. V1 never
+    // receives outage intervals; V2 storage/authority must be accepted first.
+    const clock = resolveRecoveryClock({ version: 1, startedAtMs: ms(state.startedAt),
+      effectiveDeadlineAtMs: ms(state.effectiveDeadlineAt), hardExpiryAtMs: ms(state.hardExpiryAt) }, t);
+    if (complete || clock.deadlineReached) {
       return { status: state.finalizedAnswers > 0 ? 'COMPLETED' : 'EXPIRED',
         releaseReservation: false, clearSlot: true };
     }
