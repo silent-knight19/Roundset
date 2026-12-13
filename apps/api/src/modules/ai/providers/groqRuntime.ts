@@ -12,15 +12,28 @@ import { resolveAndAuthorizeSourceManifest, type AuthoritativeSourceResolver, ty
 import { restrictedQuestion, restrictedFollowUp, validateRestrictedQuestion, validateRestrictedFollowUp } from '../rubrics/restricted.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID, GroqProtocolConfigSchema, knownGroqTerminalUsage, parseGroqProtocolResult, readGroqResponseBounded } from './groqProtocol.js';
 
-const configSchema = z.object({
+import { OPENROUTER_ENDPOINT, OpenRouterProtocolConfigSchema, openRouterRequest, openRouterTerminal,
+  parseOpenRouterProtocolResult } from './openRouterProtocol.js';
+
+const groqConfig = z.object({
   protocol: GroqProtocolConfigSchema,
   // Operator-measured margin for provider framing/tokenization; no guessed quota.
   verifiedInputOverheadTokens: z.number().int().min(1).max(32768),
   endpoint: z.literal(GROQ_ENDPOINT),
 }).strict();
+const openRouterConfig = z.object({
+  protocol: OpenRouterProtocolConfigSchema,
+  verifiedInputOverheadTokens: z.number().int().min(1).max(32768),
+  endpoint: z.literal(OPENROUTER_ENDPOINT),
+}).strict();
+const configSchema = z.union([groqConfig, openRouterConfig]);
 type RuntimeConfig = z.infer<typeof configSchema>;
-const denied = () => new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Groq runtime disabled or invalid');
-const unavailable = () => new SanitizedAiError('AI_PROVIDER_UNAVAILABLE', 'Groq runtime operation failed');
+function matchesLedger(ledger: RuntimeProviderBudgetLedger, config: RuntimeConfig) {
+  return ledger.provider === config.protocol.provider && ledger.modelId === config.protocol.modelId &&
+    (config.protocol.provider === 'GROQ' || ledger.openRouterProviderSlug === config.protocol.providerSlug);
+}
+const denied = () => new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Synthetic provider runtime disabled or invalid');
+const unavailable = () => new SanitizedAiError('AI_PROVIDER_UNAVAILABLE', 'Synthetic provider operation failed');
 const fixedConfig = SYNTHETIC_CONFIG;
 const fixedQuestion = () => restrictedQuestion(fixedConfig, 0);
 const fixedFollowUp = () => restrictedFollowUp(fixedConfig, 0, 'synthetic-q1');
@@ -88,13 +101,13 @@ class BenchmarkResolver implements AuthoritativeSourceResolver {
     return { ...query, content: fixtures[query.fixtureId as SyntheticGroqCase].user };
   }
 }
-type FixtureTransport = (input: { url: typeof GROQ_ENDPOINT; body: string; signal: AbortSignal }) => Promise<Response>;
+type FixtureTransport = (input: { url: typeof GROQ_ENDPOINT | typeof OPENROUTER_ENDPOINT; body: string; signal: AbortSignal }) => Promise<Response>;
 type SyntheticResult = ReturnType<typeof fixedQuestion> | ReturnType<typeof fixedFollowUp> | FreeInterviewResultData;
 
 /** Runtime transport and durable admission are one reviewable trust boundary.
  * No arbitrary prompt transport is exported. This supports synthetic only.
  * Candidate-private inference needs a separate accepted P2/claim/consent gate. */
-export class SyntheticGroqRuntime {
+export class SyntheticProviderRuntime {
   #ledger: RuntimeProviderBudgetLedger;
   #config: RuntimeConfig;
   #credential: string | null;
@@ -107,23 +120,23 @@ export class SyntheticGroqRuntime {
   }
   static create(ledger: RuntimeProviderBudgetLedger, raw: unknown) {
     if (process.env.NODE_ENV === 'test' || ledger.fixtureOnly ||
-        process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
         process.env.ROUNDSET_GROQ_PRIVATE_ENABLED === 'true') throw denied();
     ledger.assertSyntheticDispatchEnabled();
     const config = configSchema.safeParse(raw);
-    const credential = process.env.GROQ_API_KEY;
-    if (!config.success || !credential || !/^[A-Za-z0-9_-]{20,256}$/.test(credential)) throw denied();
-    return new SyntheticGroqRuntime(ledger, config.data, credential, null, Date.now);
+    if (!config.success || !matchesLedger(ledger, config.data)) throw denied();
+    const credential = ledger.provider === 'OPENROUTER' ? process.env.OPENROUTER_API_KEY : process.env.GROQ_API_KEY;
+    if (!credential || !/^[A-Za-z0-9_-]{20,256}$/.test(credential)) throw denied();
+    return new SyntheticProviderRuntime(ledger, config.data, credential, null, Date.now);
   }
   static createReplicaFixture(ledger: RuntimeProviderBudgetLedger, raw: unknown, transport: FixtureTransport, now = Date.now) {
     const config = configSchema.safeParse(raw);
-    if (process.env.NODE_ENV !== 'test' || !ledger.fixtureOnly || !config.success || typeof transport !== 'function') throw denied();
-    return new SyntheticGroqRuntime(ledger, config.data, null, transport, now);
+    if (process.env.NODE_ENV !== 'test' || !ledger.fixtureOnly || !config.success || !matchesLedger(ledger, config.data) || typeof transport !== 'function') throw denied();
+    return new SyntheticProviderRuntime(ledger, config.data, null, transport, now);
   }
   #check() {
     this.#ledger.assertSyntheticDispatchEnabled();
     if (this.#transport ? process.env.NODE_ENV !== 'test' || !this.#ledger.fixtureOnly :
-      process.env.NODE_ENV === 'test' || this.#ledger.fixtureOnly || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
+      process.env.NODE_ENV === 'test' || this.#ledger.fixtureOnly ||
       process.env.ROUNDSET_GROQ_PRIVATE_ENABLED === 'true' || !this.#credential) throw denied();
   }
   /** Four calls in one synthetic interview, no retries and one evaluation.
@@ -191,9 +204,14 @@ export class SyntheticGroqRuntime {
       maxOutputTokens: this.#config.protocol.maxOutputTokens, estimatedInputTokens: 0,
       reasoningProfile: 'NO_REASONING', absoluteDeadlineAt: new Date(deadlineAt).toISOString(),
     };
-    const wire = JSON.stringify({ model: GROQ_MODEL_ID, messages: [
+    const protocol = this.#config.protocol;
+    const requestBody = (messages: readonly { role: string; content: string }[]) =>
+      protocol.provider === 'OPENROUTER' ? openRouterRequest(protocol, messages, intent.maxOutputTokens) :
+        JSON.stringify({ model: GROQ_MODEL_ID, messages, max_completion_tokens: intent.maxOutputTokens,
+          response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
+    const wire = requestBody([
       { role: 'system', content: fixture.system }, { role: 'user', content: fixture.user },
-    ], max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
+    ]);
     const bytes = Buffer.byteLength(wire);
     if (bytes > this.#config.protocol.maxRequestBytes) throw denied();
     // Byte upper bound plus operator-verified model overhead; actual overage
@@ -203,14 +221,13 @@ export class SyntheticGroqRuntime {
       authenticatedUserId: 'synthetic-benchmark', interviewId, messages: intent.messages,
       descriptors: intent.sourceManifest, declaredDataClasses: intent.dataClasses,
       requestBinding: { operationId: intent.operationId, generationEpoch: intent.generationEpoch, attemptId,
-        attemptNo, provider: 'GROQ', purpose: intent.purpose, promptVersion: intent.promptVersion,
+        attemptNo, provider: protocol.provider, purpose: intent.purpose, promptVersion: intent.promptVersion,
         outputSchemaVersion: intent.outputSchemaVersion, maxOutputTokens: intent.maxOutputTokens,
         estimatedInputTokens: intent.estimatedInputTokens, reasoningProfile: intent.reasoningProfile,
         absoluteDeadlineAt: intent.absoluteDeadlineAt },
     }, new BenchmarkResolver());
     if (proof.canonicalDataClasses.join(',') !== 'SYNTHETIC') throw denied();
-    const body = JSON.stringify({ model: GROQ_MODEL_ID, messages: proof.flattenedMessages,
-      max_completion_tokens: intent.maxOutputTokens, response_format: { type: 'json_object' }, reasoning_effort: 'none', reasoning_format: 'hidden', stream: false });
+    const body = requestBody(proof.flattenedMessages);
     if (body !== wire) throw denied();
     const permit = await this.#ledger.admit(async () => ({
       attemptId, operationId: intent.operationId, attemptNo, interviewId,
@@ -227,7 +244,7 @@ export class SyntheticGroqRuntime {
     const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
     const cutoff = Math.min(deadlineAt, permit.leaseUntil);
     const remaining = cutoff - this.#now();
-    const abortError = () => new SanitizedAiError(cancellation?.aborted ? 'AI_ABORTED' : 'AI_TIMEOUT', 'Groq operation interrupted');
+    const abortError = () => new SanitizedAiError(cancellation?.aborted ? 'AI_ABORTED' : 'AI_TIMEOUT', 'Synthetic provider operation interrupted');
     let timer: ReturnType<typeof setTimeout> | undefined;
     let listener: (() => void) | undefined;
     try {
@@ -246,9 +263,10 @@ export class SyntheticGroqRuntime {
       });
       const operation = async () => {
         observation.dispatchStarted = true;
+        const { endpoint, protocol } = this.#config;
         const response = this.#transport
-          ? await this.#transport({ url: GROQ_ENDPOINT, body, signal })
-          : await fetch(GROQ_ENDPOINT, { method: 'POST', redirect: 'error', signal,
+          ? await this.#transport({ url: endpoint, body, signal })
+          : await fetch(endpoint, { method: 'POST', redirect: 'error', signal,
             headers: { 'content-type': 'application/json', authorization: 'Bearer ' + this.#credential }, body });
         if (signal.aborted || this.#now() >= cutoff) {
           void response.body?.cancel().catch(() => undefined);
@@ -259,15 +277,18 @@ export class SyntheticGroqRuntime {
           const value = response.headers.get(name);
           return value && /^\d{1,12}$/.test(value) ? Number(value) : null;
         };
-        observation.limits = { dailyRequests: count('x-ratelimit-limit-requests'),
-          remainingDailyRequests: count('x-ratelimit-remaining-requests'), tokensPerMinute: count('x-ratelimit-limit-tokens'),
-          remainingTokensPerMinute: count('x-ratelimit-remaining-tokens'), retryAfterSeconds: count('retry-after') };
+        observation.limits = { dailyRequests: protocol.provider === 'GROQ' ? count('x-ratelimit-limit-requests') : null,
+          remainingDailyRequests: protocol.provider === 'GROQ' ? count('x-ratelimit-remaining-requests') : null,
+          tokensPerMinute: protocol.provider === 'GROQ' ? count('x-ratelimit-limit-tokens') : null,
+          remainingTokensPerMinute: protocol.provider === 'GROQ' ? count('x-ratelimit-remaining-tokens') : null,
+          retryAfterSeconds: count('retry-after') };
         if (response.status === 429) { void response.body?.cancel().catch(() => undefined);
-          throw new SanitizedAiError('AI_RATE_LIMITED', 'Groq rate limited'); }
+          throw new SanitizedAiError('AI_RATE_LIMITED', 'Synthetic provider rate limited'); }
         if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw unavailable(); }
         observation.outputValidated = false;
         const raw = await readGroqResponseBounded(response, this.#config.protocol.maxResponseBytes, signal, () => this.#now() >= cutoff);
-        const terminalUsage = knownGroqTerminalUsage(raw);
+        const terminalUsage = protocol.provider === 'OPENROUTER' ?
+          openRouterTerminal(raw, protocol.modelId) : knownGroqTerminalUsage(raw);
         if (terminalUsage) {
           observation.inputTokens = terminalUsage.inputTokens; observation.outputTokens = terminalUsage.outputTokens;
           observation.tokens = terminalUsage.totalTokens;
@@ -277,17 +298,20 @@ export class SyntheticGroqRuntime {
           if (terminalUsage.totalTokens > receipt.reservedTokens) throw unavailable();
         }
         if (signal.aborted || this.#now() >= cutoff) throw abortError();
-        const result = parseGroqProtocolResult<SyntheticResult>(raw, value => {
+        const validate = (value: unknown): SyntheticResult => {
           if (kind === 'QUESTION') return validateRestrictedQuestion(fixedConfig, 0, value, [], cutoff, this.#now()).proposal;
           if (kind === 'NEXT_QUESTION') return validateRestrictedQuestion(fixedConfig, 1, value, [fixedQuestion()], cutoff, this.#now()).proposal;
           if (kind === 'FOLLOW_UP') return validateRestrictedFollowUp(fixedConfig, 0, 'synthetic-q1', fixedQuestion(), value, [], cutoff, this.#now());
           const fixture = evaluationCase(kind);
           if (!fixture) throw denied();
           return validateGroupedEvaluation(fixture.snapshot, value);
-        });
+        };
+        const result = protocol.provider === 'OPENROUTER'
+          ? parseOpenRouterProtocolResult(raw, protocol.modelId, validate)
+          : parseGroqProtocolResult(raw, validate);
         observation.outputValidated = true;
         if (signal.aborted || this.#now() >= cutoff) throw abortError();
-        return { ...result, provider: 'GROQ' as const, modelId: GROQ_MODEL_ID,
+        return { ...result, provider: protocol.provider, modelId: protocol.modelId,
           attemptId: intent.attemptId, latencyMs: Math.max(0, this.#now() - start) };
       };
       const result = await Promise.race([operation(), interrupted]);
@@ -303,7 +327,7 @@ export class SyntheticGroqRuntime {
         else await this.#ledger.cancelBeforeSend(permit);
       } catch { /* ambiguous or already settled: never send/retry, reservation remains conservative */ }
       if (signal.aborted) throw abortError();
-      if (error instanceof SanitizedAiError) throw new SanitizedAiError(error.code, 'Groq runtime operation failed');
+      if (error instanceof SanitizedAiError) throw new SanitizedAiError(error.code, 'Synthetic provider operation failed');
       throw unavailable();
     } finally {
       if (timer !== undefined) clearTimeout(timer);
@@ -312,3 +336,6 @@ export class SyntheticGroqRuntime {
     }
   }
 }
+
+// Preserve the existing Groq benchmark fixture import.
+export { SyntheticProviderRuntime as SyntheticGroqRuntime };

@@ -7,6 +7,7 @@ import { runAuthTransaction } from '../../auth/transaction.js';
 import { fenceAuthorizedMutation } from '../../auth/authorizationFence.js';
 import { getUserModel } from '../../identity/models/index.js';
 import type { AccessTokenPayload } from '../../auth/session/types.js';
+import { OpenRouterModelIdSchema, OpenRouterProviderSlugSchema } from '../providers/openRouterProtocol.js';
 import { ForbiddenError } from '../../../core/errors.js';
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
@@ -21,7 +22,7 @@ const limits = z.object({
   x.syntheticRpd <= x.rpd && x.syntheticTpd <= x.tpd &&
   x.syntheticConcurrency <= x.concurrency && x.maxPermitMs <= x.maxLeaseMs);
 export const ProviderBudgetConfigSchema = z.object({
-  provider: z.literal('GROQ'), accountId: id, policyVersion: id, limits,
+  provider: z.enum(['GROQ', 'OPENROUTER']), accountId: id, policyVersion: id, limits,
 }).strict();
 export type ProviderBudgetConfig = z.infer<typeof ProviderBudgetConfigSchema>;
 
@@ -106,7 +107,7 @@ class ProviderBudgetRepository {
     const config = checked(ProviderBudgetConfigSchema, raw);
     const ledger = new ProviderBudgetRepository(connection, config, now, mode);
     if (singleTenant) {
-      // Roundset currently deploys exactly one Groq account in this database.
+      // Allow one account per provider in this database.
       // Alias/rotation cannot silently allocate a second independent budget.
       // Existing duplicates or an incompatible index fail initialization.
       await ledger.accounts.createIndex({ 'config.provider': 1 }, { unique: true });
@@ -124,10 +125,10 @@ class ProviderBudgetRepository {
     await ledger.loadAccount();
     return ledger;
   }
-  private get accountKey() { return 'GROQ:' + this.config.accountId; }
+  private get accountKey() { return this.config.provider + ':' + this.config.accountId; }
   private get accounts() { return this.connection.getClient().db(this.connection.name).collection<Account>('providerBudgets'); }
-  private get attempts() { return this.connection.getClient().db(this.connection.name).collection<Attempt>('generationAttempts'); }
-  private get usage() { return this.connection.getClient().db(this.connection.name).collection<Usage>('providerUsage'); }
+  private get attempts() { return this.connection.getClient().db(this.connection.name).collection<Attempt>(this.config.provider === 'GROQ' ? 'generationAttempts' : 'openRouterGenerationAttempts'); }
+  private get usage() { return this.connection.getClient().db(this.connection.name).collection<Usage>(this.config.provider === 'GROQ' ? 'providerUsage' : 'openRouterProviderUsage'); }
   private time() { return checked(clock, this.now()); }
   private async loadAccount(session?: ClientSession): Promise<Account> {
     const account = await this.accounts.findOne({ _id: this.accountKey }, { session });
@@ -155,7 +156,7 @@ class ProviderBudgetRepository {
     const sum = (items: WindowEntry[]) => items.reduce((n, e) => n + e.tokens, 0);
     const active = day.filter(e => e.active && (e.leaseUntil > now || unresolved(e))).length;
     const limit = this.config.limits;
-    return { provider: 'GROQ' as const, candidateOnly: true as const, capacityFrozen: account.capacityFrozen === true,
+    return { provider: this.config.provider, candidateOnly: true as const, capacityFrozen: account.capacityFrozen === true,
       measuredAt: new Date(now).toISOString(), minute: { requests: minute.length, tokens: sum(minute),
         requestLimit: limit.rpm, tokenLimit: limit.tpm },
       day: { requests: day.length, tokens: sum(day), requestLimit: limit.rpd, tokenLimit: limit.tpd },
@@ -336,14 +337,19 @@ export class MockProviderBudgetLedger {
 const runtimeConfigSchema = z.object({
   budget: ProviderBudgetConfigSchema,
   evidence: z.object({
-    accountId: id, policyVersion: id, modelId: z.literal('qwen/qwen3.8-27b'),
+    accountId: id, policyVersion: id, modelId: z.union([z.literal('qwen/qwen3.8-27b'), OpenRouterModelIdSchema]),
+    openRouterProviderSlug: OpenRouterProviderSlugSchema.optional(),
     evidenceReference: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.-]+$/),
     freeTierVerified: z.literal(true), sharedAccountLimitsVerified: z.literal(true),
     paidInferenceDisabled: z.literal(true), syntheticApproved: z.literal(true),
     verifiedAt: clock, validUntil: clock,
   }).strict(),
 }).strict().refine(c => c.budget.accountId === c.evidence.accountId &&
-  c.budget.policyVersion === c.evidence.policyVersion && c.evidence.verifiedAt < c.evidence.validUntil);
+  c.budget.policyVersion === c.evidence.policyVersion && c.evidence.verifiedAt < c.evidence.validUntil &&
+  (c.budget.provider === 'GROQ'
+    ? c.evidence.modelId === 'qwen/qwen3.8-27b' && c.evidence.openRouterProviderSlug === undefined
+    : OpenRouterModelIdSchema.safeParse(c.evidence.modelId).success &&
+      Boolean(c.evidence.openRouterProviderSlug) && c.budget.limits.rpm <= 20 && c.budget.limits.rpd <= 50));
 export type RuntimeProviderBudgetConfig = z.infer<typeof runtimeConfigSchema>;
 
 /** Operator evidence is an explicit deployment prerequisite, not proof obtained
@@ -360,6 +366,11 @@ export function validateRuntimeBudgetConfig(raw: unknown, now: number): RuntimeP
  * dispatch authorization; claim must run in a new confirmed transaction. */
 const confirmedAdmissions = new WeakMap<BudgetPermit, { fixture: boolean; policyVersion: string; connection: Connection; client: ReturnType<Connection['getClient']> }>();
 
+function syntheticEnabled(provider: ProviderBudgetConfig['provider']) {
+  return (provider === 'GROQ' ? process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED :
+    process.env.ROUNDSET_OPENROUTER_SYNTHETIC_ENABLED) === 'true';
+}
+
 export class RuntimeProviderBudgetLedger {
   #repository: ProviderBudgetRepository;
   #connection: Connection;
@@ -373,9 +384,9 @@ export class RuntimeProviderBudgetLedger {
     this.#repository = repository; this.#config = config; this.#now = now; this.#fixture = fixture;
   }
   static async create(connection: Connection, raw: unknown) {
-    if (process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' ||
-        connection.name === 'roundset_test') throw invalid();
     const config = validateRuntimeBudgetConfig(raw, Date.now());
+    if (process.env.NODE_ENV === 'test' || !syntheticEnabled(config.budget.provider) ||
+        connection.name === 'roundset_test') throw invalid();
     const hello = await connection.db?.admin().command({ hello: 1 });
     if (!hello?.setName || !hello.isWritablePrimary) throw invalid();
     return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, Date.now, 'RUNTIME', true), config, Date.now, false);
@@ -386,6 +397,9 @@ export class RuntimeProviderBudgetLedger {
     await ProviderBudgetRepository.assertFixtureConnection(connection);
     return new RuntimeProviderBudgetLedger(connection, await ProviderBudgetRepository.initialize(connection, config.budget, now, 'RUNTIME', singleTenant), config, now, true);
   }
+  get provider() { return this.#config.budget.provider; }
+  get modelId() { return this.#config.evidence.modelId; }
+  get openRouterProviderSlug() { return this.#config.evidence.openRouterProviderSlug; }
   get accountId() { return this.#config.budget.accountId; }
   get policyVersion() { return this.#config.budget.policyVersion; }
   get fixtureOnly() { return this.#fixture; }
@@ -395,14 +409,14 @@ export class RuntimeProviderBudgetLedger {
   #check() {
     this.#assertDatabase();
     if (this.#fixture ? process.env.NODE_ENV !== 'test' :
-        process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true') throw invalid();
+        process.env.NODE_ENV === 'test' || !syntheticEnabled(this.provider)) throw invalid();
     validateRuntimeBudgetConfig(this.#config, this.#now());
   }
   /** Caller owns commit/abort and all authoritative P2/interview attempt writes.
    * An admission error must abort the entire caller-owned transaction. */
   reserveInTransaction(input: BudgetAdmission, session: ClientSession) {
     this.#check();
-    if (input.dataClasses[0] === 'USER_TRANSCRIPT' && ((!this.#fixture && !input.privateAuthorization) ||
+    if (input.dataClasses[0] === 'USER_TRANSCRIPT' && (this.provider !== 'GROQ' || (!this.#fixture && !input.privateAuthorization) ||
         (input.privateAuthorization && input.privateAuthorization.policyRevision !== this.policyVersion))) throw invalid();
     return this.#repository.reserveInTransaction(input, session);
   }
@@ -442,7 +456,7 @@ export class RuntimeProviderBudgetLedger {
    * transaction as the one-use send claim, never around HTTP. */
   async claimPrivateSend(binding: BudgetPermit, freshFence: (session: ClientSession) => Promise<PrivateSendFenceReceipt>) {
     this.#check();
-    if (!this.#fixture && process.env.ROUNDSET_GROQ_PRIVATE_ENABLED !== 'true') throw invalid();
+    if (this.provider !== 'GROQ' || (!this.#fixture && process.env.ROUNDSET_GROQ_PRIVATE_ENABLED !== 'true')) throw invalid();
     const confirmed = confirmedAdmissions.get(binding);
     if (!confirmed || confirmed.connection !== this.#connection || confirmed.client !== this.#client || confirmed.fixture !== this.#fixture ||
         confirmed.policyVersion !== this.policyVersion || binding.accountId !== this.accountId ||
