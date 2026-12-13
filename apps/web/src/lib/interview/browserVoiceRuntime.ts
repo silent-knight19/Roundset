@@ -1,218 +1,185 @@
 import type { VoiceRuntime } from '../../components/interview/VoiceInterviewConsumer';
 import type { VoiceControllerState, VoiceMessage } from '../voice/conversationController';
-import type { TurnSource, TurnRequest } from '../voice/turnSource';
+import { VoiceRecognitionAdapter } from '../voice/recognition';
+import type { TurnRequest } from '../voice/turnSource';
 import { TERMINAL_VOICE_TURN } from '../voice/turnOutcome';
 
-type Controller = ReturnType<VoiceRuntime['create']>;
+const BROWSER_PLAYBACK_TIMEOUT_MS = 45_000;
 
-interface BrowserSpeechRecognition extends EventTarget {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-  onerror: ((ev: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
-
-function getSpeechRecognitionCtor(): (new () => BrowserSpeechRecognition) | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as Record<string, unknown>;
-  return (w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null) as (new () => BrowserSpeechRecognition) | null;
-}
-
-/**
- * Zero-asset production voice runtime using native Browser SpeechSynthesis + Web Speech Recognition.
- * Preserves bundle isolation (no WASM/ONNX assets in production dist/) while supporting
- * natural conversational turn-taking, barge-in, and typed fallback.
- */
+/** Browser fallback for the authenticated voice workspace. Uses the shared
+ * recognition lifecycle and only plays interviewer text through local voices. */
 export const browserVoiceRuntime: VoiceRuntime = {
   async warmup(options) {
     if (options?.signal.aborted) throw new Error('Voice initialization cancelled');
-    options?.onProgress('Browser speech synthesis ready.');
+    options?.onProgress('Browser voice workspace ready.');
   },
-  create({ turnSource, canContinue, onStateChange }: {
-    turnSource: TurnSource;
-    canContinue: () => boolean;
-    onStateChange: (state: VoiceControllerState) => void;
-  }): Controller {
+  create({ turnSource, canContinue, onStateChange }) {
     let disposed = false;
-    let recognition: BrowserSpeechRecognition | null = null;
+    let recognition: VoiceRecognitionAdapter | null = null;
+    let finishSpeech: (() => void) | null = null;
     let draft = '';
     let messages: VoiceMessage[] = [];
     let currentStage: VoiceControllerState['stage'] = 'idle';
-    let silenceTimer: number | null = null;
+    let inputMode: VoiceControllerState['inputMode'] = 'voice';
+    let microphoneActive = false;
     let turnNumber = 0;
     let msgId = 1;
     let interruptedCount = 0;
     const sessionId = 1;
     const activeAbort = new AbortController();
+    const current = () => !disposed && canContinue();
 
-    const emit = (patch: Partial<VoiceControllerState>) => {
-      if (disposed) return;
-      currentStage = patch.stage ?? currentStage;
+    const emit = (stage: VoiceControllerState['stage'], status: string) => {
+      if (!current()) return;
+      currentStage = stage;
       onStateChange({
-        stage: currentStage,
-        status: patch.status ?? 'Ready',
-        voice: 'browser-default',
-        inputMode: getSpeechRecognitionCtor() ? 'voice' : 'typed_only',
-        draft,
-        messages,
-        interruptedCount,
-        latencyMs: null,
-        vadSpeech: false,
-        microphoneActive: currentStage === 'listening',
-        modelDevice: 'web-speech',
-        eventLog: [],
-        ...patch,
+        stage, status, voice: 'browser-local', inputMode, draft, messages,
+        interruptedCount, latencyMs: null, vadSpeech: false, microphoneActive,
+        modelDevice: 'web-speech', eventLog: [],
       });
     };
 
-    const stopSpeech = () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-    };
-
-    const stopRec = () => {
-      if (silenceTimer !== null) {
-        window.clearTimeout(silenceTimer);
-        silenceTimer = null;
-      }
-      try {
-        recognition?.abort();
-      } catch {
-        // ignore
-      }
+    const releaseRecognition = () => {
+      recognition?.cleanup();
       recognition = null;
+      microphoneActive = false;
     };
 
-    const speak = (text: string): Promise<void> =>
-      new Promise((resolve) => {
-        if (disposed || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-          resolve();
-          return;
-        }
-        stopSpeech();
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.rate = 1.02;
-        utter.onend = () => resolve();
-        utter.onerror = () => resolve();
-        emit({ stage: 'speaking', status: 'Ellis is speaking' });
-        window.speechSynthesis.speak(utter);
-      });
+    const typedFallback = (status: string) => {
+      releaseRecognition();
+      inputMode = 'typed_only';
+      emit('listening', status);
+    };
 
     const startListening = () => {
-      if (disposed || !canContinue()) return;
-      const Ctor = getSpeechRecognitionCtor();
-      if (!Ctor) {
-        emit({ stage: 'listening', inputMode: 'typed_only', status: 'Typed input ready' });
+      if (!current()) return;
+      if (inputMode === 'typed_only') {
+        emit('listening', 'Typed input ready');
         return;
       }
-      stopRec();
-      const rec = new Ctor();
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.lang = 'en-US';
-      rec.onresult = (ev) => {
-        if (disposed) return;
-        let finals = '';
-        let interim = '';
-        for (let i = 0; i < ev.results.length; i++) {
-          const r = ev.results[i];
-          if (!r?.[0]) continue;
-          if (r.isFinal) finals += r[0].transcript + ' ';
-          else interim += r[0].transcript;
-        }
-        draft = (finals.trim() + (interim ? ' ' + interim : '')).trim();
-        emit({ stage: 'listening', draft, vadSpeech: Boolean(interim), status: 'Listening…' });
-        if (silenceTimer !== null) window.clearTimeout(silenceTimer);
-        if (finals.trim().length >= 8) {
-          silenceTimer = window.setTimeout(() => {
-            if (!disposed && draft.trim().length >= 8) {
-              void submitInternal(draft.trim());
-            }
-          }, 2600);
-        }
-      };
-      rec.onerror = () => {
-        if (!disposed) emit({ stage: 'listening', inputMode: 'typed_only', status: 'Typed fallback active' });
-      };
-      recognition = rec;
-      try {
-        rec.start();
-        emit({ stage: 'listening', status: 'Listening for your answer' });
-      } catch {
-        emit({ stage: 'listening', inputMode: 'typed_only', status: 'Typed fallback active' });
+      releaseRecognition();
+      const adapter: VoiceRecognitionAdapter = new VoiceRecognitionAdapter({
+        canContinue: () => current() && recognition === adapter,
+        onStart() {
+          microphoneActive = true;
+          emit('listening', 'Listening for your answer');
+        },
+        onEnd() {
+          microphoneActive = false;
+          emit('listening', 'Reconnecting dictation');
+        },
+        onTranscript(transcript) {
+          draft = transcript.display;
+          emit('listening', 'Listening for your answer');
+        },
+        onError() {
+          typedFallback('Dictation unavailable. Edit or type your answer.');
+        },
+      });
+      recognition = adapter;
+      if (!adapter.initialize({ lang: 'en-US' })) {
+        typedFallback('Dictation unavailable. Type your answer.');
+        return;
       }
+      emit('listening', 'Starting dictation');
+      adapter.start();
     };
 
-    const handleTurn = async (req: TurnRequest) => {
-      const res = await turnSource.request(req, activeAbort.signal);
-      if (disposed) return;
-      if (res === TERMINAL_VOICE_TURN) {
-        emit({ stage: 'completed', status: 'Interview finished' });
+    const speak = (text: string): Promise<void> => {
+      if (!current() || typeof window === 'undefined' || !window.speechSynthesis ||
+          typeof SpeechSynthesisUtterance === 'undefined') return Promise.resolve();
+      const synth = window.speechSynthesis;
+      const voices = synth.getVoices().filter(voice => voice.localService && voice.lang.toLowerCase().startsWith('en'));
+      const voice = voices.find(voice => voice.default) ?? voices[0];
+      if (!voice) return Promise.resolve();
+      return new Promise(resolve => {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.voice = voice;
+        utterance.rate = 1.02;
+        const settle = () => {
+          window.clearTimeout(timer);
+          utterance.onend = null;
+          utterance.onerror = null;
+          finishSpeech = null;
+          resolve();
+        };
+        const cancel = () => {
+          settle();
+          try { synth.cancel(); } catch { /* Playback is already detached. */ }
+        };
+        const timer = window.setTimeout(cancel, BROWSER_PLAYBACK_TIMEOUT_MS);
+        finishSpeech = cancel;
+        utterance.onend = settle;
+        utterance.onerror = settle;
+        emit('speaking', 'Ellis is speaking');
+        try { synth.speak(utterance); } catch { settle(); }
+      });
+    };
+
+    const handleTurn = async (request: TurnRequest) => {
+      const response = await turnSource.request(request, activeAbort.signal);
+      if (!current()) return;
+      if (response === TERMINAL_VOICE_TURN) {
+        emit('completed', 'Interview finished');
         return;
       }
-      const text = typeof res === 'string' ? res : typeof (res as { text?: unknown })?.text === 'string' ? (res as { text: string }).text : '';
+      const text = typeof response === 'string' ? response
+        : response && typeof response === 'object' && 'text' in response && typeof response.text === 'string'
+          ? response.text : '';
       if (!text) {
-        emit({ stage: 'error', status: 'Unable to load next question' });
+        emit('error', 'Unable to load next question');
         return;
       }
       turnNumber += 1;
+      draft = '';
       messages = [...messages, { id: msgId++, role: 'interviewer', text }];
       await speak(text);
-      if (!disposed && canContinue()) startListening();
-    };
-
-    const submitInternal = async (text: string) => {
-      if (disposed || !canContinue() || !text.trim()) return;
-      stopRec();
-      stopSpeech();
-      messages = [...messages, { id: msgId++, role: 'candidate', text: text.trim() }];
-      draft = '';
-      emit({ stage: 'requesting', draft: '', status: 'Submitting answer…' });
-      try {
-        await handleTurn({ kind: 'answer', sessionId, turnNumber, answer: text.trim() });
-      } catch (err) {
-        if (!disposed) emit({ stage: 'error', status: err instanceof Error ? err.message : 'Turn failed' });
-      }
+      if (current()) startListening();
     };
 
     return {
       async startSession() {
-        if (disposed || !canContinue()) return;
-        emit({ stage: 'requesting', status: 'Starting interview…' });
+        if (!current() || currentStage !== 'idle') return;
+        emit('requesting', 'Starting interview');
         try {
           await handleTurn({ kind: 'initial', sessionId });
-        } catch (err) {
-          if (!disposed) emit({ stage: 'error', status: err instanceof Error ? err.message : 'Start failed' });
+        } catch {
+          emit('error', 'Unable to start voice. Recover the session.');
         }
       },
       async submitAnswer(answerText?: string) {
-        const text = (answerText ?? draft).trim();
-        if (text) await submitInternal(text);
+        const answer = (answerText ?? draft).trim();
+        if (!current() || currentStage !== 'listening' || !answer) return;
+        releaseRecognition();
+        messages = [...messages, { id: msgId++, role: 'candidate', text: answer }];
+        emit('requesting', 'Submitting answer');
+        try {
+          await handleTurn({ kind: 'answer', sessionId, turnNumber, answer });
+        } catch {
+          emit('error', 'Answer submission is unconfirmed. Recover the session.');
+        }
       },
       updateDraft(text: string) {
+        if (!current() || currentStage !== 'listening') return;
+        releaseRecognition();
         draft = text;
-        emit({ draft: text });
+        emit('listening', 'Editing answer');
       },
       manualInterrupt() {
+        if (!current() || currentStage !== 'speaking' || !finishSpeech) return;
         interruptedCount += 1;
-        stopSpeech();
-        if (!disposed && canContinue()) startListening();
+        finishSpeech();
       },
       useTypedFallback() {
-        stopRec();
-        emit({ inputMode: 'typed_only', stage: 'listening', status: 'Typed input mode' });
+        if (!current() || (currentStage !== 'listening' && currentStage !== 'speaking')) return;
+        finishSpeech?.();
+        typedFallback('Typed input ready');
       },
       cleanup() {
         disposed = true;
         activeAbort.abort();
-        stopRec();
-        stopSpeech();
+        releaseRecognition();
+        finishSpeech?.();
       },
     };
   },
