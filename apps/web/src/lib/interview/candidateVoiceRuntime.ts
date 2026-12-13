@@ -7,8 +7,8 @@ import type { VoiceRuntime } from '../../components/interview/VoiceInterviewCons
  * and Browser Speech Recognition to the authenticated interview controller.
  */
 export const SELF_HOSTED_KOKORO_OPTIONS = {
-  modelId: 'kokoro',
-  localModelPath: '/voice-assets/v1/',
+  modelId: 'onnx-community/Kokoro-82M-v1.0-ONNX',
+  localModelPath: '/voice-assets/v1/kokoro/',
   wasmPaths: '/voice-assets/v1/ort/kokoro/',
   allowRemoteModels: false,
 } as const;

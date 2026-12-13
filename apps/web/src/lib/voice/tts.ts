@@ -28,7 +28,28 @@ let initializingPromise: Promise<{
 }> | null = null;
 let activeDevice: KokoroDevice = 'wasm';
 let synthesisBusy = false;
+let selfHostedConfig: { localModelPath: string; modelId: string } | null = null;
 const cancelledPlayers = new WeakSet<HTMLAudioElement>();
+
+async function ensureLocalVoiceCached(
+  voice: string,
+  cfg: { localModelPath: string; modelId: string },
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw new Error('Voice synthesis cancelled');
+  if (!/^[a-z0-9_]+$/i.test(voice)) throw new Error('Invalid voice identifier');
+  if (typeof caches === 'undefined') throw new Error('Local voice cache unavailable');
+  const cache = await caches.open('kokoro-voices');
+  const cacheKey = `https://huggingface.co/${cfg.modelId}/resolve/main/voices/${voice}.bin`;
+  if (await cache.match(cacheKey)) return;
+  const localUrl = `${cfg.localModelPath.replace(/\/+$/, '')}/${cfg.modelId}/voices/${voice}.bin`;
+  const resp = await fetch(localUrl, { signal });
+  if (!resp.ok) throw new Error(`Missing local voice asset: ${voice}`);
+  const buf = await resp.arrayBuffer();
+  if (signal?.aborted) throw new Error('Voice synthesis cancelled');
+  if (buf.byteLength === 0) throw new Error(`Corrupt local voice asset: ${voice}`);
+  await cache.put(cacheKey, new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }));
+}
 
 export function getActiveKokoroDevice(): string {
   if (!loadedModel) return 'not loaded';
@@ -50,10 +71,13 @@ export async function initializeKokoro(options?: KokoroInitOptions): Promise<{
   if (options?.allowRemoteModels === false) {
     env.allowRemoteModels = false;
     env.allowLocalModels = true;
-    if (options.localModelPath) env.localModelPath = options.localModelPath;
+    const localPath = options.localModelPath ?? '/voice-assets/v1/kokoro/';
+    env.localModelPath = localPath;
     if (options.wasmPaths && env.backends?.onnx?.wasm) {
       env.backends.onnx.wasm.wasmPaths = options.wasmPaths;
     }
+    const id = options.modelId ?? (import.meta.env.DEV ? 'onnx-community/Kokoro-82M-v1.0-ONNX' : '/voice-assets/v1/kokoro');
+    selfHostedConfig = { localModelPath: localPath, modelId: id };
   }
   const modelId = options?.modelId ?? (import.meta.env.DEV ? 'onnx-community/Kokoro-82M-v1.0-ONNX' : '/voice-assets/v1/kokoro');
 
@@ -112,6 +136,9 @@ export async function synthesizeKokoro(
     const start = performance.now();
     const { tts, device } = await initializeKokoro();
     if (signal?.aborted) throw new Error('Voice synthesis cancelled');
+    if (selfHostedConfig) {
+      await ensureLocalVoiceCached(voice, selfHostedConfig, signal);
+    }
     const modelLoadMs = performance.now() - start;
     const audio = await tts.generate(text, {
       voice: voice as Parameters<KokoroTTS['generate']>[1] extends { voice?: infer V } ? V : never,
@@ -163,4 +190,5 @@ export function resetKokoroStateForTesting(): void {
   initializingPromise = null;
   activeDevice = 'wasm';
   synthesisBusy = false;
+  selfHostedConfig = null;
 }
