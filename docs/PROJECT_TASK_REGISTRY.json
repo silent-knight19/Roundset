@@ -370,9 +370,10 @@
       "criterion": "Local camera/mic/fullscreen, visibility/clipboard, MediaPipe presence/count and contextual signals; no media retention",
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/P6-VERIFICATION.md"
       ],
-      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Physical browser/asset and false-positive validation)"
+      "blocker": "Physical browser, accessibility and false-positive validation, deployed browser egress controls and independent acceptance outstanding"
     },
     {
       "id": "RS-P06-02",
@@ -383,9 +384,10 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
         "docs/TEST_EVIDENCE/P6-POLICY-REFERENCE.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/P6-VERIFICATION.md"
       ],
-      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Actual scenario/recovery and admin review integration)"
+      "blocker": "Native recovery journey and independent acceptance outstanding; isolated replica test verifies termination, terminal replay, 15-minute cooldown and retained Free credit"
     },
     {
       "id": "RS-P06-03",
@@ -395,9 +397,10 @@
       "criterion": "Real threshold, false positive, accessibility, device loss, network gaps and admin audited review; no proof-of-cheating claims",
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/P6-VERIFICATION.md"
       ],
-      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Physical validation; other-speaker discrimination not established)"
+      "blocker": "Physical fairness and accessibility review, validated distinct-speaker detection, deployed MediaPipe egress control and independent acceptance outstanding"
     },
     {
       "id": "RS-P07-01",
