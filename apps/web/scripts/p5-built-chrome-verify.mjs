@@ -42,11 +42,7 @@ const effectiveDeadlineAt = new Date(startedAtMs + 900_000).toISOString();
 let finalizeCount = 0;
 let advanceCount = 0;
 
-function makeSnapshot() {
-  const qs = [
-    { questionId: 'q1', turnId: 't1', type: 'CONCEPTUAL', text: 'Explain idempotency in HTTP APIs.' },
-    { questionId: 'q2', turnId: 't2', type: 'CONCEPTUAL', text: 'How do you handle transaction retries?' },
-  ];
+function snapshotFields() {
   return {
     interviewId,
     status: 'ACTIVE',
@@ -55,6 +51,16 @@ function makeSnapshot() {
     serverNow: new Date().toISOString(),
     startedAt,
     effectiveDeadlineAt,
+  };
+}
+
+function makeSnapshot() {
+  const qs = [
+    { questionId: 'q1', turnId: 't1', type: 'CONCEPTUAL', text: 'Explain idempotency in HTTP APIs.' },
+    { questionId: 'q2', turnId: 't2', type: 'CONCEPTUAL', text: 'How do you handle transaction retries?' },
+  ];
+  return {
+    ...snapshotFields(),
     currentQuestion: finalizeCount > advanceCount ? null : qs[advanceCount] ?? null,
   };
 }
@@ -103,9 +109,8 @@ const server = createServer((req, res) => {
         });
       }
       if (p === '/api/v1/interviews' && req.method === 'GET') {
-        const { currentQuestion: _question, ...historyFields } = makeSnapshot();
         return json(200, { items: [{
-          ...historyFields,
+          ...snapshotFields(),
           config: { role: 'backend_engineer', track: 'node_ts', topic: 'api_design',
             difficulty: 'MEDIUM', mode: requireLocalVoice ? 'VOICE' : 'TEXT', durationMinutes: 15 },
           createdAt: startedAt, overallScore: null,
