@@ -86,7 +86,8 @@ describe('authenticated browser voice runtime wiring', () => {
     const speechSynthesis = {
       getVoices: () => [remote, local],
       speak: vi.fn((utterance: SpeechSynthesisUtterance) => {
-        complete = () => utterance.onend?.(new Event('end') as SpeechSynthesisEvent);
+        const end = utterance.onend;
+        complete = () => end?.call(utterance, new Event('end') as SpeechSynthesisEvent);
       }),
       cancel: vi.fn(),
     };
@@ -103,11 +104,16 @@ describe('authenticated browser voice runtime wiring', () => {
       expect(Recognition.instances).toHaveLength(0);
       controller.manualInterrupt();
       await starting;
-      complete?.();
-      expect(speechSynthesis.cancel).toHaveBeenCalledOnce();
-      expect(Recognition.instances).toHaveLength(1);
+      const previousCompletion = complete;
+      const nextTurn = controller.submitAnswer('Continue to the next question');
+      await Promise.resolve();
+      previousCompletion?.();
+      controller.manualInterrupt();
+      await nextTurn;
+      expect(speechSynthesis.cancel).toHaveBeenCalledTimes(2);
+      expect(Recognition.instances).toHaveLength(2);
       expect(state.mock.lastCall?.[0]).toMatchObject({
-        stage: 'listening', microphoneActive: true, interruptedCount: 1,
+        stage: 'listening', microphoneActive: true, interruptedCount: 2,
       });
     } finally { controller.cleanup(); }
   });

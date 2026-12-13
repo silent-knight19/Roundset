@@ -97,14 +97,16 @@ export const browserVoiceRuntime: VoiceRuntime = {
         utterance.voice = voice;
         utterance.rate = 1.02;
         const settle = () => {
+          if (finishSpeech !== cancel) return false;
           window.clearTimeout(timer);
           utterance.onend = null;
           utterance.onerror = null;
           finishSpeech = null;
           resolve();
+          return true;
         };
         const cancel = () => {
-          settle();
+          if (!settle()) return;
           try { synth.cancel(); } catch { /* Playback is already detached. */ }
         };
         const timer = window.setTimeout(cancel, BROWSER_PLAYBACK_TIMEOUT_MS);
