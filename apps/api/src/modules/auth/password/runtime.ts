@@ -41,7 +41,10 @@ export function createPasswordAuthRuntime(options: {
   emailSender: EmailSender;
 }): PasswordAuthRuntime {
   const { config, connection, keyring } = options;
-  const mockMode = isIsolatedMockAuthConfig(config) && options.emailSender.providerName === 'mock';
+  const mockMode =
+    (isIsolatedMockAuthConfig(config) ||
+      (config.NODE_ENV === 'development' && !config.MOCK_DATABASE && config.INGRESS_MODE === 'LOCAL')) &&
+    options.emailSender.providerName === 'mock';
   const liveResendMode =
     !config.AUTH_DEV_MOCK_EMAIL &&
     config.EMAIL_PROVIDER === 'resend' &&
@@ -88,7 +91,7 @@ export function createPasswordAuthRuntime(options: {
   async function checkDatabase(): Promise<boolean> {
     try {
       const hello = await connection.db?.admin().command({ hello: 1, maxTimeMS: 5000 });
-      if (mockMode) {
+      if (isIsolatedMockAuthConfig(config)) {
         if (connection.name !== 'roundset_test' || (connection.host !== '127.0.0.1' && connection.host !== 'localhost') ||
             hello?.setName !== 'rs0' || hello.logicalSessionTimeoutMinutes == null ||
             !Array.isArray(hello.hosts) || hello.hosts.some((host: unknown) => typeof host !== 'string' || !/^(localhost|127\.0\.0\.1):\d{1,5}$/.test(host))) return false;

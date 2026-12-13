@@ -14,8 +14,9 @@ export function createPersonalizationTextCandidateRouter(options: {
   service: PersonalizationTextCandidate; allowedOrigin: string; admission: InProcessFloodShedder;
   authenticate(raw: string | undefined): Promise<AccessTokenPayload>;
   assertReady(): Promise<void>;
+  allowRuntime?: boolean;
 }) {
-  if (process.env.NODE_ENV !== 'test' || !(options.service instanceof PersonalizationTextCandidate))
+  if ((!options.allowRuntime && process.env.NODE_ENV !== 'test') || !(options.service instanceof PersonalizationTextCandidate))
     throw new ServiceUnavailableError('Personalization unavailable');
   const router = Router();
   const headers: RequestHandler = (_req, res, next) => {
@@ -33,7 +34,7 @@ export function createPersonalizationTextCandidateRouter(options: {
   function handle(kind: 'resume' | 'jd' | 'repository' | 'plan'): RequestHandler {
     return async (req, res, next) => {
       try {
-        if (process.env.NODE_ENV !== 'test' || active >= 2) throw new ServiceUnavailableError('Personalization unavailable');
+        if ((!options.allowRuntime && process.env.NODE_ENV !== 'test') || active >= 2) throw new ServiceUnavailableError('Personalization unavailable');
         if (!req.is('application/json') || !InterviewEmptyQuerySchema.safeParse(req.query).success)
           throw new InvalidInputError();
         active++;

@@ -7,13 +7,14 @@ import { ServiceUnavailableError } from '../../../core/errors.js';
 const CORE = new Set([
   'users', 'authIdentities', 'sessions', 'verificationChallenges', 'reauthTickets',
   'pendingRegistrations', 'registrationAllowlist', 'securityAuditEvents',
-  'authRateLimits', 'emailSendBudget',
+  'authRateLimits', 'emailSendBudget', 'billingWebhookEvents', 'vipInvites',
 ]);
 const SCOPED = [
   'authOperations', 'authExportSnapshots', 'interviews', 'questions', 'responses',
   'interviewEvents', 'idempotencyRecords', 'evaluations', 'interviewIntegrity',
   'integrityCooldowns', 'usagePeriods', 'usageLedger', 'entitlementGrants',
   'generationAttempts', 'codeSnapshotsCandidate', 'codeSubmissionsCandidate', 'personalizationSourcesCandidate',
+  'billingTransactions', 'coachingStudyPlans', 'multiRoundSessions',
 ] as const;
 // Provider budget/usage entries are account-wide aggregates without a
 // principal field. The generation attempt holds the private binding. Keep

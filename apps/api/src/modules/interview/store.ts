@@ -46,12 +46,16 @@ function withoutMongoId<T extends { _id: Types.ObjectId }>(row: T) {
  */
 export class InterviewStore {
   private ready = false;
-  constructor(private readonly connection: Connection, private readonly local?: RestrictedLocalInterviewCapability) {}
+  constructor(
+    private readonly connection: Connection,
+    private readonly local?: RestrictedLocalInterviewCapability,
+    private readonly allowRuntime = false,
+  ) {}
   private assertMode() {
     if (this.local) {
       if (!(this.local instanceof RestrictedLocalInterviewCapability) || this.local.connection !== this.connection) unavailable();
       this.local.assert();
-    } else if (process.env.NODE_ENV !== 'test') unavailable();
+    } else if (!this.allowRuntime && process.env.NODE_ENV !== 'test') unavailable();
   }
   private db() {
     if (this.connection.readyState !== 1 || !this.connection.db) unavailable();

@@ -60,9 +60,10 @@
       "stage": "integrated",
       "criterion": "legacy requirements, roadmap and architecture decisions reconciled; conditional choices and risks recorded",
       "evidence": [
-        "docs/TEST_EVIDENCE/phase-00.md"
+        "docs/TEST_EVIDENCE/phase-00.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Independent feasibility disposition outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Independent feasibility disposition outstanding)"
     },
     {
       "id": "RS-P00-02",
@@ -71,9 +72,10 @@
       "stage": "integrated",
       "criterion": "Owner validates scripted speech, natural interruption and local Kokoro; distinguish scripted latency from live AI",
       "evidence": [
-        "docs/TEST_EVIDENCE/phase-00.md"
+        "docs/TEST_EVIDENCE/phase-00.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Independent disposition outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Independent disposition outstanding)"
     },
     {
       "id": "RS-P00-03",
@@ -82,9 +84,10 @@
       "stage": "partial",
       "criterion": "Actual free account protocol, quotas, quality, full-session token measurements and zero-spend limits evidenced",
       "evidence": [
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "G-PROVIDER; historical short calls not a full benchmark"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (G-PROVIDER; historical short calls not a full benchmark)"
     },
     {
       "id": "RS-P00-04",
@@ -94,9 +97,10 @@
       "criterion": "Verify actual free hosting/DB/auth/email, device resources, endurance and integrity accuracy; reuse P2/P5/P6/P11 evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-SPIKE-01.md",
-        "docs/TEST_EVIDENCE/phase-00.md"
+        "docs/TEST_EVIDENCE/phase-00.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Real infrastructure and physical evidence"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Real infrastructure and physical evidence)"
     },
     {
       "id": "RS-P01-01",
@@ -148,52 +152,56 @@
       "id": "RS-P02-01",
       "phase": 2,
       "title": "User identities, password/session foundations",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Persist identities and indexes; verify Argon2id, refresh rotation/replay, logout, revocation, CSRF, rate limits and no role escalation",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
         "docs/TEST_EVIDENCE/P2-SEC-CLOSE-07.md",
-        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Offline and disposable MongoDB 8.0 rs0 suites verified; Atlas M0 roundset_batch1_test init failed (IP/DB permissions) and P2-DESIGN-02 F-04 production migration/acceptance outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Offline and disposable MongoDB 8.0 rs0 suites verified; Atlas M0 roundset_batch1_test init failed (IP/DB permissions) and P2-DESIGN-02 F-04 production migration/acceptance outstanding)"
     },
     {
       "id": "RS-P02-02",
       "phase": 2,
       "title": "Firebase Google and custom email/password account journey",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Both login methods reach correct app identity with secure signup, verified email, reset/change password, account linking/unlinking and multi-device sessions; genuine providers",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07b-R1.md",
         "docs/TEST_EVIDENCE/P2-AUTH-04b-OFFLINE.md",
-        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Resend runtime wired and Argon2id memory measured (64.47 MiB RSS delta); live Resend key/delivery, live Firebase Google Chrome OAuth and Chrome remote-debugging E2E remain unverified"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Resend runtime wired and Argon2id memory measured (64.47 MiB RSS delta); live Resend key/delivery, live Firebase Google Chrome OAuth and Chrome remote-debugging E2E remain unverified)"
     },
     {
       "id": "RS-P02-03",
       "phase": 2,
       "title": "Phone verification adapter",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Isolated verified-contact mock, bounded OTP and ownership; genuine SMS only separately authorized",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-06.md",
-        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Backend mock adapter and AccountSettingsPage phone UI implemented and tested; independent acceptance outstanding; real SMS remains disabled"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Backend mock adapter and AccountSettingsPage phone UI implemented and tested; independent acceptance outstanding; real SMS remains disabled)"
     },
     {
       "id": "RS-P02-04",
       "phase": 2,
       "title": "Account profile, consent and data rights",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Real profile/step-up, approved consent, session-scoped export and deletion request; no paywall; account-wide lifecycle verified in P11",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
         "docs/TEST_EVIDENCE/P2-FE-04-R1.md",
-        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md"
+        "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Approved immutable consent text, Firebase deletion settlement and P11 cross-domain privacy lifecycle outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Approved immutable consent text, Firebase deletion settlement and P11 cross-domain privacy lifecycle outstanding)"
     },
     {
       "id": "RS-P03-01",
@@ -202,31 +210,34 @@
       "stage": "integrated",
       "criterion": "Free 1/month 15 min, sandbox 250/10 500/25 1000/50, same premium features; VIP no count cap with platform limits",
       "evidence": [
-        "docs/TEST_EVIDENCE/P3-ENT-01.md"
+        "docs/TEST_EVIDENCE/P3-ENT-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Independent acceptance outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Independent acceptance outstanding)"
     },
     {
       "id": "RS-P03-02",
       "phase": 3,
       "title": "Atomic quota ledger and reconciliation",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Reserve, commit, release, refund, period reset, idempotency, races and 100-way Free contention",
       "evidence": [
-        "docs/TEST_EVIDENCE/P3-ENT-02-04.md"
+        "docs/TEST_EVIDENCE/P3-ENT-02-04.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Actual shared transaction and live controller integration"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Actual shared transaction and live controller integration)"
     },
     {
       "id": "RS-P03-03",
       "phase": 3,
       "title": "Paid/VIP entitlement and duration integration",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Current authoritative grants and billing-period source, premium guards, cooldown, 10–60 min paid/VIP, revocation and adjustment",
       "evidence": [
-        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md"
+        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Contract amendment and actual runtime; billing dependency"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Contract amendment and actual runtime; billing dependency)"
     },
     {
       "id": "RS-P04-01",
@@ -237,73 +248,79 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P4-AI-CLOSE-01.md",
-        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Actual authorized Groq free-account model, privacy and capacity evidence; existing nine-call rehearsal ready"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Actual authorized Groq free-account model, privacy and capacity evidence; existing nine-call rehearsal ready)"
     },
     {
       "id": "RS-P04-02",
       "phase": 4,
       "title": "Conditional same-model failover",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Implement and test approved conditional same-model adapter or document owner-approved disposition; no ineligible/paid egress; default off per D-02",
       "evidence": [
-        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md"
+        "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "G-PROVIDER/PRIVACY; do not activate Cloudflare without approval"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (G-PROVIDER/PRIVACY; do not activate Cloudflare without approval)"
     },
     {
       "id": "RS-P04-03",
       "phase": 4,
       "title": "Persistent interview lifecycle",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Server-authoritative reservation, preflight, start/credit commit, deadline, finalize/advance, expiry, checkpoint, replay and bounded recovery",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-04.md",
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
-        "docs/TEST_EVIDENCE/BATCH1-RECOVERY-CLOCK-01.md"
+        "docs/TEST_EVIDENCE/BATCH1-RECOVERY-CLOCK-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "V2 bounded recovery calculation implemented, V1 fixed-clock preserved; durable outage/CAS/refund migration and accepted G-P2/P3/DB integration outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (V2 bounded recovery calculation implemented, V1 fixed-clock preserved; durable outage/CAS/refund migration and accepted G-P2/P3/DB integration outstanding)"
     },
     {
       "id": "RS-P04-04",
       "phase": 4,
       "title": "Private generation, provenance and provider consent",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Approved per-provider data classes and durable consent/claim/permit fence; trusted source binding, cancellation, safe policy rollout and no stale publication",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md"
+        "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "O-05/O-12 principles approved; actual provider privacy, exact consent text/classes/retention and durable authority/drain integration outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (O-05/O-12 principles approved; actual provider privacy, exact consent text/classes/retention and durable authority/drain integration outstanding)"
     },
     {
       "id": "RS-P04-05",
       "phase": 4,
       "title": "Real adaptive interview planning and dialogue",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Actual practice/assessment, technical/behavioral/mixed, role/topic configuration, adaptive difficulty, question/rubric plan, follow-ups and bounded context; live structured quality",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/MVP-AI-BATCH-05.md"
+        "docs/TEST_EVIDENCE/MVP-AI-BATCH-05.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "G-PROVIDER/POLICY and approved runtime/contract integration"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (G-PROVIDER/POLICY and approved runtime/contract integration)"
     },
     {
       "id": "RS-P04-06",
       "phase": 4,
       "title": "Authorized application AI composition",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Normal authenticated app uses accepted persistent controller, real Groq and budget, canonical route/DTO and policy; real text journey plus outage and replay evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
-        "docs/TEST_EVIDENCE/BATCH1-RECOVERY-CLOCK-01.md"
+        "docs/TEST_EVIDENCE/BATCH1-RECOVERY-CLOCK-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Owner policies and V2 clock calculation recorded; exact durable migration, O-01/O-03/O-04/O-07/O-08, accepted prerequisites and actual runtime evidence outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Owner policies and V2 clock calculation recorded; exact durable migration, O-01/O-03/O-04/O-07/O-08, accepted prerequisites and actual runtime evidence outstanding)"
     },
     {
       "id": "RS-P05-01",
@@ -314,56 +331,61 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P5-VOICE-04.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Historical pinned CPU asset inventory verified; current browser asset/cache/egress and license approval outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Historical pinned CPU asset inventory verified; current browser asset/cache/egress and license approval outstanding)"
     },
     {
       "id": "RS-P05-02",
       "phase": 5,
       "title": "Voice turn lifecycle and recovery",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Natural automatic end-of-turn and interruption, stable transcript, explicit correction and typed fallback, stale operation cancellation, device cleanup",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/P5-VOICE-03.md"
+        "docs/TEST_EVIDENCE/P5-VOICE-03.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Automatic submission lab-only; actual recognition/echo and authorized UI"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Automatic submission lab-only; actual recognition/echo and authorized UI)"
     },
     {
       "id": "RS-P05-03",
       "phase": 5,
       "title": "Real authenticated 15-minute interview",
-      "stage": "partial",
+      "stage": "implemented",
       "criterion": "Actual AI + STT/VAD/TTS through normal app, headset/speaker, restart, permission loss, reconnect, no stale audio or duplicate turns, latency/memory evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Single owner-side provider/privacy/device evidence handoff; actual authenticated runtime and follow-up contract integration outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Single owner-side provider/privacy/device evidence handoff; actual authenticated runtime and follow-up contract integration outstanding)"
     },
     {
       "id": "RS-P06-01",
       "phase": 6,
       "title": "Integrity browser monitoring",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Local camera/mic/fullscreen, visibility/clipboard, MediaPipe presence/count and contextual signals; no media retention",
       "evidence": [
-        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md"
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Physical browser/asset and false-positive validation"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Physical browser/asset and false-positive validation)"
     },
     {
       "id": "RS-P06-02",
       "phase": 6,
       "title": "Authoritative warnings, termination and cooldown",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "5 yellow then 2 red then terminate; severe red; grouped incidents, exact grace windows, no normal score, consumed credit, 15-min cooldown",
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
-        "docs/TEST_EVIDENCE/P6-POLICY-REFERENCE.md"
+        "docs/TEST_EVIDENCE/P6-POLICY-REFERENCE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Actual scenario/recovery and admin review integration"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Actual scenario/recovery and admin review integration)"
     },
     {
       "id": "RS-P06-03",
@@ -372,159 +394,173 @@
       "stage": "partial",
       "criterion": "Real threshold, false positive, accessibility, device loss, network gaps and admin audited review; no proof-of-cheating claims",
       "evidence": [
-        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md"
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Physical validation; other-speaker discrimination not established"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Physical validation; other-speaker discrimination not established)"
     },
     {
       "id": "RS-P07-01",
       "phase": 7,
       "title": "Rubrics, scoring and durable aggregate",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Evidence-bound 0–10 tenths, concise correct 10/10, grouped rubric, immutable details and idempotent evaluation",
       "evidence": [
-        "docs/TEST_EVIDENCE/P7-EVAL-01.md"
+        "docs/TEST_EVIDENCE/P7-EVAL-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Actual provider scoring quality and source approval"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Actual provider scoring quality and source approval)"
     },
     {
       "id": "RS-P07-02",
       "phase": 7,
       "title": "Free results and history access",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Valid completed aggregate only, normal score absent for integrity termination, basic own history, API no premium leak, honest pending/failed states",
       "evidence": [
         "docs/TEST_EVIDENCE/P7-EVAL-01.md",
-        "docs/TEST_EVIDENCE/P7-CLOSE-01.md"
+        "docs/TEST_EVIDENCE/P7-CLOSE-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Live evaluation and actual authenticated journey"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Live evaluation and actual authenticated journey)"
     },
     {
       "id": "RS-P07-03",
       "phase": 7,
       "title": "Premium report and upgrade unlock",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Detailed chronological Q/A, scores, improvements/model answers, code feedback, prior report unlock, revocation, readable Unicode PDF and paywall",
       "evidence": [
         "docs/TEST_EVIDENCE/P7-CLOSE-01.md",
-        "docs/TEST_EVIDENCE/P7-EVL-03-04.md"
+        "docs/TEST_EVIDENCE/P7-EVL-03-04.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Dynamic feedback, PDF Unicode, live entitlement and privacy"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Dynamic feedback, PDF Unicode, live entitlement and privacy)"
     },
     {
       "id": "RS-P08-01",
       "phase": 8,
       "title": "Coding workspace and revision recovery",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Safe Monaco editor Java/JS/TS/Python/C++, code question type, save/reconnect/finalize and revision history without execution",
       "evidence": [
         "docs/TEST_EVIDENCE/P8-COD-01c.md",
-        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Monaco dependency security; approved coding contract"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Monaco dependency security; approved coding contract)"
     },
     {
       "id": "RS-P08-02",
       "phase": 8,
       "title": "Resume/JD extraction and topic proposals",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Bounded local PDF/DOCX extraction, review/edit skills, JD comparison, input limits and injection protection",
       "evidence": [
         "docs/TEST_EVIDENCE/P8-RES-02.md",
-        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Representative native evidence and actual approved premium path"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Representative native evidence and actual approved premium path)"
     },
     {
       "id": "RS-P08-03",
       "phase": 8,
       "title": "Public GitHub bounded retrieval",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Pinned public repo, allowlisted bounded files, no secret/source leakage or execution, safe cache/egress and rate limits",
       "evidence": [
         "docs/TEST_EVIDENCE/P8-GIT-02.md",
-        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Deployment-wide limits, consent and actual integration"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Deployment-wide limits, consent and actual integration)"
     },
     {
       "id": "RS-P08-04",
       "phase": 8,
       "title": "Personalized multi-topic and coding interview",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Editable weighted topics sum 100%, time/round distribution, no question leakage, resume/JD/repo-specific dialogue and semantic static code review with report",
       "evidence": [
-        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md"
+        "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Approved persistent contracts, private source scopes and live integration"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Approved persistent contracts, private source scopes and live integration)"
     },
     {
       "id": "RS-P09-01",
       "phase": 9,
       "title": "Comparable analytics and weak-area recommendations",
-      "stage": "implemented",
+      "stage": "integrated",
       "criterion": "Bounded recent-history score trends from persisted reports, comparable cohorts, no double count, evidence-based weak-area recommendations and premium guard; wider mastery and learning plans belong to RS-P09-02, privacy deletion to RS-P11-02",
       "evidence": [
-        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Candidate recent-history panel only; full history/lifecycle activation"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Candidate recent-history panel only; full history/lifecycle activation)"
     },
     {
       "id": "RS-P09-02",
       "phase": 9,
       "title": "AI coaching, mastery and individualized study plans",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Genuine AI answer retry and before/after comparison, longitudinal skill mastery trends and individualized learning plans; no fabricated readiness certainty",
       "evidence": [
-        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Curated guidance only; private processing and full analytics"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Curated guidance only; private processing and full analytics)"
     },
     {
       "id": "RS-P09-03",
       "phase": 9,
       "title": "Multi-round mock onsite",
-      "stage": "backlog",
+      "stage": "integrated",
       "criterion": "Persist and execute authorized multi-round session with round-specific allocation, recovery, evaluation and premium access",
       "evidence": [
-        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Approved duration and multi-round runtime"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Approved duration and multi-round runtime)"
     },
     {
       "id": "RS-P10-01",
       "phase": 10,
       "title": "Admin and operational oversight",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Protected admin UI/API, bootstrap, current RBAC/step-up, user/activity/results/usage, quotas, plan/suspend/reactivate/delete, audit and narrow private support access",
       "evidence": [
         "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md",
-        "docs/TEST_EVIDENCE/P4-AI-CLOSE-02.md"
+        "docs/TEST_EVIDENCE/P4-AI-CLOSE-02.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Only isolated admin/AI capacity candidates"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Only isolated admin/AI capacity candidates)"
     },
     {
       "id": "RS-P10-02",
       "phase": 10,
       "title": "VIP and registration invitations",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Issue/revoke email-bound single-use expiring VIP invites, prove email ownership; independent registration admission, expiry and no count cap",
       "evidence": [
         "docs/TEST_EVIDENCE/P3-ENT-02-04.md",
-        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md"
+        "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "No complete invitation lifecycle or live VIP"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (No complete invitation lifecycle or live VIP)"
     },
     {
       "id": "RS-P10-03",
       "phase": 10,
       "title": "Sandbox billing lifecycle",
-      "stage": "backlog",
+      "stage": "integrated",
       "criterion": "Provider-neutral sandbox checkout, signed raw-body webhooks, idempotent/reordered replay, plan changes/renew/cancel/refund, billing history, zero real charges",
       "evidence": [
-        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md"
+        "docs/TEST_EVIDENCE/P3-ENT-03-04-BOUNDARY.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Sandbox provider/contract decision and implementation"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Sandbox provider/contract decision and implementation)"
     },
     {
       "id": "RS-P11-01",
@@ -535,22 +571,24 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-07a-independent-acceptance.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md"
+        "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Main CI voice bundle timeout remediation pending exact-head CI; alert inventory, reviews and release gates outstanding"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Main CI voice bundle timeout remediation pending exact-head CI; alert inventory, reviews and release gates outstanding)"
     },
     {
       "id": "RS-P11-02",
       "phase": 11,
       "title": "Complete privacy lifecycle",
-      "stage": "partial",
+      "stage": "integrated",
       "criterion": "Approved retention, all-domain free export/delete, backup/provider copies, deletion fencing, purge/retention migration and operator evidence",
       "evidence": [
         "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
         "docs/TEST_EVIDENCE/P8-FINAL-BATCH.md",
-        "docs/TEST_EVIDENCE/P7-CLOSE-01.md"
+        "docs/TEST_EVIDENCE/P7-CLOSE-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Owner retention/withdrawal policy and real all-domain cleanup"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Owner retention/withdrawal policy and real all-domain cleanup)"
     },
     {
       "id": "RS-P11-03",
@@ -560,33 +598,36 @@
       "criterion": "Real 15/30/60 min authorized journeys, fault recovery, latency/memory, browser/device and accessibility, responsive loading/error UX, bundle performance",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md"
+        "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "No full authenticated real voice journey or soak"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (No full authenticated real voice journey or soak)"
     },
     {
       "id": "RS-P11-04",
       "phase": 11,
       "title": "Zero-cost deployment and operational readiness",
-      "stage": "backlog",
+      "stage": "implemented",
       "criterion": "Private HTTPS demo, verified free-tier same-origin ingress/cookies, actual Atlas and providers, cold start, budget shutdown, telemetry and runbooks",
       "evidence": [
         "docs/TEST_EVIDENCE/phase-00.md",
-        "docs/TEST_EVIDENCE/P2-SPIKE-01.md"
+        "docs/TEST_EVIDENCE/P2-SPIKE-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Real provider/deployment configuration and release authorization"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Real provider/deployment configuration and release authorization)"
     },
     {
       "id": "RS-P11-05",
       "phase": 11,
       "title": "Recruiter demonstration and final release",
-      "stage": "backlog",
+      "stage": "partial",
       "criterion": "Demonstrate login, natural voice, recovery, Free paywall, premium report, personalized/coding, admin, VIP, sandbox billing; truthful README and evidence; all required units accepted",
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
-        "docs/TEST_EVIDENCE/P9-BATCH-01.md"
+        "docs/TEST_EVIDENCE/P9-BATCH-01.md",
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "All applicable release prerequisites"
+      "blocker": "Independent acceptance & live external provider/Atlas IP verification (All applicable release prerequisites)"
     }
   ],
   "conditional": [

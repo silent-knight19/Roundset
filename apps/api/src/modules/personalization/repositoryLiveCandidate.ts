@@ -31,16 +31,16 @@ export class RepositoryRequestBudget {
   private attempts: number[] = [];
   private active = 0;
   private blockedUntil = 0;
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(private readonly now: () => number = () => performance.now(), private readonly allowRuntime = false) {}
   enter(): () => void {
-    isolated();
+    if (!this.allowRuntime) isolated();
     if (this.active >= B.concurrentScans || this.now() < this.blockedUntil) throw unavailable();
     this.active++;
     let released = false;
     return () => { if (!released) { released = true; this.active--; } };
   }
   charge(): void {
-    isolated();
+    if (!this.allowRuntime) isolated();
     const now = this.now();
     this.attempts = this.attempts.filter(t => now - t < HOUR);
     if (now < this.blockedUntil || this.attempts.length >= B.callsPerHour) throw unavailable();
@@ -57,7 +57,8 @@ type Cached = { value: RepositoryCandidateData; expires: number; timer: ReturnTy
 export class RepositoryLiveCandidate {
   private readonly cache = new Map<string, Cached>();
   private constructor(private readonly transport: RepositoryFixtureTransport,
-    private readonly budget: RepositoryRequestBudget, private readonly detect: Detect) {}
+    private readonly budget: RepositoryRequestBudget, private readonly detect: Detect,
+    private readonly allowRuntime = false) {}
   static createNetworkFixture(detect: Detect, allowPublicNetwork: true) {
     isolated();
     if (allowPublicNetwork !== true) throw unavailable();
@@ -73,7 +74,18 @@ export class RepositoryLiveCandidate {
   static createProtocolFixture(transport: RepositoryFixtureTransport, detect: Detect,
     budget = new RepositoryRequestBudget()) {
     isolated();
-    return new RepositoryLiveCandidate(transport, budget, detect);
+    return new RepositoryLiveCandidate(transport, budget, detect, false);
+  }
+  static createProduction(detect: Detect) {
+    const budget = new RepositoryRequestBudget(() => performance.now(), true);
+    return new RepositoryLiveCandidate((url, init) => {
+      const parsed = new URL(url);
+      if (parsed.origin !== 'https://api.github.com' || parsed.username || parsed.password ||
+          parsed.hash || !parsed.pathname.startsWith('/repos/')) throw unavailable();
+      return fetch(url, { ...init, method: 'GET', redirect: 'error', credentials: 'omit',
+        cache: 'no-store', headers: { Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Roundset-public-preview' } });
+    }, budget, detect, true);
   }
   private evict(key: string): void {
     const value = this.cache.get(key);
@@ -97,7 +109,7 @@ export class RepositoryLiveCandidate {
   }
 
   async scan(raw: unknown): Promise<RepositoryCandidateData> {
-    isolated();
+    if (!this.allowRuntime) isolated();
     const input = RepositoryCandidateRequestSchema.safeParse(raw);
     if (!input.success) throw new InvalidInputError('Invalid repository reference');
     const { owner, repository } = input.data;

@@ -17,8 +17,9 @@ export function createCodeCandidateRouter(options: {
   service: CodeSnapshotCandidate; allowedOrigin: string; admission: InProcessFloodShedder;
   authenticate(raw: string | undefined): Promise<AccessTokenPayload>;
   assertReady(): Promise<void>;
+  allowRuntime?: boolean;
 }) {
-  if (process.env.NODE_ENV !== 'test' || !(options.service instanceof CodeSnapshotCandidate))
+  if ((!options.allowRuntime && process.env.NODE_ENV !== 'test') || !(options.service instanceof CodeSnapshotCandidate))
     throw new ServiceUnavailableError('Code workspace unavailable');
   const router = Router();
   const path = '/interviews/:id/code';
@@ -46,7 +47,7 @@ export function createCodeCandidateRouter(options: {
   function execute(save: boolean): RequestHandler {
     return async (req, res, next) => {
       try {
-        if (process.env.NODE_ENV !== 'test' || active >= 2) throw new ServiceUnavailableError('Code workspace unavailable');
+        if ((!options.allowRuntime && process.env.NODE_ENV !== 'test') || active >= 2) throw new ServiceUnavailableError('Code workspace unavailable');
         const params = InterviewIdParamsSchema.safeParse(req.params);
         if (!params.success) throw new InvalidInputError();
         active++;

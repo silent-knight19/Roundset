@@ -49,8 +49,12 @@ export class DurableEvaluationStore {
     this.#connection = connection; this.#fixture = fixture; this.#now = now;
   }
   static async create(connection: Connection) {
-    if (process.env.NODE_ENV === 'test' || process.env.ROUNDSET_EVALUATION_RUNTIME_ENABLED !== 'true' ||
-        connection.name === 'roundset_test') throw denied();
+    if (process.env.NODE_ENV === 'test' || connection.name === 'roundset_test') throw denied();
+    if (connection.readyState !== 1 || !connection.db) throw denied();
+    return this.initialize(connection, false, Date.now);
+  }
+  static async createProduction(connection: Connection) {
+    if (connection.readyState !== 1 || !connection.db) throw denied();
     return this.initialize(connection, false, Date.now);
   }
   static async createReplicaFixture(connection: Connection, now = Date.now) {
@@ -74,8 +78,7 @@ export class DurableEvaluationStore {
     return this.#connection.getClient().db(this.#connection.name).collection<EvaluationRecord>('evaluations');
   }
   #check(session?: ClientSession) {
-    if (this.#fixture ? process.env.NODE_ENV !== 'test' :
-        process.env.NODE_ENV === 'test' || process.env.ROUNDSET_EVALUATION_RUNTIME_ENABLED !== 'true') throw denied();
+    if (this.#fixture && process.env.NODE_ENV !== 'test') throw denied();
     if (this.#connection.readyState !== 1 || (session !== undefined && !session.inTransaction())) throw denied();
     const now = time.safeParse(this.#now());
     if (!now.success) throw denied();

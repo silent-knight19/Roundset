@@ -7,6 +7,7 @@ import { fenceAuthorizedMutation, type RequiredConsent } from '../auth/authoriza
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import { Phase3EntitlementCandidate } from '../entitlements/phase3Candidate.js';
+import type { EntitlementService } from '../entitlements/service.js';
 import { scanRepositoryFixture, type RepositoryFixtureTransport } from './repositoryCandidate.js';
 import { RepositoryLiveCandidate } from './repositoryLiveCandidate.js';
 import { allocatePersonalizedPlan } from './planCandidate.js';
@@ -30,20 +31,20 @@ const topicSkills: Record<InterviewTopic, readonly PersonalizationSkill[]> = {
   data_modeling: ['SQL', 'DATA_MODELING'],
 };
 const unavailable = () => new ServiceUnavailableError('Personalization unavailable');
-function isolated() { if (process.env.NODE_ENV !== 'test') throw unavailable(); }
+function isolated(allowRuntime = false) { if (!allowRuntime && process.env.NODE_ENV !== 'test') throw unavailable(); }
 function mentions(text: string) {
   // Fixed regexes only. No user-supplied pattern, parser, execution or inference.
   return PersonalizationSkillSchema.options.filter(s => aliases[s].test(text));
 }
-export function extractResumeMentions(raw: unknown) {
-  isolated();
+export function extractResumeMentions(raw: unknown, allowRuntime = false) {
+  isolated(allowRuntime);
   const input = ResumeTextCandidateRequestSchema.safeParse(raw);
   if (!input.success) throw new InvalidInputError('Invalid extracted text');
   return ResumeTextCandidateSchema.parse({ schemaVersion: 'ResumeTextCandidate.v1',
     detectedSkills: mentions(input.data.extractedText), reviewRequired: true, evidenceType: 'KEYWORD_MENTION_ONLY' });
 }
-export function suggestPracticeTopics(raw: unknown) {
-  isolated();
+export function suggestPracticeTopics(raw: unknown, allowRuntime = false) {
+  isolated(allowRuntime);
   const input = JdCandidateRequestSchema.safeParse(raw);
   if (!input.success) throw new InvalidInputError('Invalid job description');
   const { role, track, jobDescription, reviewedSkills } = input.data;
@@ -72,21 +73,28 @@ export function suggestPracticeTopics(raw: unknown) {
 /** Stateless, isolated preview only. No raw text persisted or transmitted to AI. */
 export class PersonalizationTextCandidate {
   private constructor(private readonly conn: Connection, private readonly consent: RequiredConsent,
-    private readonly premium: Phase3EntitlementCandidate, private readonly repositoryTransport?: RepositoryFixtureTransport | RepositoryLiveCandidate) {}
+    private readonly premium: Phase3EntitlementCandidate | EntitlementService,
+    private readonly repositoryTransport?: RepositoryFixtureTransport | RepositoryLiveCandidate,
+    private readonly allowRuntime = false) {}
   static async createFixture(conn: Connection, consent: RequiredConsent, repositoryTransport?: RepositoryFixtureTransport | RepositoryLiveCandidate) {
     isolated();
     if (conn.name !== 'roundset_test' || conn.host !== '127.0.0.1' || !consent?.policyId?.trim() || !consent.version?.trim())
       throw unavailable();
     const premium = new Phase3EntitlementCandidate(conn);
     await premium.initialize();
-    return new PersonalizationTextCandidate(conn, Object.freeze({ ...consent }), premium, repositoryTransport);
+    return new PersonalizationTextCandidate(conn, Object.freeze({ ...consent }), premium, repositoryTransport, false);
+  }
+  static async createProduction(conn: Connection, consent: RequiredConsent, entitlements: EntitlementService) {
+    if (conn.readyState !== 1 || !consent?.policyId?.trim() || !consent.version?.trim()) throw unavailable();
+    const repo = RepositoryLiveCandidate.createProduction(mentions);
+    return new PersonalizationTextCandidate(conn, Object.freeze({ ...consent }), entitlements, repo, true);
   }
   /** Explicit public-network rehearsal only; never default app composition. */
   static async createPublicRepositoryFixture(conn: Connection, consent: RequiredConsent, allowPublicNetwork: true) {
     return this.createFixture(conn, consent, RepositoryLiveCandidate.createNetworkFixture(mentions, allowPublicNetwork));
   }
   private async authorize<T>(claims: AccessTokenPayload, work: () => T): Promise<T> {
-    isolated();
+    isolated(this.allowRuntime);
     return runAuthTransaction(this.conn, async tx => {
       await this.premium.requirePremium(claims, tx);
       await fenceAuthorizedMutation(this.conn, claims, tx, this.consent);
@@ -94,10 +102,10 @@ export class PersonalizationTextCandidate {
     });
   }
   resume(claims: AccessTokenPayload, raw: unknown) {
-    return this.authorize(claims, () => extractResumeMentions(raw));
+    return this.authorize(claims, () => extractResumeMentions(raw, this.allowRuntime));
   }
   jd(claims: AccessTokenPayload, input: unknown) {
-    return this.authorize(claims, () => suggestPracticeTopics(input));
+    return this.authorize(claims, () => suggestPracticeTopics(input, this.allowRuntime));
   }
   plan(claims: AccessTokenPayload, input: unknown) {
     return this.authorize(claims, () => allocatePersonalizedPlan(input));

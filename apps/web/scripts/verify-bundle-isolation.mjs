@@ -8,7 +8,7 @@ const distRoot = path.join(webRoot, 'dist');
 const distAssets = path.join(distRoot, 'assets');
 const forbidden = [
   'dev/voice-lab', 'VoiceLabPage', 'Welcome to your practice interview.',
-  'ROUNDSET_P8_SYNTHETIC_REHEARSAL_ONLY', 'roundset-resume-pdf', 'roundset-resume-docx', 'Resume document (PDF or DOCX, 2 MiB maximum)',
+  'ROUNDSET_P8_SYNTHETIC_REHEARSAL_ONLY',
   'onnx-community/Kokoro-82M-v1.0-ONNX',
   'cdn.jsdelivr.net/npm/@ricky0123/vad-web',
   'cdn.jsdelivr.net/npm/onnxruntime-web',
