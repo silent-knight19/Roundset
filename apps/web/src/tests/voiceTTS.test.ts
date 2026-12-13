@@ -196,4 +196,53 @@ describe('Kokoro TTS Adapter (Local Speech Synthesis)', () => {
     expect(onEnded).toHaveBeenCalled();
     expect(mockPause).toHaveBeenCalled();
   });
+
+  it('pre-caches same-origin voice .bin in kokoro-voices without remote fetch when allowRemoteModels is false', async () => {
+    vi.stubGlobal('navigator', {});
+    vi.mocked(KokoroTTS.from_pretrained).mockResolvedValue(mockTTSInstance as unknown as KokoroTTS);
+    const put = vi.fn().mockResolvedValue(undefined);
+    const match = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('caches', { open: vi.fn().mockResolvedValue({ match, put }) });
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    await initializeKokoro({
+      modelId: 'onnx-community/Kokoro-82M-v1.0-ONNX',
+      localModelPath: '/voice-assets/v1/kokoro/',
+      wasmPaths: '/voice-assets/v1/ort/kokoro/',
+      allowRemoteModels: false,
+    });
+    await synthesizeKokoro('Hello', 'af_heart');
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/voice-assets/v1/kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/voices/af_heart.bin',
+      expect.any(Object),
+    );
+    expect(put).toHaveBeenCalledWith(
+      'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin',
+      expect.any(Response),
+    );
+    expect(mockTTSInstance.generate).toHaveBeenCalledWith('Hello', { voice: 'af_heart' });
+  });
+
+  it('fails cleanly on missing local voice .bin before calling Kokoro generate', async () => {
+    vi.stubGlobal('navigator', {});
+    vi.mocked(KokoroTTS.from_pretrained).mockResolvedValue(mockTTSInstance as unknown as KokoroTTS);
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue({ match: vi.fn().mockResolvedValue(undefined), put: vi.fn() }),
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }));
+
+    await initializeKokoro({
+      modelId: 'onnx-community/Kokoro-82M-v1.0-ONNX',
+      localModelPath: '/voice-assets/v1/kokoro/',
+      wasmPaths: '/voice-assets/v1/ort/kokoro/',
+      allowRemoteModels: false,
+    });
+    await expect(synthesizeKokoro('Hello', 'af_heart')).rejects.toThrow('Missing local voice asset: af_heart');
+    expect(mockTTSInstance.generate).not.toHaveBeenCalled();
+  });
 });
