@@ -12,7 +12,6 @@ import { EntitlementService } from '../src/modules/entitlements/service.js';
 import { DurableEvaluationStore } from '../src/modules/evaluation/store.js';
 import { ReportCandidateService } from '../src/modules/evaluation/reportCandidate.js';
 import { PersistentInterviewFixture } from '../src/modules/interview/controller.js';
-import { createLiveInterviewProvider } from '../src/modules/interview/liveProvider.js';
 import { CodeSnapshotCandidate } from '../src/modules/interview/codeSnapshotCandidate.js';
 import { PersonalizationTextCandidate } from '../src/modules/personalization/textCandidate.js';
 import { SandboxBillingService } from '../src/modules/billing/service.js';
@@ -28,6 +27,7 @@ const runLive = process.env.RUN_AUTH_REPLICA_TESTS === 'true';
 describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoDB 8.0 rs0)', () => {
   let conn: Connection;
   let app: ReturnType<typeof createApp>;
+  let appWithoutPrivateAuthority: ReturnType<typeof createApp>;
   let emailSender: MockEmailSender;
   let passwordAuth: ReturnType<typeof createPasswordAuthRuntime>;
   let sessionService: SessionService;
@@ -78,8 +78,11 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
       conn,
       consent,
       entitlements,
-      createLiveInterviewProvider(undefined),
       evaluations,
+      {
+        generate: async input => input.expected,
+        evaluate: async () => ({ status: 'AVAILABLE', overallScore: 5 }),
+      },
     );
     const reports = await ReportCandidateService.createProduction(conn, entitlements, interviews['store'], evaluations);
     const code = await CodeSnapshotCandidate.createProduction(conn, consent, entitlements);
@@ -94,7 +97,7 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
     const authenticate = stepUp.authenticate.bind(stepUp);
     const assertReady = passwordAuth.assertReady;
 
-    app = createApp({
+    const compose = (interviewController: PersistentInterviewFixture) => createApp({
       env,
       readinessProvider: new MockReadinessProvider(true),
       sessionService,
@@ -110,7 +113,7 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
       runtimeServices: {
         assertReady,
         authenticate,
-        interviews,
+        interviews: interviewController,
         reports,
         code,
         personalization,
@@ -119,6 +122,10 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
         coaching,
       },
     });
+    app = compose(interviews);
+    appWithoutPrivateAuthority = compose(
+      await PersistentInterviewFixture.createProduction(conn, consent, entitlements, evaluations),
+    );
   }, 30_000);
 
   afterAll(async () => {
@@ -183,6 +190,21 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
     expect(ent1.body.data.plan).toBe('FREE');
     expect(ent1.body.data.available).toBe(1);
 
+    const denied = await request(appWithoutPrivateAuthority)
+      .post('/api/v1/interviews')
+      .set('Origin', origin)
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        role: 'backend_engineer', track: 'node_ts', topic: 'api_design',
+        difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: 15,
+      });
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe('AI_PRIVACY_INELIGIBLE');
+    const untouched = await request(appWithoutPrivateAuthority)
+      .get('/api/v1/entitlements/me/v2').set('Authorization', `Bearer ${token}`);
+    expect(untouched.body.data.available).toBe(1);
+
     // 3. Create & Run Free Interview
     const createRes = await request(app)
       .post('/api/v1/interviews')
@@ -199,6 +221,10 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
       });
     expect(createRes.status).toBe(201);
     const interviewId = createRes.body.data.interview.interviewId as string;
+    const saved = await request(appWithoutPrivateAuthority)
+      .get(`/api/v1/interviews/${interviewId}`).set('Authorization', `Bearer ${token}`);
+    expect(saved.status).toBe(200);
+    expect(saved.body.data.interviewId).toBe(interviewId);
 
     const preflightRes = await request(app)
       .post(`/api/v1/interviews/${interviewId}/preflight`)
@@ -253,6 +279,15 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
       .send({ expectedVersion: finalizeRes.body.data.interview.version });
     expect(completeRes.status).toBe(200);
     expect(completeRes.body.data.interview.status).toBe('COMPLETED');
+
+    const evaluationWithoutGrant = await request(appWithoutPrivateAuthority)
+      .post(`/api/v1/interviews/${interviewId}/evaluate`)
+      .set('Origin', origin)
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', randomUUID())
+      .send({ expectedVersion: completeRes.body.data.interview.version });
+    expect(evaluationWithoutGrant.status).toBe(403);
+    expect(evaluationWithoutGrant.body.error.code).toBe('AI_PRIVACY_INELIGIBLE');
 
     const evalRes = await request(app)
       .post(`/api/v1/interviews/${interviewId}/evaluate`)
@@ -334,6 +369,7 @@ describe.skipIf(!runLive)('End-to-End Full Roundset Platform Integration (MongoD
         revisedAnswer: 'Store an atomic idempotency key with request digest in the same database transaction to replay safely.',
       });
     expect(retryRes.status).toBe(200);
+    expect(retryRes.body.data.source).toBe('LOCAL_RUBRIC');
     expect(retryRes.body.data.revisedScore).toBeGreaterThanOrEqual(retryRes.body.data.originalScore);
 
     const mrRes = await request(app)

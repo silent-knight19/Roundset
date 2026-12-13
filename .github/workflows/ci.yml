@@ -83,6 +83,13 @@ jobs:
           npx --no-install vitest run apps/api/tests/p2-auth-04a-live-mongodb.integration.test.ts
           docker exec roundset-auth-mongo mongosh --quiet --eval 'quit(db.getSiblingDB("roundset_test").smoke_test.countDocuments({_id:"ci-smoke-preservation"}) === 1 ? 0 : 1)'
 
+      - name: Verify platform lifecycle and private processing gates
+        env:
+          RUN_AUTH_REPLICA_TESTS: "true"
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/roundset_test?replicaSet=rs0
+        # The suite resets roundset_test. Run last on this disposable container.
+        run: npx --no-install vitest run apps/api/tests/e2e-full-platform.integration.test.ts
+
       - name: Remove disposable MongoDB
         if: always()
         run: |

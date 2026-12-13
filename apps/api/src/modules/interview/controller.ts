@@ -106,17 +106,19 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     db: Connection,
     consent: RequiredConsent,
     quota: EntitlementService,
-    provider: InterviewFixtureProvider,
     evaluations: DurableEvaluationStore,
+    testProvider?: InterviewFixtureProvider,
   ) {
-    if (db.readyState !== 1) unavailable();
+    if (db.readyState !== 1 || (testProvider && process.env.NODE_ENV !== 'test')) unavailable();
     const store = new InterviewStore(db, undefined, true);
     const integrity = new IntegrityService(db);
     await Promise.all([store.initialize(), integrity.initialize()]);
-    return new PersistentInterviewFixture(db, store, quota, evaluations, integrity, { ...consent }, provider, undefined, true);
+    return new PersistentInterviewFixture(db, store, quota, evaluations, integrity, { ...consent }, testProvider ?? null, undefined, true);
   }
   private requireNewProcessing() {
-    if (this.local && !this.runtime) throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
+    if (!this.runtime && (this.local || (this.productionMode && !this.provider))) {
+      throw new InterviewBoundaryError(403, 'AI_PRIVACY_INELIGIBLE');
+    }
   }
 
   private questionPorts(authority: PrivateQuestionPorts['fenceProviderAuthority']): PrivateQuestionPorts {
@@ -841,7 +843,7 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     };
   }
   async evaluate(ctx: Ctx, id: string, input: C.InterviewExpectedVersionRequest): Promise<Evaluation> {
-    if (this.runtimeEvaluation || this.local) {
+    if (this.runtimeEvaluation || this.local || (this.productionMode && !this.provider)) {
       // Existing completed scores and exact replay need no provider
       // availability check. No new evaluation is admitted on this path.
       const replay = await this.tx(async tx => {
