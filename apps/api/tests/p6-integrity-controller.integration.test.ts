@@ -46,6 +46,7 @@ function obs(epoch: string, sequence: number, overrides: Partial<SubmitIntegrity
 describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (real MongoDB replica set)', () => {
   let conn: Connection;
   let controller: PersistentInterviewFixture;
+  let quota: EntitlementService;
 
   beforeAll(async () => {
     let uri = localUri;
@@ -65,7 +66,7 @@ describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (
     }
     conn = await mongoose.createConnection(uri, { serverSelectionTimeoutMS: 5000, timeoutMS: 5000 }).asPromise();
     await ensureIdentityIndexes(conn);
-    const quota = new EntitlementService(conn);
+    quota = new EntitlementService(conn);
     await quota.initialize();
     const provider: InterviewFixtureProvider = {
       generate: async input => input.expected,
@@ -198,12 +199,31 @@ describe.skipIf(!enabled)('Phase 6 persistent integrity controller integration (
         expect(confirmed.integrity.cooldownUntil).not.toBeNull();
         expect(confirmed.interview.status).toBe('TERMINATED_INTEGRITY');
         expect(confirmed.interview.currentQuestion).toBeNull();
+        expect(Date.parse(confirmed.integrity.cooldownUntil!) - Date.parse(confirmed.integrity.serverNow)).toBe(900_000);
+
+        // Replay the terminal sample after reopening the controller's persistence ports.
+        const reopened = await PersistentInterviewFixture.createReplicaFixture(conn, required, {
+          generate: async input => input.expected,
+        });
+        const replay = await reopened.observeIntegrity(
+          ctx(claims), id, obs(epoch, seq - 1, { faceState: 'MULTIPLE_FACES' }),
+        );
+        expect(replay.integrity).toMatchObject({
+          cooldownUntil: confirmed.integrity.cooldownUntil,
+          nextSequence: confirmed.integrity.nextSequence,
+          version: confirmed.integrity.version,
+          terminated: true,
+        });
+        expect(replay.interview.version).toBe(confirmed.interview.version);
       }
     }
 
     // Normal evaluation is forbidden after TERMINATED_INTEGRITY
     const afterTerm = await controller.get(claims, id);
     await expect(controller.evaluate(ctx(claims), id, { expectedVersion: afterTerm.version })).rejects.toMatchObject({ statusCode: 409 });
+
+    // Integrity termination retains the consumed Free credit.
+    expect(await quota.lookup(claims)).toMatchObject({ consumed: 1, reserved: 0, available: 0 });
 
     // New interview creation is blocked by persistent cooldown
     await expect(controller.create(ctx(claims), {

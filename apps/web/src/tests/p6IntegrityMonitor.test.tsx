@@ -47,6 +47,53 @@ describe('integrity monitor failure-path regressions', () => {
     expect(onUpdate).toHaveBeenLastCalledWith(latest, undefined);
   });
 
+  it('releases media on pagehide and resumes observing a restored page', async () => {
+    vi.useFakeTimers();
+    const originalDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    const originalFullscreen = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
+    const stop = vi.fn();
+    const track = Object.assign(new EventTarget(), { readyState: 'live', muted: false, enabled: true, stop });
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true, value: { getUserMedia: vi.fn().mockResolvedValue(stream) },
+    });
+    try {
+      const observeIntegrity = vi.fn().mockReturnValue({
+        run: vi.fn().mockResolvedValue({ integrity: { ...initial, nextSequence: 2 } }),
+      });
+      const client = { isCurrent: () => true, observeIntegrity } as unknown as InterviewClient;
+      const { result } = renderHook(() => useIntegrityMonitor({
+        client, interviewId: 'int-1', active: true, terminated: false, microphoneReserved: false,
+        workspaceRef, initialProjection: initial, onUpdate: () => {},
+      }));
+      await act(async () => { await result.current.requestMicrophone(); });
+      expect(result.current.preflight.microphone).toBe('LIVE');
+
+      act(() => { window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })); });
+      expect(stop).toHaveBeenCalledOnce();
+      expect(result.current.preflight.microphone).toBe('UNAVAILABLE');
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(observeIntegrity).not.toHaveBeenCalled();
+
+      act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+      await act(async () => { await result.current.requestMicrophone(); });
+      act(() => {
+        Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: document.body });
+        document.dispatchEvent(new Event('fullscreenchange'));
+      });
+      expect(result.current.preflight.fullscreen).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(observeIntegrity).toHaveBeenCalledWith('int-1', expect.objectContaining({
+        microphoneState: 'LIVE', fullscreen: true,
+      }));
+    } finally {
+      if (originalDevices) Object.defineProperty(navigator, 'mediaDevices', originalDevices);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+      if (originalFullscreen) Object.defineProperty(document, 'fullscreenElement', originalFullscreen);
+      else Reflect.deleteProperty(document, 'fullscreenElement');
+    }
+  });
+
   it('deduplicates microphone permission requests and releases a grant arriving after voice takes ownership', async () => {
     const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
     const stop = vi.fn();

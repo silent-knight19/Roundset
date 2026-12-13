@@ -76,6 +76,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
   } = options;
 
   const lifecycle = useRef(0);
+  const pageSuspended = useRef(false);
   const owned = useRef<Partial<Record<Device, OwnedTrack>>>({});
   const pendingDevices = useRef<Partial<Record<Device, AbortController>>>({});
   const faceMonitor = useRef<LocalFaceMonitor | null>(null);
@@ -127,6 +128,8 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
   const releaseAll = useCallback(() => {
     releaseDevice('microphone');
     releaseDevice('camera');
+    setCameraState('UNAVAILABLE');
+    setMicState('UNAVAILABLE');
     if (typeof document !== 'undefined' && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
       void document.exitFullscreen().catch(() => { /* ignore */ });
     }
@@ -152,8 +155,8 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
 
   // Core browser listeners (fullscreen, visibility, scoped paste, pagehide)
   useEffect(() => {
-    const gen = ++lifecycle.current;
-    const valid = () => lifecycle.current === gen && client.isCurrent() && !terminated;
+    ++lifecycle.current;
+    const valid = () => !pageSuspended.current && client.isCurrent() && !terminated;
 
     const onVisibility = () => {
       if (valid()) setTabVisible(document.visibilityState !== 'hidden');
@@ -162,8 +165,16 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
       if (valid()) setFullscreen(Boolean(document.fullscreenElement));
     };
     const onPageHide = () => {
+      pageSuspended.current = true;
       ++lifecycle.current;
+      pastePending.current = false;
+      lastSampleAt.current = 0;
       releaseAll();
+    };
+    const onPageShow = () => {
+      pageSuspended.current = false;
+      onVisibility();
+      onFullscreen();
     };
 
     onVisibility();
@@ -171,6 +182,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('fullscreenchange', onFullscreen);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
 
     const workspace = workspaceRef.current;
     const onPaste = () => {
@@ -183,13 +195,14 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
       document.removeEventListener('visibilitychange', onVisibility);
       document.removeEventListener('fullscreenchange', onFullscreen);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
       workspace?.removeEventListener('paste', onPaste, true);
       releaseAll();
     };
   }, [client, terminated, workspaceRef, releaseAll]);
 
   const requestDevice = useCallback(async (device: Device) => {
-    if (terminated || !client.isCurrent()) return;
+    if (pageSuspended.current || terminated || !client.isCurrent()) return;
     if (device === 'microphone' && microphoneReserved) return;
     if (owned.current[device] || pendingDevices.current[device]) return;
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -303,7 +316,7 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
   useEffect(() => {
     if (!active || terminated) return;
     const timer = window.setInterval(() => {
-      if (!client.isCurrent() || terminated || inFlight.current) return;
+      if (pageSuspended.current || !client.isCurrent() || terminated || inFlight.current) return;
       const proj = projectionRef.current;
       if (!proj?.epoch || typeof client.observeIntegrity !== 'function') return;
 
