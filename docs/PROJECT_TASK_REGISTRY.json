@@ -375,7 +375,8 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
-        "docs/TEST_EVIDENCE/P6-VERIFICATION.md"
+        "docs/TEST_EVIDENCE/P6-VERIFICATION.md",
+        "docs/TEST_EVIDENCE/P6-MACBOOK-VALIDATION.md"
       ],
       "blocker": "Physical browser, accessibility and false-positive validation, deployed browser egress controls and independent acceptance outstanding"
     },
@@ -389,7 +390,8 @@
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
         "docs/TEST_EVIDENCE/P6-POLICY-REFERENCE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
-        "docs/TEST_EVIDENCE/P6-VERIFICATION.md"
+        "docs/TEST_EVIDENCE/P6-VERIFICATION.md",
+        "docs/TEST_EVIDENCE/P6-MACBOOK-VALIDATION.md"
       ],
       "blocker": "Native recovery journey and independent acceptance outstanding; isolated replica test verifies termination, terminal replay, 15-minute cooldown and retained Free credit"
     },
@@ -402,7 +404,8 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
-        "docs/TEST_EVIDENCE/P6-VERIFICATION.md"
+        "docs/TEST_EVIDENCE/P6-VERIFICATION.md",
+        "docs/TEST_EVIDENCE/P6-MACBOOK-VALIDATION.md"
       ],
       "blocker": "Physical fairness and accessibility review, validated distinct-speaker detection, deployed MediaPipe egress control and independent acceptance outstanding"
     },

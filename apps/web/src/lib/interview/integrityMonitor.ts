@@ -143,15 +143,23 @@ export function useIntegrityMonitor(options: IntegrityMonitorOptions) {
     }
   }, [terminated, client, releaseAll]);
 
-  // Release microphone when voice workspace owns it
+  const wasReserved = useRef(microphoneReserved);
+
+  // Release microphone when voice workspace owns it; re-acquire when voice releases it while active.
   useEffect(() => {
+    const previouslyReserved = wasReserved.current;
+    wasReserved.current = microphoneReserved;
     if (microphoneReserved) {
       releaseDevice('microphone');
       setMicState('VOICE_OWNED');
     } else if (!owned.current.microphone) {
-      setMicState('UNAVAILABLE');
+      if (previouslyReserved && active && !terminated && !pageSuspended.current && client.isCurrent()) {
+        void requestDevice('microphone');
+      } else {
+        setMicState('UNAVAILABLE');
+      }
     }
-  }, [microphoneReserved, releaseDevice]);
+  }, [microphoneReserved, active, terminated, client, releaseDevice]);
 
   // Core browser listeners (fullscreen, visibility, scoped paste, pagehide)
   useEffect(() => {

@@ -120,4 +120,41 @@ describe('integrity monitor failure-path regressions', () => {
       else Reflect.deleteProperty(navigator, 'mediaDevices');
     }
   });
+
+  it('re-acquires microphone without emitting UNAVAILABLE when voice releases ownership during an active interview', async () => {
+    vi.useFakeTimers();
+    const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    const stop = vi.fn();
+    const track = Object.assign(new EventTarget(), { readyState: 'live', muted: false, enabled: true, stop });
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+    let resolveMic!: (value: MediaStream) => void;
+    const getUserMedia = vi.fn(() => new Promise<MediaStream>(resolve => { resolveMic = resolve; }));
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+    try {
+      const observeIntegrity = vi.fn().mockReturnValue({
+        run: vi.fn().mockResolvedValue({ integrity: { ...initial, nextSequence: 2 } }),
+      });
+      const client = { isCurrent: () => true, observeIntegrity } as unknown as InterviewClient;
+      const { result, rerender } = renderHook(({ reserved }: { reserved: boolean }) => useIntegrityMonitor({
+        client, interviewId: 'int-1', active: true, terminated: false, microphoneReserved: reserved,
+        workspaceRef, initialProjection: initial, onUpdate: () => {},
+      }), { initialProps: { reserved: true } });
+      expect(result.current.preflight.microphone).toBe('VOICE_OWNED');
+
+      rerender({ reserved: false });
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      // Even if a sample fires while getUserMedia is pending, it must not emit UNAVAILABLE.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(observeIntegrity).toHaveBeenCalledWith('int-1', expect.objectContaining({
+        microphoneState: 'VOICE_OWNED',
+      }));
+
+      await act(async () => { resolveMic(stream); });
+      expect(result.current.preflight.microphone).toBe('LIVE');
+    } finally {
+      if (original) Object.defineProperty(navigator, 'mediaDevices', original);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+    }
+  });
 });
