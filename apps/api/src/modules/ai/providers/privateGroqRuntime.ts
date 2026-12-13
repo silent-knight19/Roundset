@@ -119,6 +119,7 @@ export class PrivateGroqQuestionRuntime {
     return runtime;
   }
   #check() {
+    if (this.#ledger.provider !== 'GROQ') throw denied();
     this.#ledger.assertCompositionConnection(this.#connection);
     if (this.#fixture) {
       if (process.env.NODE_ENV !== 'test' || !this.#ledger.fixtureOnly) throw denied();

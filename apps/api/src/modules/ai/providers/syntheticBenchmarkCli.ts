@@ -1,30 +1,35 @@
 import { pathToFileURL } from 'node:url';
 import mongoose from 'mongoose';
 import { RuntimeProviderBudgetLedger } from '../budget/ledger.js';
-import { SyntheticGroqRuntime, syntheticVoiceHandoff, type SyntheticBenchmarkResult } from './groqRuntime.js';
+import { SyntheticProviderRuntime, syntheticVoiceHandoff, type SyntheticBenchmarkResult } from './groqRuntime.js';
 import { SanitizedAiError } from '../contracts.js';
 
 /** Operator-only harness. Never called by app startup or ordinary CI.
  * The evidence/config JSON must be verified by the owner, not invented here. */
 async function main() {
-  if (process.env.NODE_ENV === 'test' || process.env.ROUNDSET_GROQ_BENCHMARK_ENABLED !== 'true' ||
-      process.env.ROUNDSET_GROQ_SYNTHETIC_ENABLED !== 'true' || process.env.ROUNDSET_GROQ_PRIVATE_ENABLED === 'true')
+  const openRouter = process.argv.includes('--openrouter');
+  const voice = process.argv.includes('--voice-handoff');
+  const quality = process.argv.includes('--quality');
+  const benchmarkEnabled = openRouter ? process.env.ROUNDSET_OPENROUTER_BENCHMARK_ENABLED : process.env.ROUNDSET_GROQ_BENCHMARK_ENABLED;
+  if (process.env.NODE_ENV === 'test' || benchmarkEnabled !== 'true' ||
+      process.env.ROUNDSET_GROQ_PRIVATE_ENABLED === 'true' ||
+      (voice && (openRouter || quality)))
     throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Synthetic benchmark disabled');
   const uri = process.env.ROUNDSET_BENCHMARK_MONGODB_URI;
-  const budget = process.env.ROUNDSET_GROQ_BUDGET_CONFIG_JSON;
-  const protocol = process.env.ROUNDSET_GROQ_PROTOCOL_CONFIG_JSON;
+  const budget = openRouter ? process.env.ROUNDSET_OPENROUTER_BUDGET_CONFIG_JSON : process.env.ROUNDSET_GROQ_BUDGET_CONFIG_JSON;
+  const protocol = openRouter ? process.env.ROUNDSET_OPENROUTER_PROTOCOL_CONFIG_JSON : process.env.ROUNDSET_GROQ_PROTOCOL_CONFIG_JSON;
   if (!uri || !budget || !protocol) throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Benchmark configuration absent');
   const conn = await mongoose.createConnection(uri, { serverSelectionTimeoutMS: 5000 }).asPromise();
   try {
     const ledger = await RuntimeProviderBudgetLedger.create(conn, JSON.parse(budget));
-    const runtime = SyntheticGroqRuntime.create(ledger, JSON.parse(protocol));
+    if (ledger.provider !== (openRouter ? 'OPENROUTER' : 'GROQ')) {
+      throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Incorrect benchmark provider');
+    }
+    const runtime = SyntheticProviderRuntime.create(ledger, JSON.parse(protocol));
     const controller = new AbortController();
     const cancel = () => controller.abort();
     process.once('SIGINT', cancel); process.once('SIGTERM', cancel);
     try {
-      const quality = process.argv.includes('--quality');
-      const voice = process.argv.includes('--voice-handoff');
-      if (quality && voice) throw new SanitizedAiError('AI_CONFIGURATION_INVALID', 'Incompatible benchmark modes');
       const results = quality ? await runtime.runQualitySuite(controller.signal) : await runtime.run(controller.signal);
       const passed = !controller.signal.aborted && results.length === (quality ? 5 : 4) &&
         results.every(v => v.outcome === 'SUCCESS');
@@ -33,7 +38,7 @@ async function main() {
       const known = dispatched.filter(v => v.tokens !== null);
       // Four/five observations cannot establish a useful tail-latency estimate.
       // The per-operation end-to-end latency stays in results.
-      process.stdout.write(JSON.stringify({ results, attemptedDispatches: dispatched.length,
+      process.stdout.write(JSON.stringify({ provider: ledger.provider, modelId: ledger.modelId, results, attemptedDispatches: dispatched.length,
         httpResponses: dispatched.filter(v => v.httpStatus !== null).length,
         latencySampleSize: dispatched.filter(v => v.latencyMs !== null).length,
         knownUsageSampleSize: known.length, unknownUsageDispatches: dispatched.length - known.length,

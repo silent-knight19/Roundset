@@ -6,7 +6,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { MockProviderBudgetLedger, RuntimeProviderBudgetLedger, type RuntimeProviderBudgetConfig, type BudgetAdmission, type ProviderBudgetConfig } from '../src/modules/ai/budget/ledger.js';
 
 import { runAuthTransaction } from '../src/modules/auth/transaction.js';
-import { SyntheticGroqRuntime } from '../src/modules/ai/providers/groqRuntime.js';
+import { SyntheticGroqRuntime, SyntheticProviderRuntime } from '../src/modules/ai/providers/groqRuntime.js';
+import { OPENROUTER_ENDPOINT } from '../src/modules/ai/providers/openRouterProtocol.js';
 import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../src/modules/ai/providers/groqProtocol.js';
 import { restrictedQuestion, restrictedFollowUp } from '../src/modules/ai/rubrics/restricted.js';
 
@@ -212,6 +213,56 @@ describe.skipIf(!ci && !local)('AI shared account on disposable MongoDB replica 
       permitId: row?.permitId, permitNotAfter: row?.permitNotAfter, leaseUntil: row?.leaseUntil,
     })).rejects.toThrow();
   }, 20000);
+
+  it('settles free OpenRouter usage separately and stops on a rate limit without fallback', async () => {
+    const now = Date.now();
+    const modelId = 'example/interviewer:free';
+    const providerSlug = 'example-provider/us';
+    const budget: ProviderBudgetConfig = {
+      ...config({ tpm: 20_000, tpd: 20_000, syntheticTpm: 20_000, syntheticTpd: 20_000 }),
+      provider: 'OPENROUTER',
+    };
+    const cfg = runtimeConfig(budget, now);
+    cfg.evidence.modelId = modelId;
+    cfg.evidence.openRouterProviderSlug = providerSlug;
+    const ledger = await RuntimeProviderBudgetLedger.createReplicaFixture(a, cfg, () => now);
+    const groq = await RuntimeProviderBudgetLedger.createReplicaFixture(a,
+      runtimeConfig({ ...budget, provider: 'GROQ' }, now), () => now);
+    await expect(ledger.admit(async () => input(now, ['USER_TRANSCRIPT']))).rejects.toThrow();
+
+    const settings = { endpoint: OPENROUTER_ENDPOINT, verifiedInputOverheadTokens: 100,
+      protocol: { provider: 'OPENROUTER', modelId, providerSlug, timeoutMs: 5000,
+        maxRequestBytes: 8192, maxResponseBytes: 8192, maxOutputTokens: 512 } };
+    let calls = 0;
+    const transport = vi.fn(async ({ url, body }: { url: string; body: string }) => {
+      expect(url).toBe(OPENROUTER_ENDPOINT);
+      expect(JSON.parse(body)).toMatchObject({ model: modelId, provider: { only: [providerSlug],
+        allow_fallbacks: false, max_price: { prompt: 0, completion: 0, request: 0 } } });
+      const count = await a.db!.collection('openRouterGenerationAttempts')
+        .countDocuments({ accountId: budget.accountId, state: 'SEND_CLAIMED' });
+      expect(count).toBe(1);
+      if (++calls > 1) return new Response(null, { status: 429 });
+      const proposal = restrictedQuestion({ role: 'backend_engineer', track: 'node_ts',
+        topic: 'api_design', difficulty: 'MEDIUM', mode: 'TEXT', durationMinutes: 15 }, 0);
+      return new Response(JSON.stringify({ model: modelId,
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(proposal) } }],
+        usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30, cost: 0 },
+      }));
+    });
+    expect(() => SyntheticProviderRuntime.createReplicaFixture(groq, settings, transport)).toThrow();
+    expect(() => SyntheticProviderRuntime.createReplicaFixture(ledger, { ...settings,
+      protocol: { ...settings.protocol, providerSlug: 'unreviewed' } }, transport)).toThrow();
+    const result = await SyntheticProviderRuntime.createReplicaFixture(ledger, settings, transport).run();
+    expect(result).toMatchObject([
+      { outcome: 'SUCCESS', tokens: 30, outputValidated: true },
+      { outcome: 'AI_RATE_LIMITED', dispatchStarted: true, httpStatus: 429 },
+    ]);
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(await a.db!.collection('generationAttempts').countDocuments({ accountId: budget.accountId })).toBe(0);
+    expect(await a.db!.collection('openRouterProviderUsage').countDocuments({ accountId: budget.accountId, actualTokens: 30 })).toBe(1);
+    expect(await a.db!.collection('openRouterGenerationAttempts')
+      .countDocuments({ accountId: budget.accountId, state: 'UNKNOWN' })).toBe(1);
+  }, 20_000);
 
   it('runs compiled synthetic questions only after durable send claim and settles known usage', async () => {
     const now = Date.now(); const c = runtimeConfig(config({ tpm: 20000, tpd: 20000, syntheticTpm: 20000, syntheticTpd: 20000 }), now);

@@ -14,7 +14,7 @@ export type Purpose =
 /** REPORT remains reserved; EVALUATION is internal Phase 7 only. */
 export type ReservedPurpose = 'REPORT';
 
-export type ProviderId = 'GROQ' | 'CLOUDFLARE' | 'MOCK';
+export type ProviderId = 'GROQ' | 'OPENROUTER' | 'CLOUDFLARE' | 'MOCK';
 
 export type DataClass = 'SYNTHETIC' | 'USER_TRANSCRIPT' | 'USER_DOCUMENT';
 

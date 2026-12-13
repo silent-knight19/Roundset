@@ -246,6 +246,7 @@
       "stage": "implemented",
       "criterion": "Approved Groq model, schema, abort/deadline, no retries beyond policy, durable account-wide admission and settlement",
       "evidence": [
+        "docs/TEST_EVIDENCE/P4-OPENROUTER-SYNTHETIC.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P4-AI-CLOSE-01.md",
         "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",

@@ -8,6 +8,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "ai:openrouter": "node --import tsx src/modules/ai/providers/syntheticBenchmarkCli.ts --openrouter",
     "test:integration": "RUN_LIVE_MONGODB_TESTS=true vitest run tests/identity-live-mongodb.integration.test.ts tests/p2-auth-04a-live-mongodb.integration.test.ts"
   },
   "dependencies": {
