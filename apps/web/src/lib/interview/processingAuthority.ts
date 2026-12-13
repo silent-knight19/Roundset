@@ -50,12 +50,8 @@ export function createDefaultProcessingAuthority(): ProcessingAuthority {
       return body.data ?? null;
     },
     async loadVoiceRuntime(): Promise<VoiceRuntime> {
-      if (import.meta.env.DEV) {
-        const mod = await import('./candidateVoiceRuntime');
-        return mod.candidateVoiceRuntime;
-      }
-      const mod = await import('./browserVoiceRuntime');
-      return mod.browserVoiceRuntime;
+      const mod = await import('./candidateVoiceRuntime');
+      return mod.candidateVoiceRuntime;
     },
   };
 }

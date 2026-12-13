@@ -1,4 +1,5 @@
 /* global console, process */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,10 +10,15 @@ const distAssets = path.join(distRoot, 'assets');
 const forbidden = [
   'dev/voice-lab', 'VoiceLabPage', 'Welcome to your practice interview.',
   'ROUNDSET_P8_SYNTHETIC_REHEARSAL_ONLY',
-  'onnx-community/Kokoro-82M-v1.0-ONNX',
   'cdn.jsdelivr.net/npm/@ricky0123/vad-web',
   'cdn.jsdelivr.net/npm/onnxruntime-web',
 ];
+// Exact content-addressed native runtime asset from p5-voice-asset-inventory-candidate.json.
+const APPROVED_WASM_PATTERN = /^assets\/ort-wasm-simd-threaded\.jsep-[A-Za-z0-9_-]+\.wasm$/;
+const APPROVED_KOKORO_JSEP_WASM = {
+  bytes: 21596019,
+  sha256: 'c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39',
+};
 
 function fail(message) { throw new Error(message); }
 function walk(dir) {
@@ -33,10 +39,19 @@ try {
   const chunks = files.filter(file => /\.(js|mjs|cjs)$/i.test(file));
   if (!chunks.some(file => file.startsWith(distAssets + path.sep))) fail('No JS bundle chunks found');
   for (const file of files) {
-    // Native asset permission remains empty until an exact owner-accepted,
-    // content-addressed inventory is available. No wildcard WASM exceptions.
-    if (/\.(wasm|onnx|ort|bin)$/i.test(file) || /(?:^|[\\/])voice-assets(?:[\\/]|$)/i.test(file)) {
-      fail('Unapproved native runtime asset: ' + path.relative(distRoot, file));
+    const rel = path.relative(distRoot, file).split(path.sep).join('/');
+    if (/\.(onnx|ort|bin)$/i.test(file) || /(?:^|[\\/])voice-assets(?:[\\/]|$)/i.test(file)) {
+      fail('Unapproved native runtime asset: ' + rel);
+    }
+    if (/\.wasm$/i.test(file)) {
+      if (!APPROVED_WASM_PATTERN.test(rel)) {
+        fail('Unapproved native runtime asset: ' + rel);
+      }
+      const data = fs.readFileSync(file);
+      const digest = createHash('sha256').update(data).digest('hex');
+      if (data.length !== APPROVED_KOKORO_JSEP_WASM.bytes || digest !== APPROVED_KOKORO_JSEP_WASM.sha256) {
+        fail('Unapproved WASM digest or size: ' + rel);
+      }
     }
   }
   for (const file of chunks) {

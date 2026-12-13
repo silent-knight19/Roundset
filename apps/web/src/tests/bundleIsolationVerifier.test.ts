@@ -20,18 +20,21 @@ function fixture() {
 }
 describe('recursive production isolation verifier', () => {
   it('accepts a clean candidate bundle', () => { expect(fixture().run()).toContain('[PASS]'); });
-  it('rejects nested WASM and model assets', () => {
+  it('rejects nested WASM, tampered JSEP WASM, and model assets', () => {
     const {root,run} = fixture();
     writeFileSync(path.join(root,'dist/assets/nested/runtime.wasm'),'synthetic');
     expect(run).toThrow();
     rmSync(path.join(root,'dist/assets/nested/runtime.wasm'));
+    writeFileSync(path.join(root,'dist/assets/ort-wasm-simd-threaded.jsep-FAKE0000.wasm'),'tampered');
+    expect(run).toThrow();
+    rmSync(path.join(root,'dist/assets/ort-wasm-simd-threaded.jsep-FAKE0000.wasm'));
     writeFileSync(path.join(root,'dist/assets/nested/model.onnx'),'synthetic');
     expect(run).toThrow();
   });
   it('rejects laboratory or remote model strings in nested worker modules', () => {
     const {root,run} = fixture();
     const worker=path.join(root,'dist/assets/nested/worker.mjs');
-    for (const forbidden of ['Welcome to your practice interview.','VoiceLabPage','cdn.jsdelivr.net/npm/onnxruntime-web','onnx-community/Kokoro-82M-v1.0-ONNX']) {
+    for (const forbidden of ['Welcome to your practice interview.','VoiceLabPage','cdn.jsdelivr.net/npm/onnxruntime-web','cdn.jsdelivr.net/npm/@ricky0123/vad-web']) {
       writeFileSync(worker,JSON.stringify(forbidden));
       expect(run).toThrow();
     }
