@@ -28,6 +28,7 @@ import type { AuthoritativeSourceResolver, AuthoritativeUserInterviewRecord } fr
 import type { SourceDescriptor } from '../ai/contracts.js';
 import { SanitizedAiError } from '../ai/contracts.js';
 import { fixtureProviderAuthority } from './fixtureProviderAuthority.js';
+import { createProcessingProviderAuthority } from '../auth/privacy/processing-grant.service.js';
 import { RestrictedLocalInterviewCapability } from './localCapability.js';
 import { IntegrityService } from '../integrity/service.js';
 import { CodeSnapshotCandidate } from './codeSnapshotCandidate.js';
@@ -89,6 +90,26 @@ export class PersistentInterviewFixture implements InterviewBoundary, Evaluation
     const evaluation = await DurableEvaluationStore.createReplicaFixture(db);
     const controller = new PersistentInterviewFixture(db, store, quota, evaluation, integrity, { ...consent }, null);
     controller.fixtureAuthority = fixtureProviderAuthority(db, ledger.policyVersion, fixturePolicyId);
+    controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(controller.fixtureAuthority), rawConfig, transport);
+    controller.runtimeEvaluation = controller.runtime.evaluationBoundary(evaluation, controller.evaluationPorts());
+    return controller;
+  }
+
+  /** Isolated replica composition backed by ProcessingGrantService (processingConsents)
+   * instead of fixture audit events, exercising the real consent/withdrawal/revision fence. */
+  static async createConsentReplicaFixture(db: Connection, consent: RequiredConsent,
+    ledger: RuntimeProviderBudgetLedger, rawConfig: unknown,
+    transport: Parameters<typeof PrivateGroqQuestionRuntime.createReplicaFixture>[4]) {
+    if (process.env.NODE_ENV !== 'test' || !ledger.fixtureOnly || db.name !== 'roundset_test' ||
+        db.host !== '127.0.0.1' || !db.db || db.readyState !== 1) unavailable();
+    const hello = await db.db.admin().command({ hello: 1 });
+    if (hello.setName !== 'rs0' || !hello.isWritablePrimary || !Array.isArray(hello.hosts) ||
+        hello.hosts.some((h: unknown) => typeof h !== 'string' || !/^(localhost|127\.0\.0\.1):\d+$/.test(h))) unavailable();
+    const store = new InterviewStore(db), quota = new EntitlementService(db), integrity = new IntegrityService(db);
+    await store.initialize(); await quota.initialize(); await integrity.initialize();
+    const evaluation = await DurableEvaluationStore.createReplicaFixture(db);
+    const controller = new PersistentInterviewFixture(db, store, quota, evaluation, integrity, { ...consent }, null);
+    controller.fixtureAuthority = createProcessingProviderAuthority(db, ledger.policyVersion);
     controller.runtime = PrivateGroqQuestionRuntime.createReplicaFixture(db, ledger, controller.questionPorts(controller.fixtureAuthority), rawConfig, transport);
     controller.runtimeEvaluation = controller.runtime.evaluationBoundary(evaluation, controller.evaluationPorts());
     return controller;

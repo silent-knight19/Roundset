@@ -9,6 +9,7 @@ import { HttpError, ServiceUnavailableError } from '../../../core/errors.js';
 import { runAuthTransaction } from '../transaction.js';
 import { replayAuditEvidenceFilter } from '../session/replay-audit-evidence.js';
 import { inventoryPurgeDomains, assertNoUnhandledAccountData } from './purge-domain-guard.js';
+import { getProcessingConsentModel } from './processing-grant.service.js';
 
 const BOOTSTRAP_EVENT = 'initial-admin-bootstrap-v1';
 const majority = { readConcern: { level: 'majority' as const }, readPreference: 'primary' as const };
@@ -96,7 +97,8 @@ export async function purgePendingAccount(connection: Connection, userId: string
   // Do not dispatch even synthetic provider cleanup until all known local
   // account-owned domains are clear. No implicit deletion of later data.
   const domains = await inventoryPurgeDomains(connection);
-  await assertNoUnhandledAccountData(connection, target, domains);
+  const handledDuringPurge = new Set(['processingConsents']);
+  await assertNoUnhandledAccountData(connection, target, domains, undefined, handledDuringPurge);
   const provider = await identities.findOne({ userId: target, provider: 'FIREBASE_GOOGLE' }, { subject: 1 }, majority).exec();
   // Never delete a surviving replay marker before its immutable audit exists.
   const replayMarkers = await sessions.find({ userId: target, status: 'REVOKED', revokedReason: 'SESSION_REPLAY_DETECTED' },
@@ -134,7 +136,7 @@ export async function purgePendingAccount(connection: Connection, userId: string
         emailNormalized: email, identityVersion: user.identityVersion, sessionEpoch: user.sessionEpoch }, null, { session }).exec();
       const actual = await identities.findOne({ userId: target, provider: 'FIREBASE_GOOGLE' }, { subject: 1 }, { session }).exec();
       if (!current || actual?.subject !== provider.subject) throw conflict();
-      await assertNoUnhandledAccountData(connection, target, domains, session);
+      await assertNoUnhandledAccountData(connection, target, domains, session, handledDuringPurge);
       if (await audit.exists(cleanupFailure).session(session).exec()) throw quarantined();
       const intent = await audit.findOne(intentFilter, { requestId: 1 }, { session }).exec();
       if (intent) {
@@ -179,7 +181,7 @@ export async function purgePendingAccount(connection: Connection, userId: string
     const current = await users.findOne({ _id: target, accountStatus: 'PENDING_DELETION', emailNormalized: email,
       identityVersion: user.identityVersion, sessionEpoch: user.sessionEpoch }, null, { session }).exec();
     if (!current) throw conflict();
-    await assertNoUnhandledAccountData(connection, target, finalDomains, session);
+    await assertNoUnhandledAccountData(connection, target, finalDomains, session, handledDuringPurge);
     const actualProvider = await identities.findOne({ userId: target, provider: 'FIREBASE_GOOGLE' }, { subject: 1 }, { session }).exec();
     if (actualProvider?.subject !== provider?.subject) throw conflict();
     if (actualProvider) {
@@ -206,6 +208,9 @@ export async function purgePendingAccount(connection: Connection, userId: string
     await getReauthTicketModel(connection).deleteMany({ userId: target }, { session }).exec();
     await getPendingRegistrationModel(connection).deleteMany({ emailNormalized: email }, { session }).exec();
     await getRegistrationAllowlistModel(connection).deleteMany({ emailNormalized: email }, { session }).exec();
+    await getProcessingConsentModel(connection).deleteMany({ userId: target }, { session }).exec();
+    // Verify all scoped domains including processingConsents are now clear before finalizing purge.
+    await assertNoUnhandledAccountData(connection, target, finalDomains, session);
     const changed = await users.updateOne({ _id: target, accountStatus: 'PENDING_DELETION', identityVersion: user.identityVersion },
       { $set: { accountStatus: 'DELETED', displayName: 'Deleted account', preferences: {} },
         $unset: { emailNormalized: 1, emailVerifiedAt: 1, phoneE164: 1, phoneVerifiedAt: 1 },
