@@ -1,7 +1,7 @@
 /* global console, process, fetch, WebSocket, URL, setTimeout */
 import { createServer } from 'node:http';
-import { readFileSync, existsSync, statSync, mkdtempSync, rmSync } from 'node:fs';
-import { join, extname, resolve, dirname } from 'node:path';
+import { readFileSync, existsSync, statSync, realpathSync, mkdtempSync, rmSync } from 'node:fs';
+import { join, extname, resolve, dirname, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,12 @@ const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(WEB_ROOT, 'dist');
 const CHROME_BIN = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
+const requireLocalVoice = process.argv.includes('--require-local-voice');
+if (process.argv.slice(2).some(arg => arg !== '--require-local-voice')) {
+  throw new Error('Usage: p5-built-chrome-verify.mjs [--require-local-voice]');
+}
+const voiceAssetRoot = process.env.ROUNDSET_VOICE_ASSET_DIR
+  ? realpathSync(process.env.ROUNDSET_VOICE_ASSET_DIR) : null;
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -34,21 +40,28 @@ const startedAtMs = Date.now();
 const startedAt = new Date(startedAtMs).toISOString();
 const effectiveDeadlineAt = new Date(startedAtMs + 900_000).toISOString();
 let finalizeCount = 0;
+let advanceCount = 0;
 
-function makeSnapshot(index) {
+function snapshotFields() {
+  return {
+    interviewId,
+    status: 'ACTIVE',
+    version: finalizeCount + advanceCount + 1,
+    publicSequence: finalizeCount + advanceCount + 1,
+    serverNow: new Date().toISOString(),
+    startedAt,
+    effectiveDeadlineAt,
+  };
+}
+
+function makeSnapshot() {
   const qs = [
     { questionId: 'q1', turnId: 't1', type: 'CONCEPTUAL', text: 'Explain idempotency in HTTP APIs.' },
     { questionId: 'q2', turnId: 't2', type: 'CONCEPTUAL', text: 'How do you handle transaction retries?' },
   ];
   return {
-    interviewId,
-    status: 'ACTIVE',
-    version: index + 1,
-    publicSequence: index + 1,
-    serverNow: new Date().toISOString(),
-    startedAt,
-    effectiveDeadlineAt,
-    currentQuestion: qs[index] || null,
+    ...snapshotFields(),
+    currentQuestion: finalizeCount > advanceCount ? null : qs[advanceCount] ?? null,
   };
 }
 
@@ -96,10 +109,15 @@ const server = createServer((req, res) => {
         });
       }
       if (p === '/api/v1/interviews' && req.method === 'GET') {
-        return json(200, { items: [makeSnapshot(finalizeCount)], nextCursor: null });
+        return json(200, { items: [{
+          ...snapshotFields(),
+          config: { role: 'backend_engineer', track: 'node_ts', topic: 'api_design',
+            difficulty: 'MEDIUM', mode: requireLocalVoice ? 'VOICE' : 'TEXT', durationMinutes: 15 },
+          createdAt: startedAt, overallScore: null,
+        }], nextCursor: null });
       }
       if (p === `/api/v1/interviews/${interviewId}` && req.method === 'GET') {
-        return json(200, makeSnapshot(finalizeCount));
+        return json(200, makeSnapshot());
       }
       if (p === `/api/v1/interviews/${interviewId}/integrity`) {
         return json(200, {
@@ -122,21 +140,33 @@ const server = createServer((req, res) => {
             committedOutcome: 'ANSWER_FINALIZED',
             committedAt: new Date().toISOString(),
           },
-          interview: makeSnapshot(finalizeCount),
+          interview: makeSnapshot(),
         });
       }
       if (p.endsWith('/advance') && req.method === 'POST') {
+        if (finalizeCount !== advanceCount + 1) { res.writeHead(409); res.end(); return; }
+        advanceCount++;
         return json(200, {
           operationReceipt: {
             operationId: `op-adv-${finalizeCount}`,
             committedOutcome: 'NEXT_QUESTION_COMMITTED',
             committedAt: new Date().toISOString(),
           },
-          interview: makeSnapshot(finalizeCount),
+          interview: makeSnapshot(),
         });
       }
       res.writeHead(404); res.end();
     });
+    return;
+  }
+  if (p.startsWith('/voice-assets/v1/')) {
+    const relativeAsset = p.slice('/voice-assets/v1/'.length);
+    const asset = voiceAssetRoot && resolve(voiceAssetRoot, relativeAsset);
+    if (requireLocalVoice && asset && asset.startsWith(voiceAssetRoot + sep) &&
+        existsSync(asset) && statSync(asset).isFile() && realpathSync(asset) === asset) {
+      return serveFile(res, asset);
+    }
+    res.writeHead(404); res.end();
     return;
   }
   const clean = p === '/' ? '/index.html' : p;
@@ -159,16 +189,16 @@ const chrome = spawn(CHROME_BIN, [
   '--no-first-run',
   '--no-default-browser-check',
   '--autoplay-policy=no-user-gesture-required',
-  `http://127.0.0.1:${port}/interview/${interviewId}`,
+  'about:blank',
 ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
 let wsEndpoint = '';
+let browserStartupError;
+chrome.on('error', error => { browserStartupError = error; });
 chrome.stderr.on('data', chunk => {
   const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(chunk.toString());
   if (m) wsEndpoint = m[1];
 });
-for (let i = 0; i < 50 && !wsEndpoint; i++) await new Promise(r => setTimeout(r, 100));
-if (!wsEndpoint) throw new Error('Chrome failed to start');
 
 async function runCdp(wsUrl) {
   const ws = new WebSocket(wsUrl);
@@ -199,6 +229,10 @@ async function runCdp(wsUrl) {
 }
 
 try {
+  for (let i = 0; i < 100 && !wsEndpoint && !browserStartupError && chrome.exitCode === null; i++) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  if (!wsEndpoint) throw browserStartupError ?? new Error('Chrome failed to start');
   const listUrl = wsEndpoint.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '/json/list');
   const targets = await (await fetch(listUrl)).json();
   const pageTarget = targets.find(t => t.type === 'page');
@@ -206,34 +240,63 @@ try {
   await cdp.send('Page.enable');
   await cdp.send('Network.enable');
   await cdp.send('Runtime.enable');
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    window.roundsetVoiceEvidence = { blobPlaybackStarted: false, blockedExternalConnections: 0 };
+    document.addEventListener('securitypolicyviolation', event => {
+      if (event.effectiveDirective === 'connect-src' && /^https?:/.test(event.blockedURI) &&
+          new URL(event.blockedURI).origin !== location.origin)
+        window.roundsetVoiceEvidence.blockedExternalConnections++;
+    });
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if ((this.currentSrc || this.src).startsWith('blob:')) {
+        this.addEventListener('playing', () => { window.roundsetVoiceEvidence.blobPlaybackStarted = true; }, { once: true });
+      }
+      return play.call(this);
+    };
+  })()` });
+  const origin = `http://127.0.0.1:${port}`;
+  await cdp.send('Page.navigate', { url: `${origin}/interview/${interviewId}` });
 
-  await new Promise(r => setTimeout(r, 1500));
+  async function waitFor(expression, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await cdp.evalJs(expression)) return true;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return false;
+  }
+  await waitFor(`document.body?.innerText.includes('Explain idempotency in HTTP APIs.')`, 10_000);
 
   const initialText = await cdp.evalJs(`document.body.innerText`);
   if (!initialText.includes('Explain idempotency in HTTP APIs.')) {
     throw new Error('Built interview page did not render Q1: ' + initialText.slice(0, 300));
   }
 
-  // Click "Open voice workspace"
-  const opened = await cdp.evalJs(`(() => {
-    const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Open voice workspace'));
+  const click = (label) => cdp.evalJs(`(() => {
+    const btn = Array.from(document.querySelectorAll('button')).find(
+      button => button.textContent?.trim() === ${JSON.stringify(label)});
     if (!btn || btn.disabled) return false;
     btn.click();
     return true;
   })()`);
-  await new Promise(r => setTimeout(r, 500));
-
-  // Click "Start voice session" if shown, otherwise verify typed fallback in InterviewSession
-  const voiceStarted = await cdp.evalJs(`(() => {
-    const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Start voice session'));
-    if (!btn) return false;
-    btn.click();
-    return true;
-  })()`);
-  await new Promise(r => setTimeout(r, 800));
+  const waitForButton = (label, timeoutMs) => waitFor(
+    `[...document.querySelectorAll('button')].some(button =>
+      button.textContent?.trim() === ${JSON.stringify(label)} && !button.disabled)`, timeoutMs);
+  const opened = requireLocalVoice && await waitForButton('Open voice workspace', 5_000) && await click('Open voice workspace');
+  const voiceStarted = opened && await waitForButton('Enable voice', 5_000) && await click('Enable voice');
+  if (voiceStarted) {
+    await waitFor(`window.roundsetVoiceEvidence.blobPlaybackStarted ||
+      [...document.querySelectorAll('[role=status]')].some(element =>
+        /Your turn|Voice requires recovery|Voice stopped/.test(element.innerText))`, 90_000);
+  }
+  const playback = voiceStarted && await cdp.evalJs(`window.roundsetVoiceEvidence.blobPlaybackStarted`);
+  if (playback) {
+    await waitFor(`!!document.querySelector('textarea:not([disabled])')`, 20_000);
+  }
 
   // Type/edit answer and explicitly submit (either in voice workspace or typed session)
-  const submitted = await cdp.evalJs(`(() => {
+  const submitted = requireLocalVoice && !playback ? { ok: false, reason: 'Local voice playback not observed' } : await cdp.evalJs(`(() => {
     const ta = document.querySelector('textarea');
     if (!ta) return { ok: false, reason: 'no textarea' };
     const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
@@ -245,27 +308,48 @@ try {
     btn.click();
     return { ok: true, buttonText: btn.textContent?.trim() };
   })()`);
-  await new Promise(r => setTimeout(r, 800));
+  if (submitted.ok && !requireLocalVoice) {
+    // The typed workspace exposes a separate advance action.
+    await waitForButton('Next question', 5_000);
+    await click('Next question');
+  }
+  if (submitted.ok) await waitFor(`document.body.innerText.includes('How do you handle transaction retries?')`, 10_000);
 
   const afterSubmitText = await cdp.evalJs(`document.body.innerText`);
   const responses = cdp.events
     .filter(e => e.method === 'Network.responseReceived')
     .map(e => ({ url: e.params.response.url, status: e.params.response.status }));
-  const externalResponses = responses.filter(r => !r.url.startsWith(`http://127.0.0.1:${port}/`) && !r.url.startsWith('data:') && !r.url.startsWith('blob:'));
-
-  console.log(JSON.stringify({
+  const successfulAssetPaths = new Set(responses.filter(response =>
+    response.status === 200 && response.url.startsWith(origin + '/voice-assets/v1/'))
+    .map(response => new URL(response.url).pathname));
+  const externalAttempts = cdp.events.filter(event => {
+    if (event.method !== 'Network.requestWillBeSent') return false;
+    const url = new URL(event.params.request.url);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin !== origin;
+  });
+  const blockedExternalConnections = await cdp.evalJs(`window.roundsetVoiceEvidence.blockedExternalConnections`);
+  const localVoiceObserved = [...successfulAssetPaths].some(path => path.endsWith('/voices/af_heart.bin'));
+  const vadModelObserved = successfulAssetPaths.has('/voice-assets/v1/vad/silero_vad_v6.onnx');
+  const vadRuntimeObserved = [...successfulAssetPaths].some(path => path.includes('/ort/vad/') && path.endsWith('.wasm'));
+  const report = {
+    check: requireLocalVoice ? 'local-voice' : 'typed',
     q1Rendered: initialText.includes('Explain idempotency in HTTP APIs.'),
     integrityMonitoringActive: initialText.includes('Monitoring active.'),
     openedVoiceWorkspace: opened,
     voiceStarted,
-    submitted,
-    finalizeCount,
+    localBlobPlaybackObserved: playback,
+    localVoiceObserved, vadModelObserved, vadRuntimeObserved,
+    submitted, finalizeCount, advanceCount,
     q2RenderedAfterSubmit: afterSubmitText.includes('How do you handle transaction retries?'),
-    externalResponsesCount: externalResponses.length,
-  }, null, 2));
+    externalRequestAttempts: externalAttempts.length,
+    blockedExternalConnections,
+  };
+  console.log(JSON.stringify(report, null, 2));
 
   cdp.ws.close();
-  if (finalizeCount !== 1 || !afterSubmitText.includes('How do you handle transaction retries?')) {
+  if (!report.submitted.ok || finalizeCount !== 1 || advanceCount !== 1 || !report.q2RenderedAfterSubmit ||
+      report.externalRequestAttempts !== 0 || blockedExternalConnections !== 0 ||
+      (requireLocalVoice && (!opened || !voiceStarted || !playback || !localVoiceObserved || !vadModelObserved || !vadRuntimeObserved))) {
     process.exitCode = 1;
   }
 } catch (err) {

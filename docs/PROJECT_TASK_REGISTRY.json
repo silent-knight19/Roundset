@@ -335,6 +335,7 @@
       "stage": "implemented",
       "criterion": "Kokoro local WebGPU/WASM, Silero and browser recognition adapters, pinned verified assets and lifecycle; no cloud TTS",
       "evidence": [
+        "docs/TEST_EVIDENCE/P5-BUILT-VOICE-GATE.md",
         "docs/TEST_EVIDENCE/P5-VOICE-04.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
@@ -352,6 +353,7 @@
       "stage": "implemented",
       "criterion": "Natural automatic end-of-turn and interruption, stable transcript, explicit correction and typed fallback, stale operation cancellation, device cleanup",
       "evidence": [
+        "docs/TEST_EVIDENCE/P5-BUILT-VOICE-GATE.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P5-VOICE-03.md",
         "docs/TEST_EVIDENCE/P5-BROWSER-TURN-LIFECYCLE.md",
@@ -617,6 +619,7 @@
       "stage": "partial",
       "criterion": "Real 15/30/60 min authorized journeys, fault recovery, latency/memory, browser/device and accessibility, responsive loading/error UX, bundle performance",
       "evidence": [
+        "docs/TEST_EVIDENCE/P5-BUILT-VOICE-GATE.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
