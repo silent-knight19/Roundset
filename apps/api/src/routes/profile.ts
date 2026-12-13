@@ -8,7 +8,9 @@ import {
   DeleteAccountRequestSchema, DeleteAccountResponseSchema,
   AccountExportDescriptorResponseSchema, AccountExportPageResponseSchema,
   AccountOperationReserveSchema, AccountOperationStatusResponseSchema,
+  GetProcessingGrantResponseSchema, PostProcessingConsentRequestSchema, PostProcessingConsentResponseSchema,
 } from '@roundset/contracts';
+import { ProcessingGrantService, type ProcessingCapabilities } from '../modules/auth/privacy/processing-grant.service.js';
 import { JSON_BODY_LIMIT_BYTES } from '../core/security.js';
 import { HttpError, InvalidInputError, ServiceUnavailableError } from '../core/errors.js';
 import { getRequestId } from '../core/request-id.js';
@@ -25,6 +27,8 @@ export function createProfileRouter(options: {
   allowedOrigin: string; isProduction: boolean; admission: InProcessFloodShedder;
   policy: { id: string; version: string }; services?: StepUpRouteServices;
   restrictedGoogleAuthenticate?: (raw: string | undefined) => Promise<AccessTokenPayload>;
+  processingGrant?: ProcessingGrantService;
+  processingCapabilities?: ProcessingCapabilities;
 }): Router {
   const router = Router();
   const origin = createOriginAndFetchMetadataMiddleware(options.allowedOrigin);
@@ -48,7 +52,9 @@ export function createProfileRouter(options: {
         const input = schema.safeParse(method === 'get' || method === 'delete' ? {} : req.body);
         if (!input.success) throw new InvalidInputError('Invalid profile request');
         if ((options.restrictedGoogleAuthenticate && !(method === 'get' && path === '/me') &&
-            !(method === 'post' && path === '/me/consent')) || options.isProduction || !options.services || active >= 4) throw new ServiceUnavailableError('Profile operations unavailable');
+            !(method === 'post' && path === '/me/consent') &&
+            !(method === 'get' && path === '/me/processing-grant') &&
+            !(method === 'post' && path === '/me/processing-consent')) || options.isProduction || !options.services || active >= 4) throw new ServiceUnavailableError('Profile operations unavailable');
         active++;
         try {
           await options.services.assertReady();
@@ -76,6 +82,23 @@ export function createProfileRouter(options: {
   route('post', '/me/consent', PostConsentRequestSchema, async (service, claims, body, req, res) => {
     const m = meta(req, res);
     res.json(PostConsentResponseSchema.parse({ data: await service.acceptConsent(claims, body.consentVersion, options.policy, m.requestId, accountOperationId(req)), meta: m }));
+  });
+  const grantCapabilities: ProcessingCapabilities = options.processingCapabilities ?? {
+    interview: false, evaluation: false, browserSpeechRecognition: false,
+  };
+  const grantPolicy = { policyId: options.policy.id, version: options.policy.version };
+  route('get', '/me/processing-grant', empty, async (_service, claims, _body, req, res) => {
+    if (!options.processingGrant) throw new ServiceUnavailableError('Processing grant service unavailable');
+    const projection = await options.processingGrant.getProcessingGrant(claims, grantPolicy, grantCapabilities);
+    res.json(GetProcessingGrantResponseSchema.parse({ data: projection, meta: meta(req, res) }));
+  });
+  route('post', '/me/processing-consent', PostProcessingConsentRequestSchema, async (_service, claims, body, req, res) => {
+    if (!options.processingGrant) throw new ServiceUnavailableError('Processing grant service unavailable');
+    const m = meta(req, res);
+    const projection = await options.processingGrant.updateProcessingConsent(
+      claims, grantPolicy, grantCapabilities, body, m.requestId,
+    );
+    res.json(PostProcessingConsentResponseSchema.parse({ data: projection, meta: m }));
   });
   route('get', '/me/data-export', empty, async (service, claims, _body, req, res) => {
     res.json(DataExportResponseSchema.parse({ data: await service.exportData(claims, extractTrustedClientIp(req)), meta: meta(req, res) }));

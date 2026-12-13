@@ -199,7 +199,8 @@
         "docs/TEST_EVIDENCE/P2-AUTH-EXPORT-01.md",
         "docs/TEST_EVIDENCE/P2-FE-04-R1.md",
         "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md"
       ],
       "blocker": "Independent acceptance & live external provider/Atlas IP verification (Approved immutable consent text, Firebase deletion settlement and P11 cross-domain privacy lifecycle outstanding)"
     },
@@ -335,7 +336,8 @@
         "docs/TEST_EVIDENCE/P5-VOICE-04.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md"
       ],
       "blocker": "Independent acceptance & live external provider/Atlas IP verification (Historical pinned CPU asset inventory verified; current browser asset/cache/egress and license approval outstanding)"
     },
@@ -349,7 +351,8 @@
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P5-VOICE-03.md",
         "docs/TEST_EVIDENCE/P5-BROWSER-TURN-LIFECYCLE.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md"
       ],
       "blocker": "Default server-backed processing grant, real Chrome mic/echo and automatic interruption, and independent acceptance outstanding; browser fallback shares recognition recovery and explicit submission"
     },

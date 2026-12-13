@@ -38,6 +38,7 @@ import { RuntimeProviderBudgetLedger } from './modules/ai/budget/ledger.js';
 import { createBillingRouter, type BillingRouteServices } from './routes/billing.js';
 import { createAdminRouter, type AdminRouteServices } from './routes/admin.js';
 import { createCoachingRouter, type CoachingRouteServices } from './routes/coaching.js';
+import type { ProcessingCapabilities, ProcessingGrantService } from './modules/auth/privacy/processing-grant.service.js';
 
 export interface CreateAppOptions {
   env?: AppConfig;
@@ -48,6 +49,8 @@ export interface CreateAppOptions {
   passwordAuth?: PasswordAuthRouteServices;
   googleAuth?: GoogleAuthRouteServices;
   stepUp?: StepUpRouteServices;
+  processingGrant?: ProcessingGrantService;
+  processingCapabilities?: ProcessingCapabilities;
   phone?: PhoneRouteServices;
   entitlements?: EntitlementRouteServices;
   phase3Candidate?: Phase3RouteServices;
@@ -155,6 +158,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     policy: { id: config.POLICY_ID, version: config.POLICY_CONSENT_VERSION },
     restrictedGoogleAuthenticate: local?.authenticate,
     services: options.stepUp,
+    processingGrant: options.processingGrant,
+    processingCapabilities: options.processingCapabilities,
   }));
 
   app.use('/api/v1/auth', createPhoneRouter({

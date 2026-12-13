@@ -1,6 +1,14 @@
 import { KokoroTTS } from 'kokoro-js';
+import { env } from '@huggingface/transformers';
 
 export type KokoroDevice = 'webgpu' | 'wasm';
+
+export interface KokoroInitOptions {
+  modelId?: string;
+  localModelPath?: string;
+  wasmPaths?: string;
+  allowRemoteModels?: boolean;
+}
 
 export interface TTSOutput {
   blob: Blob;
@@ -27,7 +35,7 @@ export function getActiveKokoroDevice(): string {
   return activeDevice;
 }
 
-export async function initializeKokoro(): Promise<{
+export async function initializeKokoro(options?: KokoroInitOptions): Promise<{
   tts: KokoroTTS;
   device: KokoroDevice;
 }> {
@@ -39,6 +47,16 @@ export async function initializeKokoro(): Promise<{
     return initializingPromise;
   }
 
+  if (options?.allowRemoteModels === false) {
+    env.allowRemoteModels = false;
+    env.allowLocalModels = true;
+    if (options.localModelPath) env.localModelPath = options.localModelPath;
+    if (options.wasmPaths && env.backends?.onnx?.wasm) {
+      env.backends.onnx.wasm.wasmPaths = options.wasmPaths;
+    }
+  }
+  const modelId = options?.modelId ?? (import.meta.env.DEV ? 'onnx-community/Kokoro-82M-v1.0-ONNX' : '/voice-assets/v1/kokoro');
+
   initializingPromise = (async () => {
     const hasWebGPU =
       typeof navigator !== 'undefined' &&
@@ -47,7 +65,7 @@ export async function initializeKokoro(): Promise<{
     if (hasWebGPU) {
       try {
         const tts = await KokoroTTS.from_pretrained(
-          'onnx-community/Kokoro-82M-v1.0-ONNX',
+          modelId,
           {
             device: 'webgpu',
             dtype: 'fp32',
@@ -62,7 +80,7 @@ export async function initializeKokoro(): Promise<{
     }
 
     const tts = await KokoroTTS.from_pretrained(
-      'onnx-community/Kokoro-82M-v1.0-ONNX',
+      modelId,
       {
         device: 'wasm',
         dtype: 'q8',

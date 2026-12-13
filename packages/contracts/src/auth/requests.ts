@@ -188,6 +188,16 @@ export const PostConsentRequestSchema = z
   .strict();
 export type PostConsentRequest = z.infer<typeof PostConsentRequestSchema>;
 
+export const PostProcessingConsentRequestSchema = z
+  .object({
+    scope: z.enum(['AI_PROCESSING', 'BROWSER_SPEECH']),
+    action: z.enum(['ACCEPT', 'WITHDRAW']),
+    policyId: z.string().min(1).max(128).optional(),
+    policyVersion: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type PostProcessingConsentRequest = z.infer<typeof PostProcessingConsentRequestSchema>;
+
 export const DeleteAccountRequestSchema = z
   .object({
     reauthTicket: z.string().min(1, 'reauthTicket is required'),
