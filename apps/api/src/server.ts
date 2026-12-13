@@ -31,6 +31,7 @@ import { PersonalizationTextCandidate } from './modules/personalization/textCand
 import { SandboxBillingService } from './modules/billing/service.js';
 import { AdminService } from './modules/admin/service.js';
 import { CoachingAndMultiRoundService } from './modules/coaching/service.js';
+import { ProcessingGrantService } from './modules/auth/privacy/processing-grant.service.js';
 import { createInterviewRouter } from './routes/interviews.js';
 import { createReportCandidateRouter } from './routes/reportCandidate.js';
 import { createCodeCandidateRouter } from './routes/codeCandidate.js';
@@ -209,6 +210,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     googleAuth,
     stepUp: local ? { service: local.profile, assertReady: local.assertReady } :
       passwordAuth && stepUp ? { service: stepUp, assertReady: passwordAuth.assertReady } : undefined,
+    processingGrant: (local || (passwordAuth && stepUp)) ? new ProcessingGrantService(mongoose.connection) : undefined,
     interviewLocal: local,
     runtimeRouter,
     entitlements: local ? { assertReady: local.assertReady, authenticate: local.authenticate, lookup: local.lookup, lookupV2: localQuota?.lookupV2.bind(localQuota) } :

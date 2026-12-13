@@ -29,13 +29,14 @@ export function approvedProcessingText(policyId: string, version: string): strin
 }
 
 /**
- * Default runtime ProcessingAuthority backed by the authenticated account profile
- * and server-recorded privacy consent, with lazy-loaded local voice runtime.
+ * Default runtime ProcessingAuthority backed by the server-issued,
+ * session-bound processing grant endpoint. Account profile alone never grants
+ * private-AI or browser-speech processing.
  */
 export function createDefaultProcessingAuthority(): ProcessingAuthority {
   return {
     async read({ bearer, signal }): Promise<ProcessingProjection | null> {
-      const resp = await fetch('/api/v1/account/profile', {
+      const resp = await fetch('/api/v1/me/processing-grant', {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${bearer}`,
@@ -45,38 +46,8 @@ export function createDefaultProcessingAuthority(): ProcessingAuthority {
         signal,
       });
       if (!resp.ok) return null;
-      const body = (await resp.json()) as {
-        data?: {
-          userId?: string;
-          sessionId?: string;
-          activePolicyId?: string;
-          activeConsentVersion?: string;
-          consentAcceptedAt?: string | null;
-        };
-      };
-      const d = body.data;
-      if (!d?.userId || !d?.activePolicyId || !d?.activeConsentVersion) return null;
-      const nowIso = new Date().toISOString();
-      const validUntilIso = new Date(Date.now() + 30_000).toISOString();
-      return {
-        version: 1,
-        userId: d.userId,
-        sessionId: d.sessionId ?? '',
-        serverNow: nowIso,
-        validUntil: validUntilIso,
-        policyId: d.activePolicyId,
-        policyVersion: d.activeConsentVersion,
-        consent: {
-          policyId: d.activePolicyId,
-          policyVersion: d.activeConsentVersion,
-          accepted: Boolean(d.consentAcceptedAt),
-        },
-        availability: {
-          interview: Boolean(d.consentAcceptedAt),
-          evaluation: Boolean(d.consentAcceptedAt),
-          browserSpeechRecognition: Boolean(d.consentAcceptedAt),
-        },
-      };
+      const body = (await resp.json()) as { data?: ProcessingProjection };
+      return body.data ?? null;
     },
     async loadVoiceRuntime(): Promise<VoiceRuntime> {
       if (import.meta.env.DEV) {

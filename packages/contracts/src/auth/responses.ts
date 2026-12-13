@@ -229,3 +229,39 @@ export const AccountExportPageSchema = z.object({
 });
 export type AccountExportPage = z.infer<typeof AccountExportPageSchema>;
 export const AccountExportPageResponseSchema = z.object({ data: AccountExportPageSchema, meta: ResponseMetaSchema });
+
+export const ProcessingGrantProjectionSchema = z
+  .object({
+    version: z.literal(1),
+    userId: z.string().min(1),
+    sessionId: z.string().min(1),
+    serverNow: z.string().datetime(),
+    validUntil: z.string().datetime(),
+    policyId: z.string().min(1),
+    policyVersion: z.string().min(1),
+    consent: z
+      .object({
+        policyId: z.string().min(1),
+        policyVersion: z.string().min(1),
+        accepted: z.boolean(),
+      })
+      .strict(),
+    availability: z
+      .object({
+        interview: z.boolean(),
+        evaluation: z.boolean(),
+        browserSpeechRecognition: z.boolean(),
+      })
+      .strict(),
+  })
+  .strict();
+export type ProcessingGrantProjection = z.infer<typeof ProcessingGrantProjectionSchema>;
+
+export const GetProcessingGrantResponseSchema = z.object({
+  data: ProcessingGrantProjectionSchema,
+  meta: ResponseMetaSchema,
+});
+export type GetProcessingGrantResponse = z.infer<typeof GetProcessingGrantResponseSchema>;
+
+export const PostProcessingConsentResponseSchema = GetProcessingGrantResponseSchema;
+export type PostProcessingConsentResponse = z.infer<typeof PostProcessingConsentResponseSchema>;
