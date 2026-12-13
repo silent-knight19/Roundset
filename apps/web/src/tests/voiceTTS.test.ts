@@ -197,15 +197,27 @@ describe('Kokoro TTS Adapter (Local Speech Synthesis)', () => {
     expect(mockPause).toHaveBeenCalled();
   });
 
-  it('pre-caches same-origin voice .bin in kokoro-voices without remote fetch when allowRemoteModels is false', async () => {
+  it('pre-caches same-origin voice .bin in kokoro-voices after verifying size and SHA-256, and replaces corrupt cache entries', async () => {
     vi.stubGlobal('navigator', {});
     vi.mocked(KokoroTTS.from_pretrained).mockResolvedValue(mockTTSInstance as unknown as KokoroTTS);
+    const validBytes = new Uint8Array(522240);
+    // Stub crypto.subtle.digest to return the pinned SHA-256 for validBytes (522240 bytes) and mismatch for corruptBytes
+    const expectedHex = 'd583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b';
+    const expectedDigest = new Uint8Array(expectedHex.match(/.{2}/g)!.map(h => parseInt(h, 16))).buffer;
+    const wrongDigest = new Uint8Array(32).buffer;
+    vi.stubGlobal('crypto', {
+      subtle: {
+        digest: vi.fn().mockImplementation(async (_alg: string, buf: ArrayBuffer) =>
+          buf.byteLength === 522240 ? expectedDigest : wrongDigest),
+      },
+    });
     const put = vi.fn().mockResolvedValue(undefined);
-    const match = vi.fn().mockResolvedValue(undefined);
-    vi.stubGlobal('caches', { open: vi.fn().mockResolvedValue({ match, put }) });
+    const del = vi.fn().mockResolvedValue(true);
+    const match = vi.fn().mockResolvedValueOnce(new Response(new Uint8Array([9, 9, 9]).buffer));
+    vi.stubGlobal('caches', { open: vi.fn().mockResolvedValue({ match, put, delete: del }) });
     const fetchSpy = vi.fn().mockResolvedValue({
       ok: true,
-      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+      arrayBuffer: async () => validBytes.buffer,
     });
     vi.stubGlobal('fetch', fetchSpy);
 
@@ -217,9 +229,12 @@ describe('Kokoro TTS Adapter (Local Speech Synthesis)', () => {
     });
     await synthesizeKokoro('Hello', 'af_heart');
 
+    expect(del).toHaveBeenCalledWith(
+      'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin',
+    );
     expect(fetchSpy).toHaveBeenCalledWith(
       '/voice-assets/v1/kokoro/onnx-community/Kokoro-82M-v1.0-ONNX/voices/af_heart.bin',
-      expect.any(Object),
+      expect.objectContaining({ cache: 'no-store' }),
     );
     expect(put).toHaveBeenCalledWith(
       'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin',
@@ -228,11 +243,34 @@ describe('Kokoro TTS Adapter (Local Speech Synthesis)', () => {
     expect(mockTTSInstance.generate).toHaveBeenCalledWith('Hello', { voice: 'af_heart' });
   });
 
-  it('fails cleanly on missing local voice .bin before calling Kokoro generate', async () => {
+  it('rejects corrupt fetched voice .bin without caching or calling Kokoro generate', async () => {
+    vi.stubGlobal('navigator', {});
+    vi.mocked(KokoroTTS.from_pretrained).mockResolvedValue(mockTTSInstance as unknown as KokoroTTS);
+    const put = vi.fn();
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockResolvedValue({ match: vi.fn().mockResolvedValue(undefined), put, delete: vi.fn() }),
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      arrayBuffer: async () => new Uint8Array(100).buffer,
+    }));
+
+    await initializeKokoro({
+      modelId: 'onnx-community/Kokoro-82M-v1.0-ONNX',
+      localModelPath: '/voice-assets/v1/kokoro/',
+      wasmPaths: '/voice-assets/v1/ort/kokoro/',
+      allowRemoteModels: false,
+    });
+    await expect(synthesizeKokoro('Hello', 'af_heart')).rejects.toThrow('Corrupt local voice asset: af_heart');
+    expect(put).not.toHaveBeenCalled();
+    expect(mockTTSInstance.generate).not.toHaveBeenCalled();
+  });
+
+  it('fails cleanly on missing/unapproved local voice .bin before calling Kokoro generate', async () => {
     vi.stubGlobal('navigator', {});
     vi.mocked(KokoroTTS.from_pretrained).mockResolvedValue(mockTTSInstance as unknown as KokoroTTS);
     vi.stubGlobal('caches', {
-      open: vi.fn().mockResolvedValue({ match: vi.fn().mockResolvedValue(undefined), put: vi.fn() }),
+      open: vi.fn().mockResolvedValue({ match: vi.fn().mockResolvedValue(undefined), put: vi.fn(), delete: vi.fn() }),
     });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }));
 
@@ -242,7 +280,7 @@ describe('Kokoro TTS Adapter (Local Speech Synthesis)', () => {
       wasmPaths: '/voice-assets/v1/ort/kokoro/',
       allowRemoteModels: false,
     });
-    await expect(synthesizeKokoro('Hello', 'af_heart')).rejects.toThrow('Missing local voice asset: af_heart');
+    await expect(synthesizeKokoro('Hello', 'unapproved_voice')).rejects.toThrow('Missing local voice asset: unapproved_voice');
     expect(mockTTSInstance.generate).not.toHaveBeenCalled();
   });
 });

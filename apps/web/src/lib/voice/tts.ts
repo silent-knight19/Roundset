@@ -31,23 +31,60 @@ let synthesisBusy = false;
 let selfHostedConfig: { localModelPath: string; modelId: string } | null = null;
 const cancelledPlayers = new WeakSet<HTMLAudioElement>();
 
+const APPROVED_VOICE_FILES: Readonly<Record<string, { bytes: number; sha256: string }>> = {
+  af_bella: {
+    bytes: 522240,
+    sha256: 'f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b',
+  },
+  af_heart: {
+    bytes: 522240,
+    sha256: 'd583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b',
+  },
+  am_michael: {
+    bytes: 522240,
+    sha256: '1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1',
+  },
+};
+
+async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle?.digest) {
+    throw new Error('Local voice digest verification unavailable');
+  }
+  const hash = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function isExpectedVoiceBytes(buf: ArrayBuffer, expected: { bytes: number; sha256: string }): Promise<boolean> {
+  if (buf.byteLength !== expected.bytes) return false;
+  return (await sha256Hex(buf)) === expected.sha256;
+}
+
 async function ensureLocalVoiceCached(
   voice: string,
   cfg: { localModelPath: string; modelId: string },
   signal?: AbortSignal,
 ): Promise<void> {
   if (signal?.aborted) throw new Error('Voice synthesis cancelled');
-  if (!/^[a-z0-9_]+$/i.test(voice)) throw new Error('Invalid voice identifier');
+  const expected = Object.hasOwn(APPROVED_VOICE_FILES, voice) ? APPROVED_VOICE_FILES[voice] : undefined;
+  if (!expected) throw new Error(`Missing local voice asset: ${voice}`);
   if (typeof caches === 'undefined') throw new Error('Local voice cache unavailable');
   const cache = await caches.open('kokoro-voices');
   const cacheKey = `https://huggingface.co/${cfg.modelId}/resolve/main/voices/${voice}.bin`;
-  if (await cache.match(cacheKey)) return;
+  const existing = await cache.match(cacheKey);
+  if (existing) {
+    const cachedBuf = await existing.arrayBuffer();
+    if (signal?.aborted) throw new Error('Voice synthesis cancelled');
+    if (await isExpectedVoiceBytes(cachedBuf, expected)) return;
+    await cache.delete(cacheKey);
+  }
   const localUrl = `${cfg.localModelPath.replace(/\/+$/, '')}/${cfg.modelId}/voices/${voice}.bin`;
-  const resp = await fetch(localUrl, { signal });
+  const resp = await fetch(localUrl, { signal, cache: 'no-store' });
   if (!resp.ok) throw new Error(`Missing local voice asset: ${voice}`);
   const buf = await resp.arrayBuffer();
   if (signal?.aborted) throw new Error('Voice synthesis cancelled');
-  if (buf.byteLength === 0) throw new Error(`Corrupt local voice asset: ${voice}`);
+  if (!(await isExpectedVoiceBytes(buf, expected))) {
+    throw new Error(`Corrupt local voice asset: ${voice}`);
+  }
   await cache.put(cacheKey, new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }));
 }
 
