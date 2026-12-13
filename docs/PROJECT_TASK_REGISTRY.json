@@ -345,9 +345,10 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P5-VOICE-03.md",
+        "docs/TEST_EVIDENCE/P5-BROWSER-TURN-LIFECYCLE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],
-      "blocker": "Independent acceptance & live external provider/Atlas IP verification (Automatic submission lab-only; actual recognition/echo and authorized UI)"
+      "blocker": "Default server-backed processing grant, real Chrome mic/echo and automatic interruption, and independent acceptance outstanding; browser fallback shares recognition recovery and explicit submission"
     },
     {
       "id": "RS-P05-03",
