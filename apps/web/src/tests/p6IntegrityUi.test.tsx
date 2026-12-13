@@ -178,4 +178,31 @@ describe('Phase 6 frontend integrity integration', () => {
     await screen.findByText(/Integrity cooldown is active until/i);
     expect((screen.getByRole('button', { name: 'Continue to preflight' }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('shows actionable permission-denied guidance in preflight when camera access is denied', async () => {
+    const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockRejectedValue(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' })) },
+    });
+    try {
+      const preflightSnap = makeSnapshot({
+        status: 'PREFLIGHT', startedAt: null, effectiveDeadlineAt: null, currentQuestion: null,
+      });
+      const client = {
+        isCurrent: () => true,
+        snapshot: vi.fn().mockResolvedValue(preflightSnap),
+        getIntegrity: vi.fn().mockResolvedValue({ integrity: makeIntegrity({ status: 'UNAVAILABLE', epoch: null }) }),
+        list: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+      } as unknown as InterviewClient;
+      render(<MemoryRouter><InterviewSession client={client} id="int-1" processingApproved integrityEnabled requireIntegrityPreflight /></MemoryRouter>);
+
+      const camBtn = await screen.findByRole('button', { name: 'Enable camera' });
+      fireEvent.click(camBtn);
+      await screen.findByText(/Camera permission denied\. Allow camera access in your browser site settings/i);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'mediaDevices', original);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+    }
+  });
 });

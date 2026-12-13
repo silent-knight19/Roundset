@@ -18,6 +18,13 @@ type Generation = StartInterviewResponse['data'] | StartInterviewPendingResponse
 type ClosedTurn = { id: string; sequence: number };
 type Action = 'read' | 'generation' | 'finalize' | 'preflight' | 'resume' | 'reconcile' | 'complete' | 'abort';
 type FinalizeAttempt = { operation: InterviewOperation<FinalizeInterviewTurnResponse['data']>; questionId: string; turnId: string; sequence: number };
+function deviceGuidance(label: string, state: string, activeRecovery: boolean): string | null {
+  if (state === 'DENIED') return `${label} permission denied. Allow ${label.toLowerCase()} access in your browser site settings, then retry.`;
+  if (state === 'ENDED' || state === 'MUTED') return `${label} disconnected or muted. Reconnect or unmute your ${label.toLowerCase()}, then retry.`;
+  if (activeRecovery && state === 'UNAVAILABLE') return `${label} unavailable. Connect a ${label.toLowerCase()} and retry.`;
+  return null;
+}
+
 export function InterviewSession({ client, id, processingApproved, loadVoiceRuntime, integrityEnabled = false, requireIntegrityPreflight }: {
   client: InterviewClient; id: string; processingApproved: boolean; loadVoiceRuntime?: () => Promise<VoiceRuntime>; integrityEnabled?: boolean; requireIntegrityPreflight?: boolean;
 }) {
@@ -464,17 +471,23 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
               </Suspense>
             )}
           </> : <div className="space-y-4"><p className="text-sm text-slate-600">{snapshot.status === 'PREFLIGHT' ? 'Verify readiness before starting. No question or timer is committed yet.' : snapshot.status === 'READY' ? 'Ready for the first committed question. The server starts the timer and consumes the credit.' : snapshot.status === 'RECOVERING' ? 'The server requires recovery before continuing.' : closedTurn ? 'Your answer is finalized. Request the next question when ready.' : 'No playable question is currently committed. Check server state.'}</p>
-            {['PREFLIGHT', 'READY'].includes(snapshot.status) && preflightEnforced && !monitor.preflight.ready && (
+            {['PREFLIGHT', 'READY'].includes(snapshot.status) && preflightEnforced && !monitor.preflight.ready && (() => {
+              const camHint = deviceGuidance('Camera', monitor.preflight.camera, false);
+              const micHint = deviceGuidance('Microphone', monitor.preflight.microphone, false);
+              return (
               <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
                 <p className="font-semibold">Required integrity preflight</p>
                 <p>Camera: {monitor.preflight.camera} · Microphone: {monitor.preflight.microphone} · Fullscreen: {monitor.preflight.fullscreen ? 'Entered' : 'Required'}</p>
+                {camHint && <p role="alert" className="font-medium text-red-900">{camHint}</p>}
+                {micHint && <p role="alert" className="font-medium text-red-900">{micHint}</p>}
                 <div className="flex flex-wrap gap-2">
                   {monitor.preflight.camera !== 'LIVE' && <button type="button" className={secondary} onClick={() => void monitor.requestCamera()}>Enable camera</button>}
                   {monitor.preflight.microphone !== 'LIVE' && monitor.preflight.microphone !== 'VOICE_OWNED' && <button type="button" className={secondary} onClick={() => void monitor.requestMicrophone()}>Enable microphone</button>}
                   {!monitor.preflight.fullscreen && <button type="button" className={secondary} onClick={() => void monitor.enterFullscreen()}>Enter fullscreen</button>}
                 </div>
               </div>
-            )}
+              );
+            })()}
             {snapshot.status === 'PREFLIGHT' && <button className={primary} disabled={busy || uncertain || !processingApproved || (preflightEnforced && !monitor.preflight.ready)} onClick={() => transition('preflight')}>Verify preflight</button>}
             {snapshot.status === 'READY' && <button className={primary} disabled={busy || !processingApproved || recoveryRequired || (preflightEnforced && !monitor.preflight.ready) || (snapshot.recovery ? !durableStart : uncertain)} onClick={() => transition('start')}>{durableStart ? 'Reclaim start' : 'Start interview'}</button>}
             {snapshot.status === 'RECOVERING' && <button className={primary} disabled={busy || expired || (uncertain && uncertainAction.current !== 'generation' && uncertainAction.current !== 'finalize')} onClick={() => transition('resume')}>Resume interview</button>}
@@ -495,14 +508,20 @@ export function InterviewSession({ client, id, processingApproved, loadVoiceRunt
         <p className="text-xs text-slate-500">{voiceRuntime ? 'Voice owns the answer controls. Return to session recovery before switching writers.' : voiceAllowed ? 'Voice is available for this configured interview when processing is approved.' : 'Voice activation is gated or not configured for this interview. Typed answers remain available when processing is approved.'}</p>
       </div>
       {(integrity || snapshot.status === 'TERMINATED_INTEGRITY') && <IntegrityStatusPanel snapshot={integrity} />}
-      {!terminal && recoveryRequired && (
+      {!terminal && recoveryRequired && (() => {
+        const camHint = deviceGuidance('Camera', monitor.preflight.camera, true);
+        const micHint = deviceGuidance('Microphone', monitor.preflight.microphone, true);
+        return (
         <div className={panel + ' space-y-2'}>
           <p className="text-xs font-semibold text-amber-900">Integrity recovery actions</p>
+          {camHint && <p role="alert" className="text-xs font-medium text-red-900">{camHint}</p>}
+          {micHint && <p role="alert" className="text-xs font-medium text-red-900">{micHint}</p>}
           {monitor.preflight.camera !== 'LIVE' && <button type="button" className={secondary + ' w-full'} onClick={() => void monitor.requestCamera()}>Restore camera</button>}
           {monitor.preflight.microphone !== 'LIVE' && monitor.preflight.microphone !== 'VOICE_OWNED' && <button type="button" className={secondary + ' w-full'} onClick={() => void monitor.requestMicrophone()}>Restore microphone</button>}
           {!monitor.preflight.fullscreen && <button type="button" className={secondary + ' w-full'} onClick={() => void monitor.enterFullscreen()}>Re-enter fullscreen</button>}
         </div>
-      )}
+        );
+      })()}
       {!terminal && !expired && !preflightEnforced && <PracticeObservations isCurrent={client.isCurrent} observePaste={snapshot.status === 'ACTIVE'} microphoneReserved={voiceOwnsTurn.current} onMicrophoneBusyChange={value => { microphoneBusy.current = value; setMicrophoneCheckBusy(value); }} />}</aside>
     </div>}
   </div>;
