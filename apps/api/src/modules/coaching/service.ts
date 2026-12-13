@@ -4,7 +4,6 @@ import { NotFoundError, ServiceUnavailableError } from '../../core/errors.js';
 import type { AccessTokenPayload } from '../auth/session/types.js';
 import { runAuthTransaction } from '../auth/transaction.js';
 import type { EntitlementService } from '../entitlements/service.js';
-import { GROQ_ENDPOINT, GROQ_MODEL_ID } from '../ai/providers/groqProtocol.js';
 
 export interface StudyPlanItem {
   topic: string;
@@ -77,7 +76,6 @@ export class CoachingAndMultiRoundService {
   constructor(
     private readonly connection: Connection,
     private readonly entitlements: EntitlementService,
-    private readonly groqApiKey?: string,
     private readonly now: () => Date = () => new Date(),
   ) {
     this.studyPlans =
@@ -236,68 +234,6 @@ export class CoachingAndMultiRoundService {
       const base = Math.min(8.5, 3.5 + Math.min(words / 18, 3.5) + (hasStructure ? 1.5 : 0));
       return Math.round(base * 10) / 10;
     };
-
-    const groqConfigured =
-      Boolean(this.groqApiKey) && !this.groqApiKey!.includes('placeholder') && this.groqApiKey!.startsWith('gsk_');
-
-    if (groqConfigured) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10_000);
-        try {
-          const resp = await fetch(GROQ_ENDPOINT, {
-            method: 'POST',
-            signal: controller.signal,
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${this.groqApiKey}`,
-            },
-            body: JSON.stringify({
-              model: GROQ_MODEL_ID,
-              temperature: 0.2,
-              max_tokens: 450,
-              response_format: { type: 'json_object' },
-              messages: [
-                {
-                  role: 'system',
-                  content:
-                    'You are an interview coach. Compare originalAnswer vs revisedAnswer for questionText. Return strict JSON: { "originalScore": number(0-10), "revisedScore": number(0-10), "improvements": string[], "nextStep": string }.',
-                },
-                {
-                  role: 'user',
-                  content: JSON.stringify(input),
-                },
-              ],
-            }),
-          });
-          if (resp.ok) {
-            const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-            const raw = data.choices?.[0]?.message?.content;
-            if (raw) {
-              const parsed = JSON.parse(raw) as {
-                originalScore?: number;
-                revisedScore?: number;
-                improvements?: string[];
-                nextStep?: string;
-              };
-              if (typeof parsed.originalScore === 'number' && typeof parsed.revisedScore === 'number') {
-                return {
-                  originalScore: Math.min(10, Math.max(0, Math.round(parsed.originalScore * 10) / 10)),
-                  revisedScore: Math.min(10, Math.max(0, Math.round(parsed.revisedScore * 10) / 10)),
-                  improvements: Array.isArray(parsed.improvements) ? parsed.improvements.slice(0, 4).map(String) : [],
-                  nextStep: typeof parsed.nextStep === 'string' ? parsed.nextStep : 'Practice another follow-up.',
-                  source: 'GROQ_COACH',
-                };
-              }
-            }
-          }
-        } finally {
-          clearTimeout(timer);
-        }
-      } catch {
-        // Fall through to deterministic rubric comparison
-      }
-    }
 
     const originalScore = scoreHeuristic(input.originalAnswer);
     const revisedScore = scoreHeuristic(input.revisedAnswer);

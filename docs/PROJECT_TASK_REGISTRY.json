@@ -287,6 +287,7 @@
       "stage": "implemented",
       "criterion": "Approved per-provider data classes and durable consent/claim/permit fence; trusted source binding, cancellation, safe policy rollout and no stale publication",
       "evidence": [
+        "docs/TEST_EVIDENCE/P4-PRIVATE-PROVIDER-COMPOSITION.md",
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
@@ -314,6 +315,7 @@
       "stage": "implemented",
       "criterion": "Normal authenticated app uses accepted persistent controller, real Groq and budget, canonical route/DTO and policy; real text journey plus outage and replay evidence",
       "evidence": [
+        "docs/TEST_EVIDENCE/P4-PRIVATE-PROVIDER-COMPOSITION.md",
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
@@ -511,6 +513,7 @@
       "stage": "integrated",
       "criterion": "Genuine AI answer retry and before/after comparison, longitudinal skill mastery trends and individualized learning plans; no fabricated readiness certainty",
       "evidence": [
+        "docs/TEST_EVIDENCE/P4-PRIVATE-PROVIDER-COMPOSITION.md",
         "docs/TEST_EVIDENCE/P9-BATCH-01.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
       ],

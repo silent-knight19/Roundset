@@ -28,7 +28,6 @@ import { DurableEvaluationStore } from './modules/evaluation/store.js';
 import { ReportCandidateService } from './modules/evaluation/reportCandidate.js';
 import { CodeSnapshotCandidate } from './modules/interview/codeSnapshotCandidate.js';
 import { PersonalizationTextCandidate } from './modules/personalization/textCandidate.js';
-import { createLiveInterviewProvider } from './modules/interview/liveProvider.js';
 import { SandboxBillingService } from './modules/billing/service.js';
 import { AdminService } from './modules/admin/service.js';
 import { CoachingAndMultiRoundService } from './modules/coaching/service.js';
@@ -293,7 +292,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             mongoose.connection,
             consent,
             entitlements,
-            createLiveInterviewProvider(config.GROQ_API_KEY),
             evaluations,
           );
           const reports = await ReportCandidateService.createProduction(
@@ -318,11 +316,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             config.ADMIN_BOOTSTRAP_EMAIL,
           );
           await admin.initialize();
-          const coaching = new CoachingAndMultiRoundService(
-            mongoose.connection,
-            entitlements,
-            config.GROQ_API_KEY,
-          );
+          const coaching = new CoachingAndMultiRoundService(mongoose.connection, entitlements);
           await coaching.initialize();
 
           runtimeRouter.use(
