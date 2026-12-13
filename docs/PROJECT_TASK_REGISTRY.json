@@ -340,7 +340,8 @@
         "docs/TEST_EVIDENCE/BATCH1-EXTERNAL-VALIDATION.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
         "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md",
-        "docs/TEST_EVIDENCE/P5-LOCAL-VOICE-CHROME.md"
+        "docs/TEST_EVIDENCE/P5-LOCAL-VOICE-CHROME.md",
+        "docs/TEST_EVIDENCE/CONTINUOUS-RUN-EVIDENCE.md"
       ],
       "blocker": "Independent acceptance & live external provider/Atlas IP verification (Historical pinned CPU asset inventory verified; current browser asset/cache/egress and license approval outstanding)"
     },
@@ -356,7 +357,8 @@
         "docs/TEST_EVIDENCE/P5-BROWSER-TURN-LIFECYCLE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
         "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md",
-        "docs/TEST_EVIDENCE/P5-LOCAL-VOICE-CHROME.md"
+        "docs/TEST_EVIDENCE/P5-LOCAL-VOICE-CHROME.md",
+        "docs/TEST_EVIDENCE/CONTINUOUS-RUN-EVIDENCE.md"
       ],
       "blocker": "Default server-backed processing grant, real Chrome mic/echo and automatic interruption, and independent acceptance outstanding; browser fallback shares recognition recovery and explicit submission"
     },
@@ -617,7 +619,8 @@
       "evidence": [
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/P6-INTEGRATION-EVIDENCE.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/CONTINUOUS-RUN-EVIDENCE.md"
       ],
       "blocker": "Independent acceptance & live external provider/Atlas IP verification (No full authenticated real voice journey or soak)"
     },
