@@ -356,8 +356,12 @@ try {
   console.error('[BUILT CHROME ERROR]', err);
   process.exitCode = 1;
 } finally {
-  chrome.kill('SIGKILL');
+  if (chrome.exitCode === null) {
+    const exited = new Promise(resolve => chrome.once('exit', resolve));
+    chrome.kill('SIGKILL');
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+  }
   server.close();
-  rmSync(profileDir, { recursive: true, force: true });
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   process.exit(process.exitCode ?? 0);
 }

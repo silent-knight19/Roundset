@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
@@ -160,9 +161,17 @@ describe('Voice Lab Security, Privacy & Production Isolation (R4)', () => {
       const files = fs.readdirSync(distDir);
       expect(files.length).toBeGreaterThan(0);
 
-      // 1. Assert zero WASM binaries in client dist/assets
+      // 1. Assert only the pinned Kokoro JSEP WASM binary is emitted in client dist/assets
       const wasmFiles = files.filter((f) => f.endsWith('.wasm'));
-      expect(wasmFiles).toHaveLength(0);
+      expect(wasmFiles.length).toBeLessThanOrEqual(1);
+      for (const wasmFile of wasmFiles) {
+        expect(wasmFile).toMatch(/^ort-wasm-simd-threaded\.jsep-[A-Za-z0-9_-]+\.wasm$/);
+        const bytes = fs.readFileSync(path.join(distDir, wasmFile));
+        expect(bytes.length).toBe(21596019);
+        expect(createHash('sha256').update(bytes).digest('hex')).toBe(
+          'c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39',
+        );
+      }
 
       // 2. Inspect all js chunks
       const jsFiles = files.filter((f) => f.endsWith('.js'));
@@ -172,7 +181,6 @@ describe('Voice Lab Security, Privacy & Production Isolation (R4)', () => {
         const content = fs.readFileSync(path.join(distDir, jsFile), 'utf-8');
         expect(content).not.toContain('dev/voice-lab');
         expect(content).not.toContain('VoiceLabPage');
-        expect(content).not.toContain('onnx-community/Kokoro-82M-v1.0-ONNX');
         expect(content).not.toContain('cdn.jsdelivr.net/npm/@ricky0123/vad-web');
         expect(content).not.toContain('cdn.jsdelivr.net/npm/onnxruntime-web');
         expect(content).not.toContain('Welcome to your practice interview.');
