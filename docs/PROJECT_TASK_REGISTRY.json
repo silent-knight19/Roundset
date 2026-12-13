@@ -200,7 +200,8 @@
         "docs/TEST_EVIDENCE/P2-FE-04-R1.md",
         "docs/TEST_EVIDENCE/PHASE_02_FINAL_CLOSURE.md",
         "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
-        "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md"
+        "docs/TEST_EVIDENCE/SPRINT-COMPLETION-EVIDENCE.md",
+        "docs/TEST_EVIDENCE/P2-P4-CONSENT-DELETION.md"
       ],
       "blocker": "Independent acceptance & live external provider/Atlas IP verification (Approved immutable consent text, Firebase deletion settlement and P11 cross-domain privacy lifecycle outstanding)"
     },
@@ -293,7 +294,8 @@
         "docs/TEST_EVIDENCE/MVP-BE-BATCH-05.md",
         "docs/TEST_EVIDENCE/P45-INTEGRATION-BATCH.md",
         "docs/TEST_EVIDENCE/BATCH1-OWNER-POLICY-01.md",
-        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md"
+        "docs/TEST_EVIDENCE/FINAL_PROJECT_COMPLETION.md",
+        "docs/TEST_EVIDENCE/P2-P4-CONSENT-DELETION.md"
       ],
       "blocker": "Independent acceptance & live external provider/Atlas IP verification (O-05/O-12 principles approved; actual provider privacy, exact consent text/classes/retention and durable authority/drain integration outstanding)"
     },

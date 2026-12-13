@@ -31,7 +31,8 @@ export async function inventoryPurgeDomains(connection: Connection): Promise<Rea
 }
 
 export async function assertNoUnhandledAccountData(
-  connection: Connection, target: Types.ObjectId, inventory: ReadonlySet<string>, session?: ClientSession
+  connection: Connection, target: Types.ObjectId, inventory: ReadonlySet<string>, session?: ClientSession,
+  skipDomains?: ReadonlySet<string>,
 ): Promise<void> {
   const db = connection.db;
   if (!db) throw unavailable();
@@ -40,7 +41,7 @@ export async function assertNoUnhandledAccountData(
   // Budget attempts store private authorization under a nested binding.
   // Admin adjustment receipts can reference the account as an actor.
   for (const name of SCOPED) {
-    if (!inventory.has(name)) continue;
+    if (!inventory.has(name) || skipDomains?.has(name)) continue;
     const fields = name === 'generationAttempts' ? ['userId', 'privateAuthorization.userId'] :
       name === 'usageLedger' ? ['userId', 'actorId'] : ['userId'];
     const filter = { $or: fields.map(field => ({ [field]: { $in: [target, text] } })) };

@@ -9,6 +9,11 @@ import { getSecurityAuditEventModel } from '../../identity/models/index.js';
 import { fenceAuthorizedMutation, type RequiredConsent } from '../authorizationFence.js';
 import type { AccessTokenPayload } from '../session/types.js';
 import { runAuthTransaction } from '../transaction.js';
+import { getSessionModel } from '../../identity/models/index.js';
+import type { PrivateAuthoritySnapshot } from '../../ai/privateAdmission.js';
+import { GROQ_MODEL_ID } from '../../ai/providers/groqProtocol.js';
+import { SanitizedAiError } from '../../ai/contracts.js';
+import type { ClientSession } from 'mongoose';
 
 export const AI_PROCESSING_POLICY = Object.freeze({
   policyId: 'roundset-groq-transcript',
@@ -257,4 +262,64 @@ export class ProcessingGrantService {
       return this.buildProjection(claims, p2Policy, capabilities, updated, now);
     });
   }
+}
+
+/**
+ * Server-side provider authority backed by ProcessingGrantService (processingConsents)
+ * and the active session + immutable CONSENT_ACCEPTED audit receipt.
+ * Browser projections are never trusted here.
+ */
+export function createProcessingProviderAuthority(connection: Connection, policyRevision: string) {
+  const denied = () => new SanitizedAiError('AI_PRIVACY_INELIGIBLE', 'AI processing consent unavailable');
+  return async (claims: AccessTokenPayload, tx: ClientSession): Promise<PrivateAuthoritySnapshot> => {
+    if (connection.readyState !== 1 || !tx.inTransaction() || !policyRevision.trim()) throw denied();
+    const userId = new Types.ObjectId(claims.sub);
+    const now = new Date();
+    const doc = await getProcessingConsentModel(connection).findOne({ userId }, null, { session: tx }).exec();
+    const ai = doc?.aiProcessing;
+    if (!ai || ai.policyId !== AI_PROCESSING_POLICY.policyId || ai.version !== AI_PROCESSING_POLICY.version ||
+        !(ai.acceptedAt instanceof Date) || !Number.isFinite(ai.acceptedAt.getTime()) ||
+        (ai.withdrawnAt instanceof Date && ai.withdrawnAt.getTime() >= ai.acceptedAt.getTime()) ||
+        !Number.isSafeInteger(ai.revision) || ai.revision < 1) {
+      throw denied();
+    }
+    const receipt = await getSecurityAuditEventModel(connection).exists({
+      eventType: 'CONSENT_ACCEPTED',
+      targetId: claims.sub,
+      outcome: 'SUCCESS',
+      'metadata.userId': claims.sub,
+      'metadata.policyId': AI_PROCESSING_POLICY.policyId,
+      'metadata.consentVersion': AI_PROCESSING_POLICY.version,
+      'metadata.consentAt': { $in: [ai.acceptedAt, ai.acceptedAt.toISOString()] },
+    }).session(tx).exec();
+    if (!receipt) throw denied();
+
+    const session = await getSessionModel(connection).findOne({
+      userId,
+      sessionId: claims.sid,
+      epochAtIssue: claims.epoch,
+      status: 'ACTIVE',
+      idleExpiresAt: { $gt: now },
+      absoluteExpiresAt: { $gt: now },
+    }, null, { session: tx }).exec();
+    if (!session) throw denied();
+
+    return {
+      userId: claims.sub,
+      sessionId: claims.sid,
+      sessionEpoch: claims.epoch,
+      accountActive: true,
+      sessionActive: true,
+      tokenExpiresAt: claims.exp * 1000,
+      sessionExpiresAt: Math.min(session.idleExpiresAt.getTime(), session.absoluteExpiresAt.getTime()),
+      providerConsent: {
+        provider: 'GROQ',
+        modelId: GROQ_MODEL_ID,
+        policyRevision,
+        consentRevision: 'ai-' + ai.revision,
+        allowedClasses: ['USER_TRANSCRIPT'],
+        withdrawn: false,
+      },
+    };
+  };
 }
